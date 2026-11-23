@@ -1,19 +1,8 @@
 import { VERSION } from '@/version/index.js';
 import * as logger from '@/logger/index.js';
+import { compareVersions } from './version.js';
 
 const RELEASES_URL = 'https://github.com/xxnuo/MTranServer/releases';
-
-function compareVersions(current: string, latest: string): number {
-  const parseCurrent = current.replace(/^v/, '').split('.').map(Number);
-  const parseLatest = latest.replace(/^v/, '').split('.').map(Number);
-  for (let i = 0; i < Math.max(parseCurrent.length, parseLatest.length); i++) {
-    const a = parseCurrent[i] || 0;
-    const b = parseLatest[i] || 0;
-    if (a < b) return -1;
-    if (a > b) return 1;
-  }
-  return 0;
-}
 
 export async function checkForUpdate(): Promise<void> {
   try {

@@ -1,4 +1,5 @@
 import { Controller, Get, Post, Body, Route, Tags, Security, SuccessResponse } from 'tsoa';
+import { getDetector, getModels } from './plugins/common.js';
 
 interface LanguagePair {
   from: string;
@@ -27,7 +28,7 @@ export class LanguageController extends Controller {
   @Security('api_token')
   @SuccessResponse('200', 'Success')
   public async getLanguages(): Promise<LanguageListResponse> {
-    const { getSupportedLanguages, getLanguagePairs } = await import('@/models/index.js');
+    const { getSupportedLanguages, getLanguagePairs } = await getModels();
     const languages = getSupportedLanguages();
     const pairStrings = getLanguagePairs();
     const pairs: LanguagePair[] = pairStrings.map((p) => {
@@ -43,16 +44,12 @@ export class LanguageController extends Controller {
   public async detectLanguage(
     @Body() body: DetectLanguageRequest
   ): Promise<DetectLanguageResponse> {
-    const { detectLanguage, detectLanguageWithConfidence } = await import(
-      '@/services/detector.js'
-    );
+    const { detectLanguage, detectLanguageWithConfidence } = await getDetector();
 
     if (body.minConfidence !== undefined) {
-      const result = await detectLanguageWithConfidence(body.text, body.minConfidence);
-      return result;
-    } else {
-      const language = await detectLanguage(body.text);
-      return { language };
+      return detectLanguageWithConfidence(body.text, body.minConfidence);
     }
+    const language = await detectLanguage(body.text);
+    return { language };
   }
 }

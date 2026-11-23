@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import { run } from '@/server/index.js';
-import { getConfig } from '@/config/index.js';
 import * as logger from '@/logger/index.js';
 import { DownloadCommand } from './server/download';
 import { LanguagesCommand } from './server/languages';
@@ -22,6 +21,7 @@ Options:
   --ui / --no-ui           Enable/Disable web UI (default: true)
   --offline                Enable offline mode (default: false)
   --worker-idle-timeout    Worker idle timeout in seconds (default: 60)
+  --workers-per-language <count>  Workers per language pair (default: 0, auto)
   --max-sentence-length <length>  Text splitting limit (default: 512)
   --cache-size <count>      Cached translation results (default: 1000; 0 disables caching)
   --fullwidth-zh-punctuation  Fullwidth punctuation for Chinese output (default: true)
@@ -41,8 +41,9 @@ Commands:
 Environment Variables:
   MT_HOST, MT_PORT, MT_LOG_LEVEL, MT_CONFIG_DIR, MT_MODEL_DIR,
   MT_LOG_DIR, MT_ENABLE_UI, MT_OFFLINE, MT_WORKER_IDLE_TIMEOUT,
-  MT_MAX_SENTENCE_LENGTH, MT_CACHE_SIZE, MT_API_TOKEN, MT_LOG_TO_FILE, MT_LOG_CONSOLE,
-  MT_LOG_REQUESTS, MT_CHECK_UPDATE, MT_FULLWIDTH_ZH_PUNCTUATION, MT_FAST, MT_LEXICAL_SHORTLIST (alias of MT_FAST),
+  MT_WORKERS_PER_LANGUAGE, MT_MAX_SENTENCE_LENGTH, MT_CACHE_SIZE, MT_API_TOKEN,
+  MT_LOG_TO_FILE, MT_LOG_CONSOLE, MT_LOG_REQUESTS, MT_CHECK_UPDATE,
+  MT_FULLWIDTH_ZH_PUNCTUATION, MT_FAST, MT_LEXICAL_SHORTLIST (alias of MT_FAST),
   MT_NATIVE_SSRU (CPU default: enabled; set 0 to disable)
 `);
   process.exit(0);
@@ -58,7 +59,7 @@ if (process.argv.includes('--languages') || process.argv.includes('--language') 
     }
 
     if (process.argv.includes('--languages') || process.argv.includes('--language')) {
-      LanguagesCommand(models.getLanguagePairs);
+      await LanguagesCommand(models.getLanguagePairs);
     }
 
     if (process.argv.includes('--download')) {

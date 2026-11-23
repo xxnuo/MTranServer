@@ -1,4 +1,10 @@
-import { Controller, Post, Body, Route, Tags, Security, SuccessResponse, Header } from 'tsoa';
+import { Controller, Post, Body, Route, Tags, SuccessResponse, Header } from 'tsoa';
+import {
+  assertPluginAuth,
+  createLangMapper,
+  normalizeLangPair,
+  translatePluginBatch,
+} from './common.js';
 
 interface DeeplTranslateRequest {
   text: string | string[];
@@ -16,6 +22,17 @@ interface DeeplTranslateResponse {
   translations: DeeplTranslation[];
 }
 
+const convertBCP47ToDeeplLang = createLangMapper(
+  {
+    'no': 'NB',
+    'zh-Hans': 'ZH',
+    'zh-CN': 'ZH-CN',
+    'zh-Hant': 'ZH-TW',
+    'zh-TW': 'ZH-TW',
+  },
+  code => code.toUpperCase()
+);
+
 @Route('deepl')
 @Tags('Compatible APIs')
 export class DeeplController extends Controller {
@@ -25,52 +42,19 @@ export class DeeplController extends Controller {
     @Body() body: DeeplTranslateRequest,
     @Header('Authorization') authorization?: string
   ): Promise<DeeplTranslateResponse> {
-    const { NormalizeLanguageCode } = await import('@/utils/index.js');
-    const { translateBatchWithPivot } = await import('@/services/index.js');
-    const { getConfig } = await import('@/config/index.js');
-
-    const config = getConfig();
-    const apiToken = config.apiToken;
-
-    if (apiToken) {
-      let token = '';
-      if (authorization) {
-        if (authorization.startsWith('DeepL-Auth-Key ')) {
-          token = authorization.replace('DeepL-Auth-Key ', '');
-        } else {
-          token = authorization.replace('Bearer ', '');
-        }
-      }
-
-      if (token !== apiToken) {
-        this.setStatus(401);
-        throw new Error('Unauthorized');
-      }
-    }
-
-    const bcp47ToDeeplLang: Record<string, string> = {
-      'no': 'NB',
-      'zh-Hans': 'ZH',
-      'zh-CN': 'ZH-CN',
-      'zh-Hant': 'ZH-TW',
-      'zh-TW': 'ZH-TW',
-    };
-
-    function convertBCP47ToDeeplLang(bcp47Lang: string): string {
-      return bcp47ToDeeplLang[bcp47Lang] || bcp47Lang.toUpperCase();
-    }
+    assertPluginAuth(authorization, undefined, { authPrefixes: ['DeepL-Auth-Key ', 'Bearer '] });
 
     const textArray = Array.isArray(body.text) ? body.text : [body.text];
-    const sourceLang = body.source_lang ? NormalizeLanguageCode(body.source_lang) : 'auto';
-    const targetLang = NormalizeLanguageCode(body.target_lang);
+    const { from: sourceLang, to: targetLang } = await normalizeLangPair(body.source_lang, body.target_lang);
     const isHTML = body.tag_handling === 'html' || body.tag_handling === 'xml';
     const detectedLang = body.source_lang || convertBCP47ToDeeplLang(sourceLang);
-    const results = await translateBatchWithPivot(sourceLang, targetLang, textArray, isHTML);
-    const translations: DeeplTranslation[] = results.map(text => ({
-      detected_source_language: detectedLang,
-      text,
-    }));
+    const results = await translatePluginBatch(sourceLang, targetLang, textArray, isHTML);
 
-    return { translations };
+    return {
+      translations: results.map(text => ({
+        detected_source_language: detectedLang,
+        text,
+      })),
+    };
   }
 }

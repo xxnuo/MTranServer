@@ -2,13 +2,22 @@ import crypto from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { getConfig } from '@/config/index.js';
 
-const config = getConfig();
+let cache: LRUCache<string, string> | null = null;
+let currentMaxSize = 0;
 
-// Initialize cache with a safe fallback size if disabled.
-// Actual enabling/disabling is handled in the read/write functions.
-const cache = new LRUCache<string, string>({
-  max: config.cacheSize > 0 ? config.cacheSize : 1,
-});
+function getActiveCache(): LRUCache<string, string> | null {
+  const maxSize = getConfig().cacheSize;
+  if (maxSize <= 0) {
+    cache = null;
+    currentMaxSize = 0;
+    return null;
+  }
+  if (!cache || currentMaxSize !== maxSize) {
+    cache = new LRUCache<string, string>({ max: maxSize });
+    currentMaxSize = maxSize;
+  }
+  return cache;
+}
 
 /**
  * Generates a collision-resistant cache key from arguments.
@@ -26,19 +35,17 @@ function getCacheKey(args: any[]): string {
 }
 
 export function readCache(args: any[]): string | null {
-  if (config.cacheSize <= 0) {
-    return null;
-  }
+  const active = getActiveCache();
+  if (!active) return null;
 
   const key = getCacheKey(args);
-  return cache.get(key) || null;
+  return active.get(key) || null;
 }
 
 export function writeCache(result: string, args: any[]): void {
-  if (config.cacheSize <= 0) {
-    return;
-  }
+  const active = getActiveCache();
+  if (!active) return;
 
   const key = getCacheKey(args);
-  cache.set(key, result);
+  active.set(key, result);
 }

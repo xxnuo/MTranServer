@@ -1,4 +1,10 @@
 import { Controller, Post, Get, Body, Route, Tags, Security, SuccessResponse, Query } from 'tsoa';
+import {
+  createLangMapper,
+  normalizeLangPair,
+  translatePluginBatch,
+  translatePluginText,
+} from './common.js';
 
 interface GoogleTranslateRequest {
   q: string | string[];
@@ -16,6 +22,11 @@ interface GoogleTranslateResponse {
   };
 }
 
+const convertBCP47ToGoogleLang = createLangMapper({
+  'zh-Hans': 'zh-CN',
+  'zh-Hant': 'zh-TW',
+});
+
 @Route('google')
 @Tags('Compatible APIs')
 export class GoogleController extends Controller {
@@ -23,22 +34,17 @@ export class GoogleController extends Controller {
   @Security('api_token')
   @SuccessResponse('200', 'Success')
   public async translateCompat(@Body() body: GoogleTranslateRequest): Promise<GoogleTranslateResponse> {
-    const { NormalizeLanguageCode } = await import('@/utils/index.js');
-    const { translateBatchWithPivot } = await import('@/services/index.js');
-
     const queries = Array.isArray(body.q) ? body.q : [body.q];
-    const sourceBCP47 = NormalizeLanguageCode(body.source);
-    const targetBCP47 = NormalizeLanguageCode(body.target);
-    const isHTML = body.format === 'html';
-
-    const results = await translateBatchWithPivot(sourceBCP47, targetBCP47, queries, isHTML);
-    const translations = results.map(translatedText => ({
-      translatedText,
-      detectedSourceLanguage: body.source,
-    }));
+    const { from: sourceBCP47, to: targetBCP47 } = await normalizeLangPair(body.source, body.target, '');
+    const results = await translatePluginBatch(sourceBCP47, targetBCP47, queries, body.format === 'html');
 
     return {
-      data: { translations },
+      data: {
+        translations: results.map(translatedText => ({
+          translatedText,
+          detectedSourceLanguage: body.source,
+        })),
+      },
     };
   }
 
@@ -50,24 +56,10 @@ export class GoogleController extends Controller {
     @Query() tl: string,
     @Query() q: string
   ): Promise<any> {
-    const { NormalizeLanguageCode } = await import('@/utils/index.js');
-    const { translateWithPivot } = await import('@/services/index.js');
-
-    const bcp47ToGoogleLang: Record<string, string> = {
-      'zh-Hans': 'zh-CN',
-      'zh-Hant': 'zh-TW',
-    };
-
-    function convertBCP47ToGoogleLang(bcp47Lang: string): string {
-      return bcp47ToGoogleLang[bcp47Lang] || bcp47Lang;
-    }
-
-    const sourceBCP47 = NormalizeLanguageCode(sl);
-    const targetBCP47 = NormalizeLanguageCode(tl);
-
-    const result = await translateWithPivot(sourceBCP47, targetBCP47, q, false);
-
+    const { from: sourceBCP47, to: targetBCP47 } = await normalizeLangPair(sl, tl, '');
+    const result = await translatePluginText(sourceBCP47, targetBCP47, q, false);
     const detectedLang = convertBCP47ToGoogleLang(sourceBCP47);
+
     return [
       [[result, q, null, null, 1]],
       null,

@@ -1,4 +1,4 @@
-import express, { Request, Response, NextFunction } from 'express';
+import express, { Express, Request, Response, NextFunction } from 'express';
 import fs from 'fs/promises';
 import { createServer } from 'node:http';
 import swaggerUi from 'swagger-ui-express';
@@ -7,7 +7,15 @@ import * as logger from '@/logger/index.js';
 import { initRecords } from '@/models/index.js';
 import { cleanupAllEngines, getEngineRuntimes, warmupEngines } from '@/services/index.js';
 import { cleanupLegacyBin } from '@/assets/index.js';
-import { requestId, errorHandler, cors, requestLogger } from '@/middleware/index.js';
+import {
+  UnauthorizedError,
+  cors,
+  errorHandler,
+  extractRequestToken,
+  requestId,
+  requestLogger,
+  verifyApiToken,
+} from '@/middleware/index.js';
 import { RegisterRoutes } from '@/generated/routes.js';
 import { handleDeeplxTranslate } from '@/controllers/plugins/deeplx.controller.js';
 import swaggerDocument from '@/generated/swagger.json';
@@ -16,107 +24,100 @@ import { swaggerStatic } from '@/middleware/swagger.js';
 import { checkForUpdate } from '@/utils/update-checker.js';
 import { VERSION } from '@/version';
 
-export async function startServer({ handleSignals = true, signal }: { handleSignals?: boolean; signal?: AbortSignal } = {}) {
-  const config = getConfig();
-  const app = express();
+const getDesktopControl = () => (globalThis as any).mtranDesktopControl;
 
-  app.use(requestId());
-  app.use(express.json({ limit: config.maxBodySize }));
-  app.use(cors());
-  if (config.logRequests) {
-    app.use(requestLogger());
-  }
+function toNumber(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
 
-  const getDesktopControl = () => (globalThis as any).mtranDesktopControl;
-  const getSettingsPayload = () => {
-    const current = getConfig();
-    return {
-      config: {
-        locale: 'system',
-        server: {
-          host: current.host,
-          port: Number(current.port),
-          logLevel: current.logLevel,
-          enableWebUI: current.enableWebUI,
-          enableOfflineMode: current.enableOfflineMode,
-          workerIdleTimeout: current.workerIdleTimeout,
-          workersPerLanguage: current.workersPerLanguage,
-          apiToken: current.apiToken,
-          logDir: current.logDir,
-          logToFile: current.logToFile,
-          logConsole: current.logConsole,
-          logRequests: current.logRequests,
-          maxSentenceLength: current.maxSentenceLength,
-          fullwidthZhPunctuation: current.fullwidthZhPunctuation,
-          checkUpdate: current.checkUpdate,
-          cacheSize: current.cacheSize,
-          fast: current.fast,
-          modelDir: current.modelDir,
-          configDir: current.configDir
-        }
+function toBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function toString(value: unknown, fallback: string): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+export function getSettingsPayload() {
+  const current = getConfig();
+  return {
+    config: {
+      locale: 'system',
+      server: {
+        host: current.host,
+        port: Number(current.port),
+        logLevel: current.logLevel,
+        enableWebUI: current.enableWebUI,
+        enableOfflineMode: current.enableOfflineMode,
+        workerIdleTimeout: current.workerIdleTimeout,
+        workersPerLanguage: current.workersPerLanguage,
+        apiToken: current.apiToken,
+        logDir: current.logDir,
+        logToFile: current.logToFile,
+        logConsole: current.logConsole,
+        logRequests: current.logRequests,
+        maxSentenceLength: current.maxSentenceLength,
+        fullwidthZhPunctuation: current.fullwidthZhPunctuation,
+        checkUpdate: current.checkUpdate,
+        cacheSize: current.cacheSize,
+        fast: current.fast,
+        modelDir: current.modelDir,
+        configDir: current.configDir,
       },
-      status: 'running',
-      version: VERSION,
-      engines: getEngineRuntimes()
-    };
+    },
+    status: 'running',
+    version: VERSION,
+    engines: getEngineRuntimes(),
   };
-  const toNumber = (value: unknown, fallback: number) => {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : fallback;
-  };
-  const toBool = (value: unknown, fallback: boolean) => {
-    if (typeof value === 'boolean') return value;
-    return fallback;
-  };
-  const toString = (value: unknown, fallback: string) => {
-    if (typeof value === 'string') return value;
-    return fallback;
-  };
-  const applyServerConfig = (input: any) => {
-    const current = getConfig();
-    const next = {
-      host: toString(input.host, current.host),
-      port: String(toNumber(input.port, Number(current.port))),
-      logLevel: toString(input.logLevel, current.logLevel),
-      enableWebUI: toBool(input.enableWebUI, current.enableWebUI),
-      enableOfflineMode: toBool(input.enableOfflineMode, current.enableOfflineMode),
-      workerIdleTimeout: toNumber(input.workerIdleTimeout, current.workerIdleTimeout),
-      workersPerLanguage: toNumber(input.workersPerLanguage, current.workersPerLanguage),
-      apiToken: toString(input.apiToken, current.apiToken),
-      logDir: toString(input.logDir, current.logDir),
-      logToFile: toBool(input.logToFile, current.logToFile),
-      logConsole: toBool(input.logConsole, current.logConsole),
-      logRequests: toBool(input.logRequests, current.logRequests),
-      maxSentenceLength: toNumber(input.maxSentenceLength, current.maxSentenceLength),
-      fullwidthZhPunctuation: toBool(input.fullwidthZhPunctuation, current.fullwidthZhPunctuation),
-      checkUpdate: toBool(input.checkUpdate, current.checkUpdate),
-      cacheSize: toNumber(input.cacheSize, current.cacheSize),
-      fast: toBool(input.fast, toBool(input.lexicalShortlist, current.fast)),
-      modelDir: toString(input.modelDir, current.modelDir),
-      configDir: toString(input.configDir, current.configDir)
-    };
-    setConfig(next);
-    saveConfigFile(next);
-    logger.setLogLevel(next.logLevel as any);
-  };
+}
 
-  const scheduleDesktopRestart = (res: Response, control: any) => {
-    if (typeof control?.triggerRestart !== 'function') return;
-    let triggered = false;
-    const runRestart = () => {
-      if (triggered) return;
-      triggered = true;
-      setImmediate(() => {
-        Promise.resolve(control.triggerRestart()).catch((error: unknown) => {
-          logger.error(`Failed to restart desktop server: ${error}`);
-        });
+function applyServerConfig(input: Record<string, unknown>) {
+  const current = getConfig();
+  const next = {
+    host: toString(input.host, current.host),
+    port: String(toNumber(input.port, Number(current.port))),
+    logLevel: toString(input.logLevel, current.logLevel),
+    enableWebUI: toBool(input.enableWebUI, current.enableWebUI),
+    enableOfflineMode: toBool(input.enableOfflineMode, current.enableOfflineMode),
+    workerIdleTimeout: toNumber(input.workerIdleTimeout, current.workerIdleTimeout),
+    workersPerLanguage: toNumber(input.workersPerLanguage, current.workersPerLanguage),
+    apiToken: toString(input.apiToken, current.apiToken),
+    logDir: toString(input.logDir, current.logDir),
+    logToFile: toBool(input.logToFile, current.logToFile),
+    logConsole: toBool(input.logConsole, current.logConsole),
+    logRequests: toBool(input.logRequests, current.logRequests),
+    maxSentenceLength: toNumber(input.maxSentenceLength, current.maxSentenceLength),
+    fullwidthZhPunctuation: toBool(input.fullwidthZhPunctuation, current.fullwidthZhPunctuation),
+    checkUpdate: toBool(input.checkUpdate, current.checkUpdate),
+    cacheSize: toNumber(input.cacheSize, current.cacheSize),
+    fast: toBool(input.fast, toBool(input.lexicalShortlist, current.fast)),
+    modelDir: toString(input.modelDir, current.modelDir),
+    configDir: toString(input.configDir, current.configDir),
+  };
+  setConfig(next);
+  saveConfigFile(next);
+  logger.setLogLevel(next.logLevel as any);
+}
+
+function scheduleDesktopRestart(res: Response, control: any) {
+  if (typeof control?.triggerRestart !== 'function') return;
+  let triggered = false;
+  const runRestart = () => {
+    if (triggered) return;
+    triggered = true;
+    setImmediate(() => {
+      Promise.resolve(control.triggerRestart()).catch((error: unknown) => {
+        logger.error(`Failed to restart desktop server: ${error}`);
       });
-    };
-    res.once('finish', runRestart);
-    res.once('close', runRestart);
+    });
   };
+  res.once('finish', runRestart);
+  res.once('close', runRestart);
+}
 
+function registerSettingsRoutes(app: Express) {
   app.get('/ui/api/settings', async (_, res, next) => {
     try {
       const control = getDesktopControl();
@@ -194,26 +195,46 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
       next(error);
     }
   });
+}
 
-  const verifyHotRouteAuth = (req: Request): boolean => {
-    const apiToken = getConfig().apiToken;
-    if (!apiToken) return true;
-    const authHeader = req.headers.authorization;
-    const headerToken = typeof authHeader === 'string'
-      ? (authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader.replace('Bearer ', ''))
-      : undefined;
-    const q = req.query as Record<string, unknown>;
-    const token = headerToken || (q.api_token as string) || (q.token as string) || (req.headers['x-api-token'] as string);
-    return token === apiToken;
-  };
-  const parseOptionalBoolean = (value: unknown): boolean | undefined => {
-    if (typeof value === 'boolean') return value;
-    if (value === 'true' || value === '1' || value === 1) return true;
-    if (value === 'false' || value === '0' || value === 0) return false;
-    return undefined;
-  };
-  const validationError = (message: string) => Object.assign(new Error(message), { status: 422 });
-  const unauthorizedError = () => Object.assign(new Error('Unauthorized'), { status: 401 });
+function parseOptionalBoolean(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (value === 'true' || value === '1' || value === 1) return true;
+  if (value === 'false' || value === '0' || value === 0) return false;
+  return undefined;
+}
+
+function validationError(message: string) {
+  return Object.assign(new Error(message), { status: 422 });
+}
+
+function validateTranslateBody(
+  body: unknown,
+  allowedKeys: Set<string>
+): { from: string; to: string; html: boolean; record: Record<string, unknown> } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw validationError('Invalid request body');
+  }
+  const record = body as Record<string, unknown>;
+  const { from, to, html: rawHtml } = record;
+  if (typeof from !== 'string' || typeof to !== 'string') {
+    throw validationError('Invalid request parameters');
+  }
+  let html = false;
+  if (rawHtml !== undefined) {
+    const coerced = parseOptionalBoolean(rawHtml);
+    if (coerced === undefined) throw validationError('Invalid html parameter');
+    html = coerced;
+  }
+  for (const key in record) {
+    if (!allowedKeys.has(key)) {
+      throw validationError(`Excess property '${key}' is not allowed`);
+    }
+  }
+  return { from, to, html, record };
+}
+
+function registerHotTranslateRoutes(app: Express) {
   let cachedHotDeps: {
     utils: typeof import('@/utils/index.js');
     services: typeof import('@/services/index.js');
@@ -227,31 +248,31 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
     return cachedHotDeps = { utils, services };
   };
 
+  const singleAllowedKeys = new Set(['from', 'to', 'text', 'html']);
+  const batchAllowedKeys = new Set(['from', 'to', 'texts', 'html']);
+
+  const verifyHotAuth = (req: Request) => {
+    const token = extractRequestToken(req, { allowRawAuth: true });
+    if (!verifyApiToken(token)) {
+      throw new UnauthorizedError();
+    }
+  };
+
   // Direct hot handlers bypass tsoa ExpressTemplateService validation + Promise.any auth per request.
   app.post('/translate', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      if (!verifyHotRouteAuth(req)) return next(unauthorizedError());
-      const body = req.body;
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        return next(validationError('Invalid request body'));
-      }
-      const { from, to, text, html: rawHtml } = body as Record<string, unknown>;
-      if (typeof from !== 'string' || typeof to !== 'string' || typeof text !== 'string') {
-        return next(validationError('Invalid request parameters'));
-      }
-      let html = false;
-      if (rawHtml !== undefined) {
-        const coerced = parseOptionalBoolean(rawHtml);
-        if (coerced === undefined) return next(validationError('Invalid html parameter'));
-        html = coerced;
-      }
-      for (const key in body) {
-        if (key !== 'from' && key !== 'to' && key !== 'text' && key !== 'html') {
-          return next(validationError(`Excess property '${key}' is not allowed`));
-        }
+      verifyHotAuth(req);
+      const { from, to, html, record } = validateTranslateBody(req.body, singleAllowedKeys);
+      if (typeof record.text !== 'string') {
+        throw validationError('Invalid request parameters');
       }
       const { utils, services } = cachedHotDeps ?? await loadHotDeps();
-      const result = await services.translateWithPivot(utils.NormalizeLanguageCode(from), utils.NormalizeLanguageCode(to), text, html);
+      const result = await services.translateWithPivot(
+        utils.NormalizeLanguageCode(from),
+        utils.NormalizeLanguageCode(to),
+        record.text,
+        html
+      );
       res.json({ result });
     } catch (error) {
       next(error);
@@ -260,37 +281,42 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
 
   app.post('/translate/batch', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      if (!verifyHotRouteAuth(req)) return next(unauthorizedError());
-      const body = req.body;
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        return next(validationError('Invalid request body'));
-      }
-      const { from, to, texts, html: rawHtml } = body as Record<string, unknown>;
-      if (typeof from !== 'string' || typeof to !== 'string' || !Array.isArray(texts)) {
-        return next(validationError('Invalid request parameters'));
+      verifyHotAuth(req);
+      const { from, to, html, record } = validateTranslateBody(req.body, batchAllowedKeys);
+      const texts = record.texts;
+      if (!Array.isArray(texts)) {
+        throw validationError('Invalid request parameters');
       }
       for (let i = 0; i < texts.length; i++) {
-        if (typeof texts[i] !== 'string') return next(validationError('Invalid texts item'));
-      }
-      let html = false;
-      if (rawHtml !== undefined) {
-        const coerced = parseOptionalBoolean(rawHtml);
-        if (coerced === undefined) return next(validationError('Invalid html parameter'));
-        html = coerced;
-      }
-      for (const key in body) {
-        if (key !== 'from' && key !== 'to' && key !== 'texts' && key !== 'html') {
-          return next(validationError(`Excess property '${key}' is not allowed`));
-        }
+        if (typeof texts[i] !== 'string') throw validationError('Invalid texts item');
       }
       const { utils, services } = cachedHotDeps ?? await loadHotDeps();
-      const results = await services.translateBatchWithPivot(utils.NormalizeLanguageCode(from), utils.NormalizeLanguageCode(to), texts as string[], html);
+      const results = await services.translateBatchWithPivot(
+        utils.NormalizeLanguageCode(from),
+        utils.NormalizeLanguageCode(to),
+        texts as string[],
+        html
+      );
       res.json({ results });
     } catch (error) {
       next(error);
     }
   });
+}
 
+export function createApp(): Express {
+  const config = getConfig();
+  const app = express();
+
+  app.use(requestId());
+  app.use(express.json({ limit: config.maxBodySize }));
+  app.use(cors());
+  if (config.logRequests) {
+    app.use(requestLogger());
+  }
+
+  registerSettingsRoutes(app);
+  registerHotTranslateRoutes(app);
   RegisterRoutes(app);
 
   const handleDeeplxRoute = (withPathToken: boolean) => async (req: Request, res: Response, next: NextFunction) => {
@@ -326,14 +352,19 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
   }, swaggerStatic, swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
   app.get('/', (_, res) => res.redirect(301, '/ui/'));
-
   app.use((_, res) => res.status(404).send('404'));
-
   app.use(errorHandler());
 
+  return app;
+}
+
+export async function startServer({ handleSignals = true, signal }: { handleSignals?: boolean; signal?: AbortSignal } = {}) {
+  const config = getConfig();
+  const app = createApp();
   const server = createServer(app);
   const listening = new AbortController();
   let stopping: Promise<void> | undefined;
+
   const stop = () => stopping ??= (async () => {
     logger.info('Shutting down server...');
     listening.abort(signal?.aborted ? signal.reason : new Error('Server startup interrupted by shutdown'));
@@ -351,6 +382,7 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
     }
     logger.info('Server shutdown complete');
   })();
+
   const abort = () => { void stop().catch(error => logger.error(`Server shutdown failed: ${error}`)); };
   let shuttingDown = false;
   const shutdown = async () => {
@@ -364,12 +396,14 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
     finally { clearTimeout(timeout); }
     process.exit(0);
   };
+
   if (handleSignals) {
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
   }
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
+
   try {
     listening.signal.throwIfAborted();
     logger.info('Initializing MTranServer...');
@@ -400,12 +434,15 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
     await stop();
     throw error;
   }
+
   logger.important(`MTranServer v${VERSION} is running!`);
   logger.important(`Web UI: http://${config.host}:${config.port}/ui/`);
   logger.important(`Swagger Docs: http://${config.host}:${config.port}/docs/`);
   logger.important(`Log level set to: ${config.logLevel}`);
 
-  if (config.checkUpdate) checkForUpdate();
+  if (config.checkUpdate && !config.enableOfflineMode) {
+    checkForUpdate();
+  }
 
   return { server, stop };
 }

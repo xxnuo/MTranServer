@@ -1,4 +1,5 @@
 import { Controller, Post, Body, Route, Tags, Security, SuccessResponse } from 'tsoa';
+import { normalizeLangPair, translatePluginBatch, translatePluginText } from './common.js';
 
 interface KissTranslateRequest {
   from: string;
@@ -23,21 +24,17 @@ export class KissController extends Controller {
   @Security('api_token')
   @SuccessResponse('200', 'Success')
   public async translate(@Body() body: KissTranslateRequest): Promise<KissTranslateResponse> {
-    const { NormalizeLanguageCode } = await import('@/utils/index.js');
-    const { translateWithPivot, translateBatchWithPivot } = await import('@/services/index.js');
-
-    const fromLang = NormalizeLanguageCode(body.from);
-    const toLang = NormalizeLanguageCode(body.to);
+    const { from: fromLang, to: toLang } = await normalizeLangPair(body.from, body.to, '');
 
     if (body.texts && Array.isArray(body.texts) && body.texts.length > 0) {
-      const results = await translateBatchWithPivot(fromLang, toLang, body.texts, false);
+      const results = await translatePluginBatch(fromLang, toLang, body.texts, false);
       return {
         translations: results.map(text => ({ text, src: body.from })),
       };
     }
 
     if (body.text) {
-      const result = await translateWithPivot(fromLang, toLang, body.text, false);
+      const result = await translatePluginText(fromLang, toLang, body.text, false);
       return {
         text: result,
         src: body.from,

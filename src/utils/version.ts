@@ -7,9 +7,12 @@ export function getLargestVersion(versions: string[]): string {
   });
 }
 
-function compareVersions(v1: string, v2: string): number {
-  const parts1 = v1.split('.').map(p => parseInt(p, 10) || 0);
-  const parts2 = v2.split('.').map(p => parseInt(p, 10) || 0);
+/**
+ * Compares two dot-separated version strings (ignoring an optional leading `v`).
+ */
+export function compareVersions(v1: string, v2: string): number {
+  const parts1 = v1.replace(/^v/i, '').split('.').map(p => parseInt(p, 10) || 0);
+  const parts2 = v2.replace(/^v/i, '').split('.').map(p => parseInt(p, 10) || 0);
 
   const maxLength = Math.max(parts1.length, parts2.length);
 

@@ -53,6 +53,7 @@ function compareVersions(current, latest) {
 }
 
 async function checkForUpdate() {
+  if (!desktopConfig?.server?.checkUpdate || desktopConfig?.server?.enableOfflineMode) return;
   try {
     const response = await fetch(releasesUrl, {
       headers: { 'Accept': 'text/html' },
@@ -304,11 +305,13 @@ export async function startDesktop() {
 
   const started = await startServer();
   if (!started) {
-    app.quit();
+    if (!app.isQuitting) app.quit();
     return;
   }
 
-  checkForUpdate();
+  if (desktopConfig.server.checkUpdate && !desktopConfig.server.enableOfflineMode) {
+    checkForUpdate();
+  }
 
   const getConfigResponse = async () => buildDesktopResponse();
   const applyConfig = async (config, { deferRestart = false } = {}) => {

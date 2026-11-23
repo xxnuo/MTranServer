@@ -41,6 +41,7 @@ export function getDefaultDesktopConfig() {
       logConsole: true,
       logRequests: false,
       maxSentenceLength: 512,
+      fullwidthZhPunctuation: true,
       checkUpdate: true,
       cacheSize: 1000,
       fast: false,
@@ -94,6 +95,9 @@ function normalizeConfig(input, { strict = false } = {}) {
       logConsole: typeof server.logConsole === 'boolean' ? server.logConsole : defaults.server.logConsole,
       logRequests: typeof server.logRequests === 'boolean' ? server.logRequests : defaults.server.logRequests,
       maxSentenceLength: normalizeNumber(server.maxSentenceLength, defaults.server.maxSentenceLength, { min: 1 }),
+      fullwidthZhPunctuation: typeof server.fullwidthZhPunctuation === 'boolean'
+        ? server.fullwidthZhPunctuation
+        : defaults.server.fullwidthZhPunctuation,
       checkUpdate: typeof server.checkUpdate === 'boolean' ? server.checkUpdate : defaults.server.checkUpdate,
       cacheSize: normalizeNumber(server.cacheSize, defaults.server.cacheSize, { min: 0 }),
       fast: typeof server.fast === 'boolean' ? server.fast : server.lexicalShortlist === true,
@@ -120,11 +124,6 @@ function getDiffConfig(config) {
     diff.server = serverDiff;
   }
   return diff;
-}
-
-function isConfigDefault(config) {
-  const diff = getDiffConfig(config);
-  return Object.keys(diff).length === 0;
 }
 
 export async function loadDesktopConfig() {

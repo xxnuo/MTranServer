@@ -1,4 +1,5 @@
 import { Controller, Get, Route, Tags, SuccessResponse } from 'tsoa';
+import { getVersionModule } from './plugins/common.js';
 
 interface VersionResponse {
   version: string;
@@ -14,7 +15,7 @@ export class SystemController extends Controller {
   @Get('version')
   @SuccessResponse('200', 'Success')
   public async getVersion(): Promise<VersionResponse> {
-    const { getVersion } = await import('@/version/index.js');
+    const { getVersion } = await getVersionModule();
     return { version: getVersion() };
   }
 

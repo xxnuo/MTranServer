@@ -1,4 +1,6 @@
 import { Controller, Post, Body, Route, Tags, SuccessResponse, Header, Query, Path } from 'tsoa';
+import { extractAuthHeaderToken, UnauthorizedError } from '@/middleware/auth.js';
+import { normalizeLangPair, translatePluginText } from './common.js';
 
 export interface DeeplxTranslateRequest {
   text: string;
@@ -27,9 +29,7 @@ export function extractDeeplxToken(options: DeeplxAuthOptions): string {
     return options.pathToken;
   }
   if (options.authorization) {
-    return options.authorization.startsWith('Bearer ')
-      ? options.authorization.slice(7)
-      : options.authorization;
+    return extractAuthHeaderToken(options.authorization, ['Bearer '], true);
   }
   if (options.tokenQuery) {
     return options.tokenQuery;
@@ -41,42 +41,28 @@ export async function handleDeeplxTranslate(
   body: DeeplxTranslateRequest,
   options: DeeplxAuthOptions = {}
 ): Promise<DeeplxTranslateResponse> {
-  const { NormalizeLanguageCode } = await import('@/utils/index.js');
-  const { translateWithPivot } = await import('@/services/index.js');
   const { getConfig } = await import('@/config/index.js');
+  const apiToken = getConfig().apiToken;
 
-  const config = getConfig();
-  const apiToken = config.apiToken;
-
-  if (apiToken) {
-    const token = extractDeeplxToken(options);
-    if (token !== apiToken) {
-      throw Object.assign(new Error('Unauthorized'), { status: 401 });
-    }
+  if (apiToken && extractDeeplxToken(options) !== apiToken) {
+    throw new UnauthorizedError();
   }
 
   if (!body || typeof body !== 'object' || typeof body.text !== 'string' || typeof body.target_lang !== 'string') {
     throw Object.assign(new Error('Invalid request parameters'), { status: 422 });
   }
 
-  const sourceLang = body.source_lang ? NormalizeLanguageCode(body.source_lang) : 'auto';
-  const targetLang = NormalizeLanguageCode(body.target_lang);
-
-  const text = body.text;
-
-  // Use pivot translation. Assuming plain text for simplicity as per DeepLX usual usage.
-  const result = await translateWithPivot(sourceLang, targetLang, text, false);
-
-  const id = Math.floor(Math.random() * 10000000000);
+  const { from: sourceLang, to: targetLang } = await normalizeLangPair(body.source_lang, body.target_lang);
+  const result = await translatePluginText(sourceLang, targetLang, body.text, false);
 
   return {
     alternatives: [],
     code: 200,
     data: result,
-    id: id,
+    id: Math.floor(Math.random() * 10000000000),
     method: 'Free',
     source_lang: sourceLang.toUpperCase(),
-    target_lang: targetLang.toUpperCase()
+    target_lang: targetLang.toUpperCase(),
   };
 }
 

@@ -70,10 +70,14 @@ function hasFlag(flag: string): boolean {
   return process.argv.includes(flag);
 }
 
-function getString(flag: string, envKey: string, defaultValue: string): string {
+function getString(flag: string, envKey: string, defaultValue: string, allowEmpty = false): string {
   const argVal = getArgValue(flag);
   if (argVal !== null) return argVal;
-  return process.env[envKey] || defaultValue;
+  const envVal = process.env[envKey];
+  if (allowEmpty ? envVal !== undefined : Boolean(envVal)) {
+    return envVal as string;
+  }
+  return defaultValue;
 }
 
 function getBool(flag: string, envKey: string, defaultValue: boolean): boolean {
@@ -219,7 +223,7 @@ export function getConfig(): Config {
     maxBodySize: getString('--max-body-size', 'MT_MAX_BODY_SIZE', fileConfig.maxBodySize || '10mb'),
     fullwidthZhPunctuation: getBool('--fullwidth-zh-punctuation', 'MT_FULLWIDTH_ZH_PUNCTUATION', fileConfig.fullwidthZhPunctuation ?? true),
 
-    apiToken: getString('--api-token', 'MT_API_TOKEN', fileConfig.apiToken || ''),
+    apiToken: getString('--api-token', 'MT_API_TOKEN', fileConfig.apiToken || '', true),
 
     logToFile: getBool('--log-to-file', 'MT_LOG_TO_FILE', fileConfig.logToFile ?? false),
     logConsole: getBool('--log-console', 'MT_LOG_CONSOLE', fileConfig.logConsole ?? true),

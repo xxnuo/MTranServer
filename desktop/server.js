@@ -15,7 +15,7 @@ const valueFlags = new Set([
   '--worker-idle-timeout',
   '--workers-per-language',
   '--api-token',
-  '--max-length-break',
+  '--max-sentence-length',
   '--cache-size'
 ]);
 
@@ -27,6 +27,8 @@ const booleanFlags = new Set([
   '--log-console',
   '--no-log-console',
   '--log-requests',
+  '--fullwidth-zh-punctuation',
+  '--no-fullwidth-zh-punctuation',
   '--check-update',
   '--no-check-update',
   '--fast',
@@ -77,6 +79,7 @@ function applyConfigToEnv(config) {
   process.env.MT_LOG_CONSOLE = String(config.logConsole);
   process.env.MT_LOG_REQUESTS = String(config.logRequests);
   process.env.MT_MAX_SENTENCE_LENGTH = String(config.maxSentenceLength);
+  process.env.MT_FULLWIDTH_ZH_PUNCTUATION = String(config.fullwidthZhPunctuation ?? true);
   process.env.MT_CHECK_UPDATE = String(config.checkUpdate);
   process.env.MT_CACHE_SIZE = String(config.cacheSize);
   process.env.MT_FAST = String(config.fast ?? config.lexicalShortlist ?? false);
