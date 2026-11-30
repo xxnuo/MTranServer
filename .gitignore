@@ -31,3 +31,10 @@ src/assets/swagger.ts
 /config
 pnpm-lock.yaml
 pnpm-workspace.yaml
+.DS_Store
+*.tsbuildinfo
+/coverage
+/release-assets
+release_body.md
+__pycache__/
+*.py[cod]

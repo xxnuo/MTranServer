@@ -1,50 +1,26 @@
 import argparse
 import concurrent.futures
-import datetime
-import hashlib
 import json
 import math
 import os
 import pathlib
-import socket
 import statistics
 import subprocess
 import time
-import urllib.request
 
+from benchmark_common import (
+    build_mtran_server_command,
+    free_port,
+    http_json as request,
+    proc_stats as process_stats,
+    sha256_file as sha,
+    stop_process,
+    utc_now_iso as now,
+    wait_ready,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PAIRS = ("en_zh-Hans", "zh-Hans_en")
-
-
-def sha(path):
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
-
-
-def now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-
-def request(url, data=None):
-    req = urllib.request.Request(
-        url, data=None if data is None else json.dumps(data).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=180) as response:
-        return json.load(response)
-
-
-def process_stats(pid):
-    status = pathlib.Path(f"/proc/{pid}/status").read_text()
-    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-    stat = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return {
-        "cpu_seconds": (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK"),
-        "rss_bytes": int(fields["VmRSS"].split()[0]) * 1024,
-        "peak_rss_bytes": int(fields["VmHWM"].split()[0]) * 1024,
-        "cpus_allowed_list": fields["Cpus_allowed_list"].strip(),
-    }
 
 
 def graphs(model_dir):
@@ -58,13 +34,19 @@ def graphs(model_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ABBA HTTP comparison: ONNX baseline versus native-async; Linux, preinstalled Node and models.")
-    parser.add_argument('--standard', action='store_true', help='Compare ordinary mode instead of Fast')
+    parser = argparse.ArgumentParser(
+        description="ABBA HTTP comparison: ONNX baseline versus native-async; Linux, preinstalled Node and models."
+    )
+    parser.add_argument("--standard", action="store_true", help="Compare ordinary mode instead of Fast")
     for name in ("baseline", "candidate", "model-dir", "config-dir", "output"):
         parser.add_argument("--" + name, type=pathlib.Path, required=True)
     args = parser.parse_args()
     args.baseline, args.candidate = args.baseline.resolve(), args.candidate.resolve()
-    args.model_dir, args.config_dir, args.output = args.model_dir.resolve(), args.config_dir.resolve(), args.output.absolute()
+    args.model_dir, args.config_dir, args.output = (
+        args.model_dir.resolve(),
+        args.config_dir.resolve(),
+        args.output.absolute(),
+    )
     if not pathlib.Path("/proc/self/status").is_file():
         parser.error("Linux /proc is required")
     if args.output.exists() or args.output.is_symlink():
@@ -111,12 +93,20 @@ def main():
         parser.error("baseline and candidate must use the same ORT versions")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = {
-        "started_at": now(), "completed": False, "fast": not args.standard, "order": ["baseline", "candidate", "candidate", "baseline"],
+        "started_at": now(),
+        "completed": False,
+        "fast": not args.standard,
+        "order": ["baseline", "candidate", "candidate", "baseline"],
         "input": {"path": str(corpus_path), "sha256": sha(corpus_path)},
-        "script_sha256": sha(pathlib.Path(__file__)), "artifacts": artifacts,
-        "model_dir": str(args.model_dir), "config_dir": str(args.config_dir),
-        "cpu": {"count": os.cpu_count(), "affinity": sorted(os.sched_getaffinity(0)),
-                "cpuinfo": pathlib.Path("/proc/cpuinfo").read_text()},
+        "script_sha256": sha(pathlib.Path(__file__)),
+        "artifacts": artifacts,
+        "model_dir": str(args.model_dir),
+        "config_dir": str(args.config_dir),
+        "cpu": {
+            "count": os.cpu_count(),
+            "affinity": sorted(os.sched_getaffinity(0)),
+            "cpuinfo": pathlib.Path("/proc/cpuinfo").read_text(),
+        },
         "inherited_uv_threadpool_size": os.environ.get("UV_THREADPOOL_SIZE"),
         "records": [],
     }
@@ -135,32 +125,30 @@ def main():
             log_dir.mkdir()
             for block, mode in enumerate(report["order"]):
                 bundle = getattr(args, mode)
-                with socket.socket() as sock:
-                    sock.bind(("127.0.0.1", 0))
-                    port = sock.getsockname()[1]
+                port = free_port()
                 url = f"http://127.0.0.1:{port}"
-                command = [
-                    "node", str(bundle), "--host", "127.0.0.1", "--port", str(port),
-                    "--no-fast" if args.standard else "--fast", "--workers-per-language", "0", "--cache-size", "0",
-                    "--worker-idle-timeout", "3600", "--api-token", "",
-                    "--offline", "--no-ui", "--no-check-update", "--log-level", "info",
-                    "--fullwidth-zh-punctuation=false", "--model-dir", str(args.model_dir),
-                    "--config-dir", str(args.config_dir), "--log-dir", str(log_dir),
-                ]
-                env = {**os.environ, "MT_CPU_ONLY": "true", "MT_API_TOKEN": "", "MT_LOG_REQUESTS": "false", "MT_LOG_TO_FILE": "false"}
+                command = build_mtran_server_command(
+                    bundle,
+                    port,
+                    fast=not args.standard,
+                    model_dir=args.model_dir,
+                    config_dir=args.config_dir,
+                    log_dir=log_dir,
+                    api_token="",
+                    worker_idle_timeout=3600,
+                    log_level="info",
+                )
+                env = {
+                    **os.environ,
+                    "MT_CPU_ONLY": "true",
+                    "MT_API_TOKEN": "",
+                    "MT_LOG_REQUESTS": "false",
+                    "MT_LOG_TO_FILE": "false",
+                }
                 with (log_dir / f"{block}-{mode}.log").open("x") as log:
                     proc = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=log, env=env)
                     try:
-                        for _ in range(300):
-                            if proc.poll() is not None:
-                                raise RuntimeError(f"{mode} exited; see {log.name}")
-                            try:
-                                state = request(url + "/ui/api/settings")
-                                break
-                            except (OSError, ValueError):
-                                time.sleep(.1)
-                        else:
-                            raise RuntimeError(f"{mode} readiness timeout; see {log.name}")
+                        state = wait_ready(proc, url + "/ui/api/settings", label=mode, log_name=log.name)
                         settings = state["config"]["server"]
                         assert settings["fast"] == (not args.standard) and settings["cacheSize"] == 0, settings
                         assert settings["workersPerLanguage"] == 0, settings
@@ -186,8 +174,14 @@ def main():
 
                         def runtimes():
                             engines = request(url + "/ui/api/settings")["engines"]
-                            assert {(r["from"], r["to"]) for r in engines} == {("en", "zh-Hans"), ("zh-Hans", "en")}, engines
-                            assert all(r["provider"] == "cpu" and ((r.get("runtime") == "native-async") == (mode == "candidate")) for r in engines), engines
+                            assert {(r["from"], r["to"]) for r in engines} == {
+                                ("en", "zh-Hans"),
+                                ("zh-Hans", "en"),
+                            }, engines
+                            assert all(
+                                r["provider"] == "cpu" and ((r.get("runtime") == "native-async") == (mode == "candidate"))
+                                for r in engines
+                            ), engines
                             return engines
 
                         runtimes()
@@ -204,14 +198,23 @@ def main():
                                 after = process_stats(proc.pid)
                                 latencies = sorted(latency for latency, _ in results)
                                 row = {
-                                    "block": block, "mode": mode, "group": group, "concurrency": concurrency,
-                                    "started_at": started_at, "ended_at": ended_at, "requests": len(jobs),
-                                    "elapsed_seconds": elapsed, "rps": len(jobs) / elapsed,
-                                    "p50_ms": statistics.median(latencies), "p95_ms": latencies[math.ceil(.95 * len(latencies)) - 1],
+                                    "block": block,
+                                    "mode": mode,
+                                    "group": group,
+                                    "concurrency": concurrency,
+                                    "started_at": started_at,
+                                    "ended_at": ended_at,
+                                    "requests": len(jobs),
+                                    "elapsed_seconds": elapsed,
+                                    "rps": len(jobs) / elapsed,
+                                    "p50_ms": statistics.median(latencies),
+                                    "p95_ms": latencies[math.ceil(0.95 * len(latencies)) - 1],
                                     "cpu_seconds": after["cpu_seconds"] - before["cpu_seconds"],
                                     "cpu_cores": (after["cpu_seconds"] - before["cpu_seconds"]) / elapsed,
-                                    "rss_bytes": after["rss_bytes"], "peak_rss_bytes": after["peak_rss_bytes"],
-                                    "cpus_allowed_list": after["cpus_allowed_list"], "runtimes": runtimes(),
+                                    "rss_bytes": after["rss_bytes"],
+                                    "peak_rss_bytes": after["peak_rss_bytes"],
+                                    "cpus_allowed_list": after["cpus_allowed_list"],
+                                    "runtimes": runtimes(),
                                     "all_responses_exact": True,
                                 }
                                 report["records"].append(row)
@@ -219,12 +222,7 @@ def main():
                                 print(json.dumps({k: v for k, v in row.items() if k != "runtimes"}), flush=True)
                         assert graphs(args.model_dir) == model_graphs, "model graphs changed during measurement"
                     finally:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait()
+                        stop_process(proc)
             for mode, info in artifacts.items():
                 assert sha(getattr(args, mode)) == info["bundle"]["sha256"], "bundle changed during benchmark"
                 assert sha(pathlib.Path(info["library"])) == info["ort_library_sha256"], "ORT library changed"

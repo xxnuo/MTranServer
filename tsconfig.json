@@ -39,7 +39,6 @@
     "dist",
     "tests",
     "deprecated",
-    "src/assets/ui.ts",
     "ui"
   ]
 }

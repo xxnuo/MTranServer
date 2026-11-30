@@ -1,43 +1,16 @@
-import fs from "fs";
-import path from "path";
+import path from 'node:path';
+import { generateAssetMap } from './asset-map';
 
-const distDir = "node_modules/swagger-ui-dist";
-const outputFile = "src/assets/swagger.ts";
-
-const neededExtensions = [".css", ".js", ".png"];
+const neededExtensions = new Set(['.css', '.js', '.png']);
 const excludePatterns = [/\.map$/, /^index\./, /absolute-path/, /-es-bundle/];
 
-const files = fs
-  .readdirSync(distDir)
-  .filter((f) => {
-    const ext = path.extname(f);
-    if (!neededExtensions.includes(ext)) return false;
-    if (excludePatterns.some((p) => p.test(f))) return false;
-    return true;
-  })
-  .map((f) => path.join(distDir, f));
+const files = generateAssetMap({
+  sourceDir: 'node_modules/swagger-ui-dist',
+  outputFile: 'src/assets/swagger.ts',
+  exportName: 'swaggerAssets',
+  filter: (filename) =>
+    neededExtensions.has(path.extname(filename)) &&
+    !excludePatterns.some((pattern) => pattern.test(filename)),
+});
 
-const imports = files
-  .map((file, i) => {
-    const relativePath = path.relative(path.dirname(outputFile), file);
-    const importPath = (relativePath.startsWith(".") ? relativePath : `./${relativePath}`).replace(/\\/g, "/");
-    return `import _asset${i} from "${importPath}" with { type: "file" };`;
-  })
-  .join("\n");
-
-const assetMap = files
-  .map((file, i) => {
-    const urlPath = "/" + path.basename(file);
-    return `  "${urlPath}": _asset${i}`;
-  })
-  .join(",\n");
-
-const code = `${imports}
-
-export const swaggerAssets: Record<string, string> = {
-${assetMap}
-};
-`;
-
-await Bun.write(outputFile, code);
-console.log(`Generated ${outputFile} with ${files.length} assets`);
+console.log(`Generated src/assets/swagger.ts with ${files.length} assets`);

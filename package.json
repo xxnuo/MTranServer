@@ -14,7 +14,6 @@
   },
   "files": [
     "dist",
-    "assets",
     "scripts/build-metal.ts",
     "scripts/build-cuda.ts",
     "scripts/install-runtime.mjs",
