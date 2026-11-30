@@ -16,6 +16,7 @@ import {
 import type {
   GetSharedHyMt3EngineOptions,
   HyMt3DeviceMode,
+  HyMt3DraftBatchProvider,
   HyMt3DraftProvider,
   HyMt3Provider,
   HyMt3RuntimeInfo,
@@ -39,11 +40,29 @@ interface TranslateBackendRequest {
   specDraftLen?: number;
 }
 
+interface TranslateBatchBackendItem {
+  suffixIds: Int32Array;
+  draftIds?: Int32Array | null;
+  maxNewTokens?: number;
+}
+
+interface TranslateBatchBackendRequest {
+  sharedPrefixIds?: Int32Array;
+  items: TranslateBatchBackendItem[];
+  shortlistIds?: Int32Array | null;
+  eosTokenId: number;
+  stopTokenIds?: number[];
+  repetitionPenalty: number;
+  ngramSpeculative?: boolean;
+  specDraftLen?: number;
+}
+
 interface LlmBackendSession {
   readonly provider: HyMt3Provider;
   readonly runtime: HyMt3RuntimeKind;
   readonly deviceName?: string;
   translate(req: TranslateBackendRequest): Promise<Int32Array>;
+  translateBatch(req: TranslateBatchBackendRequest): Promise<Int32Array[]>;
   close(): Promise<void>;
 }
 
@@ -101,6 +120,7 @@ export class GpuWorkerClient implements LlmBackendSession {
   } | null = null;
   private closed = false;
   private exitError: Error | null = null;
+  private ioQueue: Promise<unknown> = Promise.resolve();
 
   private constructor(
     proc: ChildProcess,
@@ -202,67 +222,149 @@ export class GpuWorkerClient implements LlmBackendSession {
     }
   }
 
-  async translate(req: TranslateBackendRequest): Promise<Int32Array> {
-    const prefix = req.prefixIds ?? new Int32Array(0);
-    const suffix = req.suffixIds;
-    const shortlist = req.shortlistIds ?? new Int32Array(0);
-    const draft = req.draftIds ?? new Int32Array(0);
-    const stop = req.stopTokenIds ?? [req.eosTokenId];
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.ioQueue.then(fn, fn);
+    this.ioQueue = next.catch(() => {});
+    return next;
+  }
 
-    const headerBytes =
-      4 + // cmd
-      4 + prefix.length * 4 +
-      4 + suffix.length * 4 +
-      4 + shortlist.length * 4 +
-      4 + draft.length * 4 +
-      4 + stop.length * 4 +
-      4 + // eosTokenId
-      4 + // maxNewTokens
-      4 + // repetitionPenalty
-      4; // flags
+  translate(req: TranslateBackendRequest): Promise<Int32Array> {
+    return this.runSerialized(async () => {
+      const prefix = req.prefixIds ?? new Int32Array(0);
+      const suffix = req.suffixIds;
+      const shortlist = req.shortlistIds ?? new Int32Array(0);
+      const draft = req.draftIds ?? new Int32Array(0);
+      const stop = req.stopTokenIds ?? [req.eosTokenId];
 
-    const buf = Buffer.allocUnsafe(headerBytes);
-    let off = 0;
-    const writeU32 = (v: number) => { buf.writeUInt32LE(v >>> 0, off); off += 4; };
-    const writeI32 = (v: number) => { buf.writeInt32LE(v | 0, off); off += 4; };
-    const writeI32Arr = (arr: ArrayLike<number>) => {
-      writeU32(arr.length);
-      for (let i = 0; i < arr.length; i++) writeI32(arr[i]);
-    };
+      const headerBytes =
+        4 + // cmd
+        4 + prefix.length * 4 +
+        4 + suffix.length * 4 +
+        4 + shortlist.length * 4 +
+        4 + draft.length * 4 +
+        4 + stop.length * 4 +
+        4 + // eosTokenId
+        4 + // maxNewTokens
+        4 + // repetitionPenalty
+        4; // flags
 
-    writeU32(1); // cmd = translate
-    writeI32Arr(prefix);
-    writeI32Arr(suffix);
-    writeI32Arr(shortlist);
-    writeI32Arr(draft);
-    writeI32Arr(stop);
-    writeI32(req.eosTokenId);
-    writeU32(req.maxNewTokens ?? 2048);
-    buf.writeFloatLE(Math.fround(req.repetitionPenalty), off);
-    off += 4;
-    const specDraftLen = Math.max(1, Math.min(255, req.specDraftLen ?? 4));
-    const flags = (req.ngramSpeculative === false ? 0 : 1) | ((specDraftLen & 0xff) << 8);
-    writeU32(flags);
+      const buf = Buffer.allocUnsafe(headerBytes);
+      let off = 0;
+      const writeU32 = (v: number) => { buf.writeUInt32LE(v >>> 0, off); off += 4; };
+      const writeI32 = (v: number) => { buf.writeInt32LE(v | 0, off); off += 4; };
+      const writeI32Arr = (arr: ArrayLike<number>) => {
+        writeU32(arr.length);
+        for (let i = 0; i < arr.length; i++) writeI32(arr[i]);
+      };
 
-    await this.writeStdin(buf);
+      writeU32(1); // cmd = translate
+      writeI32Arr(prefix);
+      writeI32Arr(suffix);
+      writeI32Arr(shortlist);
+      writeI32Arr(draft);
+      writeI32Arr(stop);
+      writeI32(req.eosTokenId);
+      writeU32(req.maxNewTokens ?? 2048);
+      buf.writeFloatLE(Math.fround(req.repetitionPenalty), off);
+      off += 4;
+      const specDraftLen = Math.max(1, Math.min(255, req.specDraftLen ?? 8));
+      const flags = (req.ngramSpeculative === false ? 0 : 1) | ((specDraftLen & 0xff) << 8);
+      writeU32(flags);
 
-    const status = await this.readU32();
-    if (status !== 0) {
-      const errLen = await this.readU32();
-      const errMsg = (await this.readExact(errLen)).toString('utf8');
-      throw new Error(`${this.runtime} translate failed: ${errMsg}`);
-    }
+      await this.writeStdin(buf);
 
-    const outLen = await this.readU32();
-    const outBuf = await this.readExact(outLen * 4);
-    // Read trailing stats: prefixHit, forwardCalls, acceptedDraftTokens, prefillMs, decodeMs (5 * 4 = 20B)
-    await this.readExact(20);
+      const status = await this.readU32();
+      if (status !== 0) {
+        const errLen = await this.readU32();
+        const errMsg = (await this.readExact(errLen)).toString('utf8');
+        throw new Error(`${this.runtime} translate failed: ${errMsg}`);
+      }
 
-    const out = new Int32Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      out[i] = outBuf.readInt32LE(i * 4);
-    }
-    return out;
+      const outLen = await this.readU32();
+      const outBuf = await this.readExact(outLen * 4);
+      // Read trailing stats: prefixHit, forwardCalls, acceptedDraftTokens, prefillMs, decodeMs (5 * 4 = 20B)
+      await this.readExact(20);
+
+      const out = new Int32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        out[i] = outBuf.readInt32LE(i * 4);
+      }
+      return out;
+    });
+  }
+
+  translateBatch(req: TranslateBatchBackendRequest): Promise<Int32Array[]> {
+    if (req.items.length === 0) return Promise.resolve([]);
+    return this.runSerialized(async () => {
+      const prefix = req.sharedPrefixIds ?? new Int32Array(0);
+      const shortlist = req.shortlistIds ?? new Int32Array(0);
+      const stop = req.stopTokenIds ?? [req.eosTokenId];
+      const batchSize = req.items.length;
+
+      let totalBytes =
+        4 + // cmd = 3
+        4 + // batchSize
+        4 + prefix.length * 4 +
+        4 + shortlist.length * 4 +
+        4 + stop.length * 4 +
+        4 + // eosTokenId
+        4 + // repPenalty
+        4; // flags
+      for (const item of req.items) {
+        totalBytes += 4 + item.suffixIds.length * 4 + 4 + (item.draftIds?.length ?? 0) * 4 + 4;
+      }
+
+      const buf = Buffer.allocUnsafe(totalBytes);
+      let off = 0;
+      const writeU32 = (v: number) => { buf.writeUInt32LE(v >>> 0, off); off += 4; };
+      const writeI32 = (v: number) => { buf.writeInt32LE(v | 0, off); off += 4; };
+      const writeI32Arr = (arr: ArrayLike<number>) => {
+        writeU32(arr.length);
+        for (let i = 0; i < arr.length; i++) writeI32(arr[i]);
+      };
+
+      writeU32(3); // cmd = translateBatch
+      writeU32(batchSize);
+      writeI32Arr(prefix);
+      writeI32Arr(shortlist);
+      writeI32Arr(stop);
+      writeI32(req.eosTokenId);
+      buf.writeFloatLE(Math.fround(req.repetitionPenalty), off);
+      off += 4;
+      const specDraftLen = Math.max(1, Math.min(255, req.specDraftLen ?? 8));
+      const flags = (req.ngramSpeculative === false ? 0 : 1) | ((specDraftLen & 0xff) << 8);
+      writeU32(flags);
+
+      for (const item of req.items) {
+        writeI32Arr(item.suffixIds);
+        writeI32Arr(item.draftIds ?? new Int32Array(0));
+        writeU32(item.maxNewTokens ?? 2048);
+      }
+
+      await this.writeStdin(buf);
+
+      const status = await this.readU32();
+      if (status !== 0) {
+        const errLen = await this.readU32();
+        const errMsg = (await this.readExact(errLen)).toString('utf8');
+        throw new Error(`${this.runtime} translateBatch failed: ${errMsg}`);
+      }
+
+      const respBatchSize = await this.readU32();
+      const results: Int32Array[] = new Array(respBatchSize);
+      for (let b = 0; b < respBatchSize; b++) {
+        const outLen = await this.readU32();
+        const outBuf = await this.readExact(outLen * 4);
+        const out = new Int32Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          out[i] = outBuf.readInt32LE(i * 4);
+        }
+        results[b] = out;
+      }
+      // Read trailing stats: prefixHit, forwardCalls, acceptedDrafts, prefillMs, decodeMs (5 * 4 = 20B)
+      await this.readExact(20);
+      return results;
+    });
   }
 
   async close(): Promise<void> {
@@ -312,105 +414,128 @@ async function createOrtSession(
   const needsShortlist = session.inputNames.includes('shortlist_ids');
   const needsPenalized = session.inputNames.includes('penalized_ids');
 
+  const runTranslate = async (req: TranslateBackendRequest): Promise<Int32Array> => {
+    const prefixLen = req.prefixIds?.length ?? 0;
+    const suffixLen = req.suffixIds.length;
+    const promptLen = prefixLen + suffixLen;
+    const maxNew = Math.max(1, req.maxNewTokens ?? 2048);
+    const maxSeq = Math.max(512, promptLen + maxNew + 16);
+
+    const prompt = new BigInt64Array(promptLen);
+    if (req.prefixIds) {
+      for (let i = 0; i < prefixLen; i++) prompt[i] = BigInt(req.prefixIds[i]);
+    }
+    for (let i = 0; i < suffixLen; i++) prompt[prefixLen + i] = BigInt(req.suffixIds[i]);
+
+    const kvElemCount = kvHeads * maxSeq * headDim;
+    const pastKeys = Array.from({ length: L }, () => new Float32Array(kvElemCount));
+    const pastValues = Array.from({ length: L }, () => new Float32Array(kvElemCount));
+    const kvShape = [1, kvHeads, maxSeq, headDim];
+
+    const stopSet = new Set<number>([req.eosTokenId]);
+    if (req.stopTokenIds) {
+      for (let i = 0; i < req.stopTokenIds.length; i++) stopSet.add(Number(req.stopTokenIds[i]));
+    }
+
+    const emptyShortlist = needsShortlist
+      ? new ort.Tensor(
+          'int32',
+          req.shortlistIds && req.shortlistIds.length > 0 ? req.shortlistIds : new Int32Array(0),
+          [req.shortlistIds?.length ?? 0]
+        )
+      : null;
+    const emptyPen = needsPenalized
+      ? new ort.Tensor(
+          'int32',
+          req.penalizedIds && req.penalizedIds.length > 0 ? req.penalizedIds : new Int32Array(0),
+          [req.penalizedIds?.length ?? 0]
+        )
+      : null;
+
+    const runStep = async (stepIds: BigInt64Array, startPos: number) => {
+      const s = stepIds.length;
+      const posArr = new BigInt64Array(s);
+      for (let i = 0; i < s; i++) posArr[i] = BigInt(startPos + i);
+
+      const stepInputs: ort.Tensor[] = [];
+      const inputIdsT = new ort.Tensor('int64', stepIds, [1, s]);
+      const posIdsT = new ort.Tensor('int64', posArr, [1, s]);
+      const seqlensT = new ort.Tensor('int32', Int32Array.of(startPos + s - 1), [1]);
+      const totalSeqT = new ort.Tensor('int32', Int32Array.of(startPos + s), [1]);
+      stepInputs.push(inputIdsT, posIdsT, seqlensT, totalSeqT);
+
+      const feeds: Record<string, ort.Tensor> = {
+        input_ids: inputIdsT,
+        pos_ids: posIdsT,
+        seqlens_k: seqlensT,
+        total_seqlen: totalSeqT,
+      };
+      if (emptyShortlist) feeds.shortlist_ids = emptyShortlist;
+      if (emptyPen) feeds.penalized_ids = emptyPen;
+      for (let l = 0; l < L; l++) {
+        const pkT = new ort.Tensor('float32', pastKeys[l], kvShape);
+        const pvT = new ort.Tensor('float32', pastValues[l], kvShape);
+        stepInputs.push(pkT, pvT);
+        feeds[`past_key_${l}`] = pkT;
+        feeds[`past_value_${l}`] = pvT;
+      }
+      const out = await session.run(feeds);
+      try {
+        for (let l = 0; l < L; l++) {
+          const pk = out[`present_key_${l}`]?.data as Float32Array | undefined;
+          const pv = out[`present_value_${l}`]?.data as Float32Array | undefined;
+          if (pk && pk !== pastKeys[l]) pastKeys[l].set(pk);
+          if (pv && pv !== pastValues[l]) pastValues[l].set(pv);
+        }
+        const nextTokens = out.next_tokens.data as BigInt64Array;
+        return Number(nextTokens[s - 1]);
+      } finally {
+        for (const t of stepInputs) t.dispose();
+        for (const t of Object.values(out)) t.dispose();
+      }
+    };
+
+    try {
+      const generated: number[] = [];
+      let nextTok = await runStep(prompt, 0);
+      let pastLen = promptLen;
+      while (!stopSet.has(nextTok) && generated.length < maxNew) {
+        generated.push(nextTok);
+        if (generated.length >= maxNew) break;
+        nextTok = await runStep(BigInt64Array.of(BigInt(nextTok)), pastLen);
+        pastLen += 1;
+      }
+      return Int32Array.from(generated);
+    } finally {
+      emptyShortlist?.dispose();
+      emptyPen?.dispose();
+    }
+  };
+
   return {
     provider,
     runtime: provider === 'cpu' ? 'ort-cpu' : 'ort-gpu',
-    async translate(req) {
-      const prefixLen = req.prefixIds?.length ?? 0;
-      const suffixLen = req.suffixIds.length;
-      const promptLen = prefixLen + suffixLen;
-      const maxNew = Math.max(1, req.maxNewTokens ?? 2048);
-      const maxSeq = Math.max(512, promptLen + maxNew + 16);
-
-      const prompt = new BigInt64Array(promptLen);
-      if (req.prefixIds) {
-        for (let i = 0; i < prefixLen; i++) prompt[i] = BigInt(req.prefixIds[i]);
+    translate: runTranslate,
+    async translateBatch(req) {
+      const results: Int32Array[] = [];
+      for (const item of req.items) {
+        results.push(
+          await runTranslate({
+            prefixIds: req.sharedPrefixIds,
+            suffixIds: item.suffixIds,
+            shortlistIds: req.shortlistIds,
+            penalizedIds: null,
+            eosTokenId: req.eosTokenId,
+            stopTokenIds: req.stopTokenIds,
+            maxNewTokens: item.maxNewTokens,
+            repetitionPenalty: req.repetitionPenalty,
+            draftIds: item.draftIds,
+            ngramSpeculative: req.ngramSpeculative,
+            specDraftLen: req.specDraftLen,
+          })
+        );
       }
-      for (let i = 0; i < suffixLen; i++) prompt[prefixLen + i] = BigInt(req.suffixIds[i]);
-
-      const kvElemCount = kvHeads * maxSeq * headDim;
-      const pastKeys = Array.from({ length: L }, () => new Float32Array(kvElemCount));
-      const pastValues = Array.from({ length: L }, () => new Float32Array(kvElemCount));
-      const kvShape = [1, kvHeads, maxSeq, headDim];
-
-      const stopSet = new Set<number>([req.eosTokenId]);
-      if (req.stopTokenIds) {
-        for (let i = 0; i < req.stopTokenIds.length; i++) stopSet.add(Number(req.stopTokenIds[i]));
-      }
-
-      const emptyShortlist = needsShortlist
-        ? new ort.Tensor(
-            'int32',
-            req.shortlistIds && req.shortlistIds.length > 0 ? req.shortlistIds : new Int32Array(0),
-            [req.shortlistIds?.length ?? 0]
-          )
-        : null;
-      const emptyPen = needsPenalized
-        ? new ort.Tensor(
-            'int32',
-            req.penalizedIds && req.penalizedIds.length > 0 ? req.penalizedIds : new Int32Array(0),
-            [req.penalizedIds?.length ?? 0]
-          )
-        : null;
-
-      const runStep = async (stepIds: BigInt64Array, startPos: number) => {
-        const s = stepIds.length;
-        const posArr = new BigInt64Array(s);
-        for (let i = 0; i < s; i++) posArr[i] = BigInt(startPos + i);
-
-        const stepInputs: ort.Tensor[] = [];
-        const inputIdsT = new ort.Tensor('int64', stepIds, [1, s]);
-        const posIdsT = new ort.Tensor('int64', posArr, [1, s]);
-        const seqlensT = new ort.Tensor('int32', Int32Array.of(startPos + s - 1), [1]);
-        const totalSeqT = new ort.Tensor('int32', Int32Array.of(startPos + s), [1]);
-        stepInputs.push(inputIdsT, posIdsT, seqlensT, totalSeqT);
-
-        const feeds: Record<string, ort.Tensor> = {
-          input_ids: inputIdsT,
-          pos_ids: posIdsT,
-          seqlens_k: seqlensT,
-          total_seqlen: totalSeqT,
-        };
-        if (emptyShortlist) feeds.shortlist_ids = emptyShortlist;
-        if (emptyPen) feeds.penalized_ids = emptyPen;
-        for (let l = 0; l < L; l++) {
-          const pkT = new ort.Tensor('float32', pastKeys[l], kvShape);
-          const pvT = new ort.Tensor('float32', pastValues[l], kvShape);
-          stepInputs.push(pkT, pvT);
-          feeds[`past_key_${l}`] = pkT;
-          feeds[`past_value_${l}`] = pvT;
-        }
-        const out = await session.run(feeds);
-        try {
-          for (let l = 0; l < L; l++) {
-            const pk = out[`present_key_${l}`]?.data as Float32Array | undefined;
-            const pv = out[`present_value_${l}`]?.data as Float32Array | undefined;
-            if (pk && pk !== pastKeys[l]) pastKeys[l].set(pk);
-            if (pv && pv !== pastValues[l]) pastValues[l].set(pv);
-          }
-          const nextTokens = out.next_tokens.data as BigInt64Array;
-          return Number(nextTokens[s - 1]);
-        } finally {
-          for (const t of stepInputs) t.dispose();
-          for (const t of Object.values(out)) t.dispose();
-        }
-      };
-
-      try {
-        const generated: number[] = [];
-        let nextTok = await runStep(prompt, 0);
-        let pastLen = promptLen;
-        while (!stopSet.has(nextTok) && generated.length < maxNew) {
-          generated.push(nextTok);
-          if (generated.length >= maxNew) break;
-          nextTok = await runStep(BigInt64Array.of(BigInt(nextTok)), pastLen);
-          pastLen += 1;
-        }
-        return Int32Array.from(generated);
-      } finally {
-        emptyShortlist?.dispose();
-        emptyPen?.dispose();
-      }
+      return results;
     },
     close: () => session.release(),
   };
@@ -424,6 +549,30 @@ function splitOuterWhitespace(text: string): { before: string; content: string; 
 
 const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
+const COALESCE_WINDOW_MS = 1.5;
+const COALESCE_MAX_BATCH = 16;
+const NATIVE_MAX_BATCH = 32;
+
+interface SegmentInput {
+  before: string;
+  content: string;
+  after: string;
+  sourceIds: Int32Array;
+}
+
+interface CoalesceItem extends SegmentInput {
+  resolve: (out: string) => void;
+  reject: (err: unknown) => void;
+}
+
+interface CoalesceGroup {
+  fromLang: string;
+  toLang: string;
+  items: CoalesceItem[];
+  timer: ReturnType<typeof setTimeout> | null;
+  microtaskScheduled: boolean;
+}
+
 export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   readonly identity: string;
   readonly backend: HyMt3RuntimeInfo;
@@ -433,21 +582,29 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   private closing = false;
   private closed?: Promise<void>;
   private draftProvider?: HyMt3DraftProvider;
+  private draftBatchProvider?: HyMt3DraftBatchProvider;
+  private readonly pendingGroups = new Map<string, CoalesceGroup>();
 
   constructor(
     private readonly prepared: PreparedHyMt3Model,
     private readonly tokenizer: HyMt3Tokenizer,
     private readonly session: LlmBackendSession,
     runtimeInfo: HyMt3RuntimeInfo,
-    draftProvider?: HyMt3DraftProvider
+    draftProvider?: HyMt3DraftProvider,
+    draftBatchProvider?: HyMt3DraftBatchProvider
   ) {
     this.identity = prepared.identity;
     this.backend = runtimeInfo;
     this.draftProvider = draftProvider;
+    this.draftBatchProvider = draftBatchProvider;
   }
 
   setDraftProvider(provider?: HyMt3DraftProvider): void {
     this.draftProvider = provider;
+  }
+
+  setDraftBatchProvider(provider?: HyMt3DraftBatchProvider): void {
+    this.draftBatchProvider = provider;
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -467,53 +624,198 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     return run;
   }
 
-  private async translateSingleSegment(
+  private async resolveDraftTexts(
     fromLang: string,
     toLang: string,
-    content: string,
-    preEncodedSourceIds?: Int32Array
-  ): Promise<string> {
-    const { prefixIds, suffixIds, sourceIds } = this.tokenizer.encodeTranslationPrompt(
-      fromLang,
-      toLang,
-      content,
-      preEncodedSourceIds
-    );
-    const shortlistIds = this.tokenizer.buildShortlist(toLang, sourceIds);
-
-    let draftIds: Int32Array | null = null;
-    if (this.draftProvider) {
+    contents: string[]
+  ): Promise<Array<string | undefined>> {
+    if (contents.length === 0) return [];
+    if (this.draftBatchProvider) {
       try {
-        const draftText = await this.draftProvider(fromLang, toLang, content);
-        if (draftText && draftText.trim()) {
-          draftIds = this.tokenizer.encodePlain(draftText);
-        }
+        const res = await this.draftBatchProvider(fromLang, toLang, contents);
+        if (Array.isArray(res)) return res;
       } catch {
-        draftIds = null;
+        // Fall through to per-item provider or no draft
       }
     }
+    if (this.draftProvider) {
+      return Promise.all(
+        contents.map(async content => {
+          try {
+            return await this.draftProvider!(fromLang, toLang, content);
+          } catch {
+            return undefined;
+          }
+        })
+      );
+    }
+    return new Array<undefined>(contents.length);
+  }
 
-    const maxNewTokens = Math.min(4096, Math.max(64, sourceIds.length * 4 + 64));
+  private async executeSegmentBatch(
+    fromLang: string,
+    toLang: string,
+    segments: SegmentInput[]
+  ): Promise<string[]> {
+    if (segments.length === 0) return [];
+
     const repPenalty = this.prepared.config.recommendedRepetitionPenalty
       ?? (this.prepared.config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
+    const firstPrompt = this.tokenizer.encodeTranslationPrompt(
+      fromLang,
+      toLang,
+      segments[0].content,
+      segments[0].sourceIds
+    );
+    const sharedPrefixIds = firstPrompt.prefixIds;
 
-    const outTokens = await this.enqueue(() =>
-      this.session.translate({
-        prefixIds,
-        suffixIds,
+    const draftTexts = await this.resolveDraftTexts(
+      fromLang,
+      toLang,
+      segments.map(s => s.content)
+    );
+
+    if (segments.length === 1) {
+      const seg = segments[0];
+      const shortlistIds = this.tokenizer.buildShortlist(toLang, seg.sourceIds);
+      const draftText = draftTexts[0];
+      const draftIds = draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
+      const maxNewTokens = Math.min(4096, Math.max(64, seg.sourceIds.length * 4 + 64));
+
+      const outTokens = await this.enqueue(() =>
+        this.session.translate({
+          prefixIds: sharedPrefixIds,
+          suffixIds: firstPrompt.suffixIds,
+          shortlistIds,
+          penalizedIds: null,
+          eosTokenId: this.tokenizer.eosTokenId,
+          stopTokenIds: this.tokenizer.stopTokenIds,
+          maxNewTokens,
+          repetitionPenalty: repPenalty,
+          draftIds,
+          ngramSpeculative: true,
+          specDraftLen: 8,
+        })
+      );
+      const decoded = this.tokenizer.decode(outTokens, { skipSpecialTokens: true });
+      return [seg.before + decoded + seg.after];
+    }
+
+    let totalSourceLen = 0;
+    for (let i = 0; i < segments.length; i++) {
+      totalSourceLen += segments[i].sourceIds.length;
+    }
+    const unionSourceIds = new Int32Array(totalSourceLen);
+    let unionOff = 0;
+    const batchItems: TranslateBatchBackendItem[] = new Array(segments.length);
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      unionSourceIds.set(seg.sourceIds, unionOff);
+      unionOff += seg.sourceIds.length;
+      const prompt = i === 0
+        ? firstPrompt
+        : this.tokenizer.encodeTranslationPrompt(fromLang, toLang, seg.content, seg.sourceIds);
+      const draftText = draftTexts[i];
+      const draftIds = draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
+      const maxNewTokens = Math.min(4096, Math.max(64, seg.sourceIds.length * 4 + 64));
+      batchItems[i] = {
+        suffixIds: prompt.suffixIds,
+        draftIds,
+        maxNewTokens,
+      };
+    }
+
+    const shortlistIds = this.tokenizer.buildShortlist(toLang, unionSourceIds);
+    const tokenOutputs = await this.enqueue(() =>
+      this.session.translateBatch({
+        sharedPrefixIds,
+        items: batchItems,
         shortlistIds,
-        penalizedIds: null,
         eosTokenId: this.tokenizer.eosTokenId,
         stopTokenIds: this.tokenizer.stopTokenIds,
-        maxNewTokens,
         repetitionPenalty: repPenalty,
-        draftIds,
         ngramSpeculative: true,
-        specDraftLen: 4,
+        specDraftLen: 8,
       })
     );
 
-    return this.tokenizer.decode(outTokens, { skipSpecialTokens: true });
+    const outStrings = new Array<string>(segments.length);
+    for (let i = 0; i < segments.length; i++) {
+      const decoded = this.tokenizer.decode(tokenOutputs[i] ?? new Int32Array(0), { skipSpecialTokens: true });
+      outStrings[i] = segments[i].before + decoded + segments[i].after;
+    }
+    return outStrings;
+  }
+
+  private flushCoalesceGroup(key: string): void {
+    const group = this.pendingGroups.get(key);
+    if (!group) return;
+    this.pendingGroups.delete(key);
+    if (group.timer) {
+      clearTimeout(group.timer);
+      group.timer = null;
+    }
+    group.microtaskScheduled = false;
+    if (group.items.length === 0) return;
+
+    this.executeSegmentBatch(group.fromLang, group.toLang, group.items).then(
+      outputs => {
+        for (let i = 0; i < group.items.length; i++) {
+          group.items[i].resolve(outputs[i]);
+        }
+      },
+      err => {
+        for (let i = 0; i < group.items.length; i++) {
+          group.items[i].reject(err);
+        }
+      }
+    );
+  }
+
+  private enqueueCoalescedSegment(
+    fromLang: string,
+    toLang: string,
+    segment: SegmentInput
+  ): Promise<string> {
+    if (this.closing) {
+      return Promise.reject(new Error('Hy-MT3 engine is closing'));
+    }
+    const key = `${fromLang}\0${toLang}`;
+    return new Promise<string>((resolve, reject) => {
+      let group = this.pendingGroups.get(key);
+      if (!group) {
+        group = {
+          fromLang,
+          toLang,
+          items: [],
+          timer: null,
+          microtaskScheduled: false,
+        };
+        this.pendingGroups.set(key, group);
+      }
+      group.items.push({ ...segment, resolve, reject });
+
+      if (group.items.length >= COALESCE_MAX_BATCH) {
+        this.flushCoalesceGroup(key);
+        return;
+      }
+
+      if (!group.timer && !group.microtaskScheduled) {
+        if (this.inFlight > 0) {
+          group.timer = setTimeout(() => {
+            this.flushCoalesceGroup(key);
+          }, COALESCE_WINDOW_MS);
+        } else {
+          group.microtaskScheduled = true;
+          const capturedGroup = group;
+          queueMicrotask(() => {
+            if (this.pendingGroups.get(key) === capturedGroup) {
+              this.flushCoalesceGroup(key);
+            }
+          });
+        }
+      }
+    });
   }
 
   private async translatePlain(fromLang: string, toLang: string, text: string): Promise<string> {
@@ -525,26 +827,31 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     const maxSourceTokens = 3072;
     const probeIds = this.tokenizer.encodePlain(content);
     if (probeIds.length <= maxSourceTokens) {
-      const translated = await this.translateSingleSegment(fromLang, toLang, content, probeIds);
-      return before + translated + after;
+      return this.enqueueCoalescedSegment(fromLang, toLang, {
+        before,
+        content,
+        after,
+        sourceIds: probeIds,
+      });
     }
 
     const sentences = [...sentenceSegmenter.segment(content)].map(s => s.segment);
     if (sentences.length <= 1) {
       const mid = Math.floor(content.length / 2);
       if (mid === 0) {
-        const translated = await this.translateSingleSegment(fromLang, toLang, content);
-        return before + translated + after;
+        return this.enqueueCoalescedSegment(fromLang, toLang, {
+          before,
+          content,
+          after,
+          sourceIds: probeIds,
+        });
       }
       const left = await this.translatePlain(fromLang, toLang, content.slice(0, mid));
       const right = await this.translatePlain(fromLang, toLang, content.slice(mid));
       return before + left + right + after;
     }
 
-    const parts: string[] = [];
-    for (const s of sentences) {
-      parts.push(await this.translatePlain(fromLang, toLang, s));
-    }
+    const parts = await this.translateBatchAsync(fromLang, toLang, sentences, { html: false });
     return before + parts.join('') + after;
   }
 
@@ -570,16 +877,80 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     options: HyMt3TranslateOptions = {}
   ): Promise<string[]> {
     if (this.closing) throw new Error('Hy-MT3 engine is closing');
-    const results = new Array<string>(texts.length);
-    for (let i = 0; i < texts.length; i++) {
-      results[i] = await this.translateAsync(fromLang, toLang, texts[i], options);
+    if (texts.length === 0) return [];
+    if (options.html) {
+      return Promise.all(
+        texts.map(t =>
+          translateHtmlPreservingStructure(t, sub =>
+            this.translateBatchAsync(fromLang, toLang, sub, { html: false })
+          )
+        )
+      );
     }
+
+    const results = new Array<string>(texts.length);
+    const segmentItems: Array<{ index: number; seg: SegmentInput }> = [];
+    const longTasks: Array<{ index: number; promise: Promise<string> }> = [];
+    const maxSourceTokens = 3072;
+
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i];
+      if (!text) {
+        results[i] = '';
+        continue;
+      }
+      const split = splitOuterWhitespace(text);
+      if (!split) {
+        results[i] = text;
+        continue;
+      }
+      const probeIds = this.tokenizer.encodePlain(split.content);
+      if (probeIds.length <= maxSourceTokens) {
+        segmentItems.push({
+          index: i,
+          seg: {
+            before: split.before,
+            content: split.content,
+            after: split.after,
+            sourceIds: probeIds,
+          },
+        });
+      } else {
+        longTasks.push({ index: i, promise: this.translatePlain(fromLang, toLang, text) });
+      }
+    }
+
+    for (let start = 0; start < segmentItems.length; start += NATIVE_MAX_BATCH) {
+      const slice = segmentItems.slice(start, start + NATIVE_MAX_BATCH);
+      const outputs = await this.executeSegmentBatch(
+        fromLang,
+        toLang,
+        slice.map(s => s.seg)
+      );
+      for (let j = 0; j < slice.length; j++) {
+        results[slice[j].index] = outputs[j];
+      }
+    }
+
+    if (longTasks.length > 0) {
+      const longOuts = await Promise.all(longTasks.map(t => t.promise));
+      for (let j = 0; j < longTasks.length; j++) {
+        results[longTasks[j].index] = longOuts[j];
+      }
+    }
+
     return results;
   }
 
   destroy(): Promise<void> {
     if (this.closed) return this.closed;
     this.closing = true;
+    for (const [key, group] of this.pendingGroups) {
+      this.pendingGroups.delete(key);
+      if (group.timer) clearTimeout(group.timer);
+      const err = new Error('Hy-MT3 engine is closing');
+      for (const item of group.items) item.reject(err);
+    }
     this.closed = (async () => {
       await this.queue.catch(() => {});
       await this.session.close();
@@ -620,6 +991,22 @@ async function tryCpuSession(
       memLimitMb,
     });
     if (native) {
+      const nativeWithBatch = native as typeof native & {
+        translateBatch?: (req: {
+          sharedPrefixIds?: Int32Array | BigInt64Array;
+          items: Array<{
+            suffixIds: Int32Array | BigInt64Array;
+            draftIds?: Int32Array | BigInt64Array | null;
+            maxNewTokens?: number;
+          }>;
+          shortlistIds?: Int32Array | null;
+          eosTokenId: number;
+          stopTokenIds?: Int32Array | number[];
+          repetitionPenalty?: number;
+          ngramSpeculative?: boolean;
+          specDraftLen?: number;
+        }) => Promise<{ tokens: Int32Array[] }>;
+      };
       return {
         provider: 'cpu',
         runtime: 'native-llm',
@@ -637,6 +1024,42 @@ async function tryCpuSession(
             specDraftLen: req.specDraftLen,
           });
           return res.tokens;
+        },
+        async translateBatch(req) {
+          if (nativeWithBatch.translateBatch) {
+            const res = await nativeWithBatch.translateBatch({
+              sharedPrefixIds: req.sharedPrefixIds,
+              items: req.items.map(it => ({
+                suffixIds: it.suffixIds,
+                draftIds: it.draftIds,
+                maxNewTokens: it.maxNewTokens,
+              })),
+              shortlistIds: req.shortlistIds,
+              eosTokenId: req.eosTokenId,
+              stopTokenIds: req.stopTokenIds,
+              repetitionPenalty: req.repetitionPenalty,
+              ngramSpeculative: req.ngramSpeculative,
+              specDraftLen: req.specDraftLen,
+            });
+            return res.tokens;
+          }
+          const out: Int32Array[] = [];
+          for (const item of req.items) {
+            const res = await native.translate({
+              prefixIds: req.sharedPrefixIds,
+              suffixIds: item.suffixIds,
+              shortlistIds: req.shortlistIds,
+              penalizedIds: null,
+              eosTokenId: req.eosTokenId,
+              stopTokenIds: req.stopTokenIds,
+              maxNewTokens: item.maxNewTokens,
+              draftIds: item.draftIds,
+              ngramSpeculative: req.ngramSpeculative,
+              specDraftLen: req.specDraftLen,
+            });
+            out.push(res.tokens);
+          }
+          return out;
         },
         close: () => native.close(),
       };
@@ -788,7 +1211,14 @@ export async function createHyMt3Engine(
     ...(session.deviceName ? { deviceName: session.deviceName } : {}),
   };
 
-  return new HyMt3EngineImpl(prepared, tokenizer, session, runtimeInfo, options.draftProvider);
+  return new HyMt3EngineImpl(
+    prepared,
+    tokenizer,
+    session,
+    runtimeInfo,
+    options.draftProvider,
+    options.draftBatchProvider
+  );
 }
 
 let sharedEngine: HyMt3EngineImpl | null = null;
@@ -829,6 +1259,9 @@ export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions 
     if (resolved.draftProvider !== undefined) {
       sharedEngine.setDraftProvider(resolved.draftProvider);
     }
+    if (resolved.draftBatchProvider !== undefined) {
+      sharedEngine.setDraftBatchProvider(resolved.draftBatchProvider);
+    }
     return sharedEngine;
   }
 
@@ -836,6 +1269,9 @@ export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions 
     const engine = await sharedLoading.promise;
     if (resolved.draftProvider !== undefined) {
       engine.setDraftProvider(resolved.draftProvider);
+    }
+    if (resolved.draftBatchProvider !== undefined) {
+      engine.setDraftBatchProvider(resolved.draftBatchProvider);
     }
     return engine;
   }

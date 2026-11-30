@@ -171,18 +171,25 @@ async function streamQ4MatrixToExternal(
   }
 
   const allScales = new Float32Array(totalRows * nb);
-  const qRowBuf = new Uint8Array(qRowBytes);
-  const sRowBuf = new Float32Array(nb);
+  const chunkCap = Math.max(1, Math.min(256, Math.floor((2 * 1024 * 1024) / Math.max(1, qRowBytes))));
+  const qChunkBuf = new Uint8Array(chunkCap * qRowBytes);
+  let qChunkRows = 0;
   let rowCursor = 0;
 
   const qRef = await writer.writeStreamed(async append => {
     for (const name of tensorNames) {
-      await gguf.streamTensorRows(name, async (_r, rowF32) => {
-        quantizeRowBlock64Q4(rowF32, cols, qRowBuf, 0, sRowBuf, 0);
-        allScales.set(sRowBuf, rowCursor * nb);
+      await gguf.streamTensorRows(name, (_r, rowF32) => {
+        quantizeRowBlock64Q4(rowF32, cols, qChunkBuf, qChunkRows * qRowBytes, allScales, rowCursor * nb);
+        qChunkRows++;
         rowCursor++;
-        await append(qRowBuf);
+        if (qChunkRows === chunkCap) {
+          qChunkRows = 0;
+          return append(qChunkBuf);
+        }
       });
+    }
+    if (qChunkRows > 0) {
+      await append(qChunkBuf.subarray(0, qChunkRows * qRowBytes));
     }
   });
 
@@ -234,7 +241,8 @@ async function writeMoeExpertsBinary(
     header.writeUInt32LE(bits, 36);
     header.writeUInt32LE(64, 40);
     header.writeFloatLE(Math.fround(config.routerScalingFactor), 44);
-    header.writeUInt32LE(0, 48);
+    // flags = 3: bit 0 = uint16 fp16 scales, bit 1 = concatenated gate_up [2*E_inter, H] then down [H, E_inter]
+    header.writeUInt32LE(3, 48);
 
     let cursor = 4096;
     await fh.write(header, 0, 4096, 0);
@@ -247,36 +255,38 @@ async function writeMoeExpertsBinary(
     const qBytesPerBlock = bits === 4 ? 32 : 16;
     const quantizeRow = bits === 4 ? quantizeRowBlock64Q4 : quantizeRowBlock64Q2;
 
-    const gateQBytes = E_inter * nbH * qBytesPerBlock;
-    const gateSBytes = E_inter * nbH * 4;
-    const upQBytes = gateQBytes;
-    const upSBytes = gateSBytes;
-    const downQBytes = H * nbE * qBytesPerBlock;
-    const downSBytes = H * nbE * 4;
-    const rawExpertBytes = gateQBytes + gateSBytes + upQBytes + upSBytes + downQBytes + downSBytes;
+    const guQRowBytes = nbH * qBytesPerBlock;
+    const downQRowBytes = nbE * qBytesPerBlock;
+    const guQBytes = 2 * E_inter * guQRowBytes;
+    const guSBytes = 2 * E_inter * nbH * 2;
+    const downQBytes = H * downQRowBytes;
+    const downSBytes = H * nbE * 2;
+    const rawExpertBytes = guQBytes + guSBytes + downQBytes + downSBytes;
     const expertStride = alignUp64(rawExpertBytes);
-    const expertBuf = Buffer.alloc(expertStride);
 
-    const writeMatrixInto = async (
-      tensorName: string,
-      expertIdx: number,
-      rows: number,
-      cols: number,
-      nb: number,
-      qOffset: number,
-      sOffset: number
-    ) => {
-      const qRowBytes = nb * qBytesPerBlock;
-      const scales = new Float32Array(rows * nb);
-      await gguf.streamTensorRows(
-        tensorName,
-        (rowIdx, rowF32) => {
-          const localRow = rowIdx - expertIdx * rows;
-          quantizeRow(rowF32, cols, expertBuf, qOffset + localRow * qRowBytes, scales, localRow * nb);
-        },
-        { startRow: expertIdx * rows, rowCount: rows }
-      );
-      Buffer.from(scales.buffer, scales.byteOffset, scales.byteLength).copy(expertBuf, sOffset);
+    const guQOff = 0;
+    const guSOff = guQOff + guQBytes;
+    const downQOff = guSOff + guSBytes;
+    const downSOff = downQOff + downQBytes;
+    const guSHalfOff = guSOff >>> 1;
+    const downSHalfOff = downSOff >>> 1;
+    const expertStrideHalves = expertStride >>> 1;
+
+    const maxLayerChunkBytes = 384 * 1024 * 1024;
+    const expertsPerChunk = Math.max(1, Math.min(E, Math.floor(maxLayerChunkBytes / expertStride)));
+    const layerAb = new ArrayBuffer(expertsPerChunk * expertStride);
+    const layerBuf = Buffer.from(layerAb);
+    const layerScales = new Uint16Array(layerAb);
+
+    const writeSeq = async (byteLen: number) => {
+      const writeChunk = 16 * 1024 * 1024;
+      let written = 0;
+      while (written < byteLen) {
+        const len = Math.min(writeChunk, byteLen - written);
+        const res = await fh.write(layerBuf, written, len, cursor + written);
+        written += res.bytesWritten;
+      }
+      cursor += byteLen;
     };
 
     for (let l = 0; l < config.numHiddenLayers; l++) {
@@ -291,25 +301,71 @@ async function writeMoeExpertsBinary(
       cursor = alignUp64(cursor);
       header.writeBigUInt64LE(BigInt(cursor), 64 + l * 8);
 
-      const gQOff = 0;
-      const gSOff = gQOff + gateQBytes;
-      const uQOff = gSOff + gateSBytes;
-      const uSOff = uQOff + upQBytes;
-      const dQOff = uSOff + upSBytes;
-      const dSOff = dQOff + downQBytes;
-
-      for (let e = 0; e < E; e++) {
-        expertBuf.fill(0, rawExpertBytes);
-        await writeMatrixInto(gateName, e, E_inter, H, nbH, gQOff, gSOff);
-        await writeMatrixInto(upName, e, E_inter, H, nbH, uQOff, uSOff);
-        await writeMatrixInto(downName, e, H, E_inter, nbE, dQOff, dSOff);
-
-        let written = 0;
-        while (written < expertStride) {
-          const res = await fh.write(expertBuf, written, expertStride - written, cursor + written);
-          written += res.bytesWritten;
+      for (let eStart = 0; eStart < E; eStart += expertsPerChunk) {
+        const chunkE = Math.min(expertsPerChunk, E - eStart);
+        if (expertStride > rawExpertBytes) {
+          for (let le = 0; le < chunkE; le++) {
+            layerBuf.fill(0, le * expertStride + rawExpertBytes, (le + 1) * expertStride);
+          }
         }
-        cursor += expertStride;
+
+        const gateStartRow = eStart * E_inter;
+        await gguf.streamTensorRows(
+          gateName,
+          (rowIdx, rowF32) => {
+            const rel = rowIdx - gateStartRow;
+            const le = Math.floor(rel / E_inter);
+            const localRow = rel - le * E_inter;
+            quantizeRow(
+              rowF32,
+              H,
+              layerBuf,
+              le * expertStride + guQOff + localRow * guQRowBytes,
+              layerScales,
+              le * expertStrideHalves + guSHalfOff + localRow * nbH
+            );
+          },
+          { startRow: gateStartRow, rowCount: chunkE * E_inter }
+        );
+
+        await gguf.streamTensorRows(
+          upName,
+          (rowIdx, rowF32) => {
+            const rel = rowIdx - gateStartRow;
+            const le = Math.floor(rel / E_inter);
+            const guRow = E_inter + (rel - le * E_inter);
+            quantizeRow(
+              rowF32,
+              H,
+              layerBuf,
+              le * expertStride + guQOff + guRow * guQRowBytes,
+              layerScales,
+              le * expertStrideHalves + guSHalfOff + guRow * nbH
+            );
+          },
+          { startRow: gateStartRow, rowCount: chunkE * E_inter }
+        );
+
+        const downStartRow = eStart * H;
+        await gguf.streamTensorRows(
+          downName,
+          (rowIdx, rowF32) => {
+            const rel = rowIdx - downStartRow;
+            const le = Math.floor(rel / H);
+            const localRow = rel - le * H;
+            quantizeRow(
+              rowF32,
+              E_inter,
+              layerBuf,
+              le * expertStride + downQOff + localRow * downQRowBytes,
+              layerScales,
+              le * expertStrideHalves + downSHalfOff + localRow * nbE
+            );
+          },
+          { startRow: downStartRow, rowCount: chunkE * H }
+        );
+
+        await writeSeq(chunkE * expertStride);
       }
     }
 
@@ -926,11 +982,9 @@ export async function convertGgufToOnnx(
             [config.numExperts, H],
             await gguf.readTensorFloat32(`${lp}.ffn_gate_inp.weight`)
           );
-          const biasName = gguf.tensors.has(`${lp}.ffn_gate_inp.bias`)
-            ? `${lp}.ffn_gate_inp.bias`
-            : gguf.tensors.has(`${lp}.exp_probs_b.bias`)
-              ? `${lp}.exp_probs_b.bias`
-              : undefined;
+          const biasName = [`${lp}.exp_probs_b`, `${lp}.exp_probs_b.bias`, `${lp}.ffn_gate_inp.bias`].find(n =>
+            gguf.tensors.has(n)
+          );
           const biasData = biasName
             ? await gguf.readTensorFloat32(biasName)
             : new Float32Array(config.numExperts);

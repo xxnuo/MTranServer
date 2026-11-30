@@ -87,36 +87,203 @@ function getHfEndpoints(): string[] {
   return endpoints;
 }
 
-async function downloadStreaming(url: string, destPath: string): Promise<void> {
+interface RangeProbeResult {
+  supportsRange: boolean;
+  totalSize: number;
+}
+
+async function probeRemoteRange(url: string, headers: Record<string, string>): Promise<RangeProbeResult> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30_000);
+    try {
+      const res = await fetch(url, { method: 'HEAD', signal: ctrl.signal, redirect: 'follow', headers });
+      if (res.ok) {
+        const len = Number(res.headers.get('content-length') ?? 0);
+        const acceptRanges = (res.headers.get('accept-ranges') ?? '').toLowerCase();
+        if (Number.isFinite(len) && len > 0 && acceptRanges.includes('bytes')) {
+          return { supportsRange: true, totalSize: len };
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Fall through to 0-0 Range probe
+  }
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30_000);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        signal: ctrl.signal,
+        redirect: 'follow',
+        headers: { ...headers, Range: 'bytes=0-0' },
+      });
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 206) {
+        const cr = res.headers.get('content-range') ?? '';
+        const m = cr.match(/bytes\s+\d+-\d+\/(\d+)/i);
+        const total = m ? Number(m[1]) : 0;
+        if (Number.isFinite(total) && total > 0) {
+          return { supportsRange: true, totalSize: total };
+        }
+      }
+      if (res.ok) {
+        const len = Number(res.headers.get('content-length') ?? 0);
+        return { supportsRange: false, totalSize: Number.isFinite(len) && len > 0 ? len : 0 };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Ignore probe errors and fall back to single-stream download
+  }
+
+  return { supportsRange: false, totalSize: 0 };
+}
+
+export interface DownloadStreamingOptions {
+  concurrency?: number;
+  minRangeBytes?: number;
+}
+
+export async function downloadStreaming(
+  url: string,
+  destPath: string,
+  options: DownloadStreamingOptions = {}
+): Promise<void> {
+  const concurrency = Math.max(1, options.concurrency ?? 8);
+  const minRangeBytes = options.minRangeBytes ?? 4 * 1024 * 1024;
+  const headers = { 'User-Agent': `MTranServer/${VERSION}` };
+  const fileName = path.basename(destPath);
   const tmpPath = `${destPath}.download`;
   await fs.rm(tmpPath, { force: true });
+
+  const probe = await probeRemoteRange(url, headers);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 3600_000);
-  const fh = await fs.open(tmpPath, 'w');
+  const fh = await fs.open(tmpPath, 'w+');
+
   try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: { 'User-Agent': `MTranServer/${VERSION}` },
-    });
-    if (!response.ok || !response.body) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    }
-    const reader = response.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        let written = 0;
-        while (written < value.byteLength) {
-          const res = await fh.write(value, written, value.byteLength - written);
-          written += res.bytesWritten;
+    let downloaded = 0;
+    let nextLogPct = 5;
+    const reportProgress = (total: number) => {
+      if (total <= 0) return;
+      const pct = Math.min(100, Math.floor((downloaded * 100) / total));
+      if (pct >= nextLogPct) {
+        while (nextLogPct <= pct) nextLogPct += 5;
+        const dlMb = (downloaded / (1024 * 1024)).toFixed(1);
+        const totMb = (total / (1024 * 1024)).toFixed(1);
+        console.log(`[hy-mt3] download ${fileName}: ${pct}% (${dlMb}/${totMb} MB)`);
+      }
+    };
+
+    if (probe.supportsRange && probe.totalSize >= minRangeBytes && concurrency > 1) {
+      const totalSize = probe.totalSize;
+      await fh.truncate(totalSize);
+
+      const chunkSize = Math.min(
+        32 * 1024 * 1024,
+        Math.max(256 * 1024, Math.ceil(totalSize / (concurrency * 8)))
+      );
+      const chunks: Array<{ start: number; end: number }> = [];
+      for (let start = 0; start < totalSize; start += chunkSize) {
+        chunks.push({ start, end: Math.min(totalSize - 1, start + chunkSize - 1) });
+      }
+
+      let cursor = 0;
+      const workerCount = Math.min(concurrency, chunks.length);
+      const runWorker = async () => {
+        while (true) {
+          const idx = cursor++;
+          if (idx >= chunks.length) return;
+          const chunk = chunks[idx];
+          let pos = chunk.start;
+          const end = chunk.end;
+          let lastErr: unknown;
+
+          for (let attempt = 0; attempt < 3 && pos <= end; attempt++) {
+            try {
+              const res = await fetch(url, {
+                signal: controller.signal,
+                redirect: 'follow',
+                headers: { ...headers, Range: `bytes=${pos}-${end}` },
+              });
+              if (res.status !== 206 || !res.body) {
+                await res.body?.cancel().catch(() => {});
+                throw new Error(`Expected HTTP 206 for range ${pos}-${end}, got ${res.status}`);
+              }
+              const reader = res.body.getReader();
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  const maxLen = Math.min(value.byteLength, end - pos + 1);
+                  let written = 0;
+                  while (written < maxLen) {
+                    const wr = await fh.write(value, written, maxLen - written, pos + written);
+                    written += wr.bytesWritten;
+                  }
+                  pos += maxLen;
+                  downloaded += maxLen;
+                  reportProgress(totalSize);
+                  if (pos > end) {
+                    await reader.cancel().catch(() => {});
+                    break;
+                  }
+                }
+              }
+              if (pos > end) {
+                lastErr = undefined;
+                break;
+              }
+              throw new Error(`Incomplete range ${chunk.start}-${end}: stopped at ${pos}`);
+            } catch (error) {
+              lastErr = error;
+              if (controller.signal.aborted) throw error;
+            }
+          }
+          if (lastErr) throw lastErr;
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      if (downloaded !== totalSize) {
+        throw new Error(`Downloaded size mismatch for ${fileName}: got ${downloaded}, expected ${totalSize}`);
+      }
+    } else {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers,
+      });
+      if (!response.ok || !response.body) {
+        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      }
+      const total = Number(response.headers.get('content-length') ?? probe.totalSize) || 0;
+      const reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          let written = 0;
+          while (written < value.byteLength) {
+            const res = await fh.write(value, written, value.byteLength - written, downloaded + written);
+            written += res.bytesWritten;
+          }
+          downloaded += value.byteLength;
+          reportProgress(total);
         }
       }
     }
+
     await fh.close();
     await fs.rename(tmpPath, destPath);
   } catch (error) {
+    controller.abort();
     await fh.close().catch(() => {});
     await fs.rm(tmpPath, { force: true }).catch(() => {});
     throw error;

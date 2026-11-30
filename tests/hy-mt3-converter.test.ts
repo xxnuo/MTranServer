@@ -4,12 +4,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import protobuf from 'protobufjs';
 import schema from '../src/converter/schema.json';
-import { exportHyMt3Model } from '../src/hy-mt3/exporter.js';
-import { GgufReader, dequantizeRow, quantizeRowBlock64Q2, quantizeRowBlock64Q4 } from '../src/hy-mt3/gguf.js';
+import { downloadStreaming, exportHyMt3Model } from '../src/hy-mt3/exporter.js';
+import {
+  GgufReader,
+  dequantizeRow,
+  fp16ToFloat32,
+  quantizeRowBlock64Q2,
+  quantizeRowBlock64Q4,
+} from '../src/hy-mt3/gguf.js';
 import { convertGgufToOnnx } from '../src/hy-mt3/graph-builder.js';
 import {
   HY_MT3_LANGUAGES,
   GpuWorkerClient,
+  HyMt3EngineImpl,
   HyMt3Tokenizer,
   buildHyMt3PromptParts,
   bytesToGpt2String,
@@ -908,6 +915,514 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(bin.readFloatLE(44)).toBeCloseTo(2.826, 3);
     expect(bin.readBigUInt64LE(64)).toBe(0n);
     expect(bin.readBigUInt64LE(72)).toBe(4096n);
+    expect(bin.readUInt32LE(48)).toBe(3);
+  });
+
+  test('dequantizes IQ2_S (22) and IQ3_S (21) matching exact llama.cpp formulas', () => {
+    // IQ2_S: block_iq2_s = 82 bytes (2B f16 d + 32B qs + 32B signs + 8B qh + 8B scales)
+    const iq2s = Buffer.alloc(82);
+    iq2s.writeUInt16LE(float32ToFp16Bits(2.0), 0);
+    // ib32=0: scale low nibble = 1 -> db0 = 2.0 * (0.5 + 1) * 0.25 = 0.75; high nibble = 3 -> db1 = 2.0 * 3.5 * 0.25 = 1.75
+    iq2s[74] = (3 << 4) | 1;
+    // qh[0]: bits 0..1 = 0, bits 2..3 = 1 -> for l=0 gridIdx=1 (0x080808080808082b -> byte0=0x2b=43, others=8),
+    // for l=1 gridIdx = (0 | (1 << 6 & 0x300)) = 256 -> iq2s_grid[256] = 0x1919080808080808? Let's verify exact entry:
+    iq2s[66] = 0x04; // bits 2..3 = 1 -> l=1 uses grid index 256 + qs[1]
+    iq2s[2 + 0] = 1; // l=0: iq2s_grid[1] = 0x080808080808082b -> bytes [43, 8, 8, 8, 8, 8, 8, 8]
+    iq2s[2 + 32 + 0] = 0x05; // sign bits 0 and 2 negative
+    iq2s[2 + 1] = 0; // l=1: gridIdx = 256 -> iq2s_grid[256] = 0x0808190819080819? Check positive & finite
+    iq2s[2 + 2] = 0; // l=2: uses db1=1.75, iq2s_grid[0] = all 8s -> 1.75 * 8 = 14.0
+    iq2s[2 + 32 + 2] = 0x01; // bit 0 negative -> -14.0, bit 1..7 positive -> +14.0
+
+    const diq2s = new Float32Array(256);
+    dequantizeRow(GgmlType.IQ2_S, iq2s, 0, 256, diq2s);
+    expect(diq2s[0]).toBeCloseTo(-0.75 * 43, 3);
+    expect(diq2s[1]).toBeCloseTo(0.75 * 8, 3);
+    expect(diq2s[2]).toBeCloseTo(-0.75 * 8, 3);
+    expect(diq2s[16]).toBeCloseTo(-1.75 * 8, 3);
+    expect(diq2s[17]).toBeCloseTo(1.75 * 8, 3);
+    expect(Number.isFinite(diq2s[8])).toBe(true);
+
+    // IQ3_S: block_iq3_s = 110 bytes (2B f16 d + 64B qs + 8B qh + 32B signs + 4B scales)
+    const iq3s = Buffer.alloc(110);
+    iq3s.writeUInt16LE(float32ToFp16Bits(0.5), 0);
+    // pair=0: scales[0] = (2 << 4) | 1 -> db1 = 0.5 * (1 + 2*1) = 1.5, db2 = 0.5 * (1 + 2*2) = 2.5
+    iq3s[106] = (2 << 4) | 1;
+    // qh[0] = 0x02 -> l=0: grid1 = qs[0] | ((0x02 << 8) & 256) = 0; grid2 = qs[1] | ((0x02 << 7) & 256) = 256 | qs[1]
+    iq3s[66] = 0x02;
+    iq3s[2 + 0] = 1; // iq3s_grid[1] = 0x01010103 -> bytes [3, 1, 1, 1]
+    iq3s[2 + 1] = 0; // iq3s_grid[256] = 0x05090507 -> bytes [7, 5, 9, 5] (verified from ggml-common.h)
+    iq3s[74 + 0] = 0x12; // bit 1 (elem 1) negative, bit 4 (elem 4) negative
+    // second group of 32 (elems 32..63) uses db2 = 2.5, qs[8]=0 (iq3s_grid[0]=0x01010101 -> all 1s)
+    iq3s[74 + 4] = 0x01; // elem 32 negative
+
+    const diq3s = new Float32Array(256);
+    dequantizeRow(GgmlType.IQ3_S, iq3s, 0, 256, diq3s);
+    expect(diq3s[0]).toBeCloseTo(1.5 * 3, 3);
+    expect(diq3s[1]).toBeCloseTo(-1.5 * 1, 3);
+    expect(diq3s[4]).toBeCloseTo(-1.5 * 7, 3);
+    expect(diq3s[5]).toBeCloseTo(1.5 * 5, 3);
+    expect(diq3s[32]).toBeCloseTo(-2.5 * 1, 3);
+    expect(diq3s[33]).toBeCloseTo(2.5 * 1, 3);
+  });
+
+  test('converts hy_v3 30B-A3B GGUF (auto firstMoeLayer, exp_probs_b, IQ2_S/IQ3_S, flags=3 MTMOE001)', async () => {
+    await fs.mkdir(TEST_TMP_ROOT, { recursive: true });
+    const ggufPath = path.join(TEST_TMP_ROOT, 'mini-hy-v3.gguf');
+    const vocab = buildMiniBpeVocab();
+    const V = vocab.tokens.length;
+    const H = 256;
+    const denseInter = 128;
+    const shexpInter = 64;
+    const moeInter = 256;
+    const E = 4;
+
+    const kvs: SyntheticKv[] = [
+      { key: 'general.architecture', type: GgufValueType.STRING, value: 'hy_v3' },
+      { key: 'hy_v3.embedding_length', type: GgufValueType.UINT32, value: H },
+      { key: 'hy_v3.block_count', type: GgufValueType.UINT32, value: 2 },
+      { key: 'hy_v3.attention.head_count', type: GgufValueType.UINT32, value: 2 },
+      { key: 'hy_v3.attention.head_count_kv', type: GgufValueType.UINT32, value: 1 },
+      { key: 'hy_v3.attention.key_length', type: GgufValueType.UINT32, value: 128 },
+      { key: 'hy_v3.feed_forward_length', type: GgufValueType.UINT32, value: denseInter },
+      { key: 'hy_v3.expert_count', type: GgufValueType.UINT32, value: E },
+      { key: 'hy_v3.expert_used_count', type: GgufValueType.UINT32, value: 2 },
+      { key: 'hy_v3.expert_feed_forward_length', type: GgufValueType.UINT32, value: moeInter },
+      { key: 'hy_v3.expert_shared_feed_forward_length', type: GgufValueType.UINT32, value: shexpInter },
+      // Omit hy_v3.first_k_dense_replace to verify auto-detection from blk.0 vs blk.1
+      { key: 'hy_v3.expert_weights_scale', type: GgufValueType.FLOAT32, value: 2.826 },
+      { key: 'hy_v3.rope.freq_base', type: GgufValueType.FLOAT32, value: 11158840.0 },
+      { key: 'tokenizer.ggml.tokens', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.STRING, items: vocab.tokens } },
+      { key: 'tokenizer.ggml.token_type', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.INT32, items: vocab.tokenTypes } },
+      { key: 'tokenizer.ggml.merges', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.STRING, items: vocab.merges } },
+      { key: 'tokenizer.chat_template', type: GgufValueType.STRING, value: "{%- set HYTK = '' %}{%- set reasoning_effort = 'no_think' %}" },
+    ];
+
+    const iq2sRow = Buffer.alloc(82);
+    iq2sRow.writeUInt16LE(float32ToFp16Bits(0.25), 0);
+    const iq3sRow = Buffer.alloc(110);
+    iq3sRow.writeUInt16LE(float32ToFp16Bits(0.25), 0);
+
+    const tensors: SyntheticTensor[] = [
+      { name: 'token_embd.weight', dims: [H, V], type: GgmlType.F16, data: makeMatrixRows(V, H, encodeF16Row, () => 0.01) },
+      { name: 'output.weight', dims: [H, V], type: GgmlType.F16, data: makeMatrixRows(V, H, encodeF16Row, () => 0.02) },
+      { name: 'output_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      // Layer 0: dense (inter = 128)
+      { name: 'blk.0.attn_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      { name: 'blk.0.attn_q.weight', dims: [H, 256], type: GgmlType.F16, data: makeMatrixRows(256, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.attn_k.weight', dims: [H, 128], type: GgmlType.F16, data: makeMatrixRows(128, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.attn_v.weight', dims: [H, 128], type: GgmlType.F16, data: makeMatrixRows(128, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.attn_output.weight', dims: [256, H], type: GgmlType.F16, data: makeMatrixRows(H, 256, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.ffn_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      { name: 'blk.0.ffn_gate.weight', dims: [H, denseInter], type: GgmlType.F16, data: makeMatrixRows(denseInter, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.ffn_up.weight', dims: [H, denseInter], type: GgmlType.F16, data: makeMatrixRows(denseInter, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.ffn_down.weight', dims: [denseInter, H], type: GgmlType.F16, data: makeMatrixRows(H, denseInter, encodeF16Row, () => 0.01) },
+      // Layer 1: MoE (shexp inter = 64, routed inter = 256, IQ2_S/IQ3_S, exp_probs_b without .bias)
+      { name: 'blk.1.attn_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      { name: 'blk.1.attn_q.weight', dims: [H, 256], type: GgmlType.F16, data: makeMatrixRows(256, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.1.attn_k.weight', dims: [H, 128], type: GgmlType.F16, data: makeMatrixRows(128, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.1.attn_v.weight', dims: [H, 128], type: GgmlType.F16, data: makeMatrixRows(128, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.1.attn_output.weight', dims: [256, H], type: GgmlType.F16, data: makeMatrixRows(H, 256, encodeF16Row, () => 0.01) },
+      { name: 'blk.1.ffn_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      { name: 'blk.1.ffn_gate_shexp.weight', dims: [H, shexpInter], type: GgmlType.F16, data: makeMatrixRows(shexpInter, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.1.ffn_up_shexp.weight', dims: [H, shexpInter], type: GgmlType.F16, data: makeMatrixRows(shexpInter, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.1.ffn_down_shexp.weight', dims: [shexpInter, H], type: GgmlType.F16, data: makeMatrixRows(H, shexpInter, encodeF16Row, () => 0.01) },
+      { name: 'blk.1.ffn_gate_inp.weight', dims: [H, E], type: GgmlType.F32, data: makeMatrixRows(E, H, encodeF32Row, () => 0.05) },
+      { name: 'blk.1.exp_probs_b', dims: [E], type: GgmlType.F32, data: makeMatrixRows(1, E, encodeF32Row, (_r, c) => (c + 1) * 0.25) },
+      { name: 'blk.1.ffn_gate_exps.weight', dims: [H, moeInter, E], type: GgmlType.IQ2_S, data: Buffer.concat(Array.from({ length: E * moeInter }, () => iq2sRow)) },
+      { name: 'blk.1.ffn_up_exps.weight', dims: [H, moeInter, E], type: GgmlType.IQ2_S, data: Buffer.concat(Array.from({ length: E * moeInter }, () => iq2sRow)) },
+      { name: 'blk.1.ffn_down_exps.weight', dims: [moeInter, H, E], type: GgmlType.IQ3_S, data: Buffer.concat(Array.from({ length: E * H }, () => iq3sRow)) },
+    ];
+
+    await fs.writeFile(ggufPath, buildSyntheticGgufBuffer(kvs, tensors));
+    const reader = await GgufReader.open(ggufPath);
+    const cfg = reader.getArchitectureConfig();
+    expect(cfg.arch).toBe('hunyuan-moe');
+    expect(cfg.modelType).toBe('hy_v3');
+    expect(cfg.firstMoeLayer).toBe(1);
+    expect(cfg.routerScalingFactor).toBeCloseTo(2.826, 3);
+    expect(cfg.ropeTheta).toBeCloseTo(11158840.0, 0);
+
+    const hyV3Onnx = path.join(TEST_TMP_ROOT, 'hy-v3.onnx');
+    const hyV3Data = path.join(TEST_TMP_ROOT, 'hy-v3.onnx.data');
+    const hyV3Experts = path.join(TEST_TMP_ROOT, 'hy-v3-experts.mtran.bin');
+    const res = await convertGgufToOnnx(reader, {
+      onnxPath: hyV3Onnx,
+      externalDataPath: hyV3Data,
+      expertsPath: hyV3Experts,
+      customOps: true,
+      expertBits: 2,
+    });
+    await reader.close();
+
+    expect(res.hasExperts).toBe(true);
+    expect(res.tensors.l0_gu_q4.dims[0]).toBe(2 * denseInter);
+    expect(res.tensors.l1_gu_q4.dims[0]).toBe(2 * shexpInter);
+    expect(res.tensors.l0_router_w).toBeUndefined();
+    expect(res.tensors.l1_router_w.dims).toEqual([E, H]);
+    expect(res.tensors.l1_router_bias.dims).toEqual([E]);
+
+    // Verify blk.1.exp_probs_b data was written to l1_router_bias in model.onnx.data
+    const dataBuf = await fs.readFile(hyV3Data);
+    const rbSlice = dataBuf.subarray(
+      res.tensors.l1_router_bias.offset,
+      res.tensors.l1_router_bias.offset + res.tensors.l1_router_bias.length
+    );
+    expect(rbSlice.readFloatLE(0)).toBeCloseTo(0.25, 4);
+    expect(rbSlice.readFloatLE(12)).toBeCloseTo(1.0, 4);
+
+    // Verify flags = 3 MTMOE001 layout (uint16 fp16 scales + concatenated gate_up then down)
+    const bin = await fs.readFile(hyV3Experts);
+    expect(bin.subarray(0, 8).toString('ascii')).toBe('MTMOE001');
+    expect(bin.readUInt32LE(48)).toBe(3);
+    expect(bin.readBigUInt64LE(64)).toBe(0n);
+    expect(bin.readBigUInt64LE(72)).toBe(4096n);
+
+    const nbH = H / 64;
+    const nbE = moeInter / 64;
+    const guQBytes = 2 * moeInter * nbH * 16;
+    const guSBytes = 2 * moeInter * nbH * 2;
+    const downQBytes = H * nbE * 16;
+    const downSBytes = H * nbE * 2;
+    const rawExpert = guQBytes + guSBytes + downQBytes + downSBytes;
+    const expertStride = (rawExpert + 63) & ~63;
+    expect(bin.length).toBe(4096 + E * expertStride);
+
+    // Check first gate_up scale (uint16 fp16) and quantized value in expert 0
+    const s0Bits = bin.readUInt16LE(4096 + guQBytes);
+    const s0 = fp16ToFloat32(s0Bits);
+    const q0 = bin[4096] & 0x03;
+    // iq2sRow all zero payload -> grid[0]=8, db0=0.25*0.5*0.25=0.03125 -> 0.03125 * 8 = 0.25 -> (q0 - 2)*s0 ~= 0.25
+    expect((q0 - 2) * s0).toBeCloseTo(0.25, 2);
+  });
+
+  test('downloadStreaming uses parallel HTTP Range requests and falls back cleanly without Range', async () => {
+    await fs.mkdir(TEST_TMP_ROOT, { recursive: true });
+    const payload = Buffer.alloc(1024 * 1024);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 31) & 0xff;
+
+    let rangeRequests = 0;
+    const rangeServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const range = req.headers.get('range');
+        if (req.method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'Content-Length': String(payload.length),
+              'Accept-Ranges': 'bytes',
+            },
+          });
+        }
+        if (range) {
+          rangeRequests++;
+          const m = range.match(/bytes=(\d+)-(\d+)/);
+          if (m) {
+            const start = Number(m[1]);
+            const end = Math.min(payload.length - 1, Number(m[2]));
+            return new Response(payload.subarray(start, end + 1), {
+              status: 206,
+              headers: {
+                'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+                'Content-Length': String(end - start + 1),
+              },
+            });
+          }
+        }
+        return new Response(payload, { status: 200 });
+      },
+    });
+
+    try {
+      const rangeDest = path.join(TEST_TMP_ROOT, 'range.bin');
+      await downloadStreaming(`http://127.0.0.1:${rangeServer.port}/file.gguf`, rangeDest, {
+        concurrency: 4,
+        minRangeBytes: 256 * 1024,
+      });
+      expect(rangeRequests).toBeGreaterThanOrEqual(4);
+      const got = await fs.readFile(rangeDest);
+      expect(Buffer.compare(got, payload)).toBe(0);
+    } finally {
+      rangeServer.stop(true);
+    }
+
+    // Fallback when server does not advertise Accept-Ranges
+    const smallPayload = Buffer.from('single-stream-fallback-payload');
+    const plainServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (req.method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'Content-Length': String(smallPayload.length) },
+          });
+        }
+        return new Response(smallPayload, { status: 200 });
+      },
+    });
+    try {
+      const plainDest = path.join(TEST_TMP_ROOT, 'plain.bin');
+      await downloadStreaming(`http://127.0.0.1:${plainServer.port}/small.gguf`, plainDest);
+      expect(await fs.readFile(plainDest, 'utf8')).toBe('single-stream-fallback-payload');
+    } finally {
+      plainServer.stop(true);
+    }
+  });
+
+  test('GpuWorkerClient cmd=3 translateBatch framing, HyMt3EngineImpl coalescing, draftBatchProvider & no_think decode', async () => {
+    await fs.mkdir(TEST_TMP_ROOT, { recursive: true });
+    const vocab = buildMiniBpeVocab();
+    const tok = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens: vocab.tokens,
+      tokenTypes: vocab.tokenTypes,
+      merges: vocab.merges,
+      bosTokenId: vocab.bosId,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      chatTemplate: "{%- set HYTK = '' %}{%- set reasoning_effort = 'no_think' %}",
+      arch: 'hunyuan-moe',
+    });
+
+    // Verify no_think decode strips empty <think>...</think> and <think:...></think:...>
+    const thinkTok = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens: [
+        ...vocab.tokens,
+        '<think:abcd>',
+        '</think:abcd>',
+      ],
+      tokenTypes: [...vocab.tokenTypes, 1, 1],
+      merges: vocab.merges,
+      bosTokenId: vocab.bosId,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      arch: 'hunyuan-moe',
+    });
+    const plainThinkIds = thinkTok.encodePlain('<think:abcd>\n</think:abcd>Hello');
+    expect(thinkTok.decode(plainThinkIds, { skipSpecialTokens: true })).toBe('Hello');
+    expect(thinkTok.decode(plainThinkIds, { skipSpecialTokens: false })).toBe('<think:abcd>\n</think:abcd>Hello');
+
+    // Mock GPU worker handling both cmd=1 and cmd=3
+    const mockBatchWorkerPath = path.join(TEST_TMP_ROOT, 'mock-batch-worker.mjs');
+    const helloTokId = tok.encodePlain('Hello')[0];
+    const worldTokId = tok.encodePlain('world')[0];
+    await fs.writeFile(
+      mockBatchWorkerPath,
+      `#!/usr/bin/env node
+      const u32 = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
+      const dev = Buffer.from('Mock Batch GPU', 'utf8');
+      process.stdout.write(Buffer.concat([u32(0), u32(dev.length), dev]));
+      let acc = Buffer.alloc(0);
+      process.stdin.on('data', chunk => {
+        acc = Buffer.concat([acc, chunk]);
+        while (acc.length >= 4) {
+          const cmd = acc.readUInt32LE(0);
+          if (cmd === 2) { process.exit(0); }
+          let off = 4;
+          const need = n => acc.length >= off + n;
+          if (cmd === 1) {
+            if (!need(4)) return;
+            const pLen = acc.readUInt32LE(off); off += 4;
+            if (!need(pLen * 4 + 4)) return;
+            off += pLen * 4;
+            const sLen = acc.readUInt32LE(off); off += 4;
+            if (!need(sLen * 4 + 4)) return;
+            off += sLen * 4;
+            const shLen = acc.readUInt32LE(off); off += 4;
+            if (!need(shLen * 4 + 4)) return;
+            off += shLen * 4;
+            const dLen = acc.readUInt32LE(off); off += 4;
+            if (!need(dLen * 4 + 4)) return;
+            off += dLen * 4;
+            const stLen = acc.readUInt32LE(off); off += 4;
+            if (!need(stLen * 4 + 16)) return;
+            off += stLen * 4 + 16;
+            acc = acc.subarray(off);
+            const out = Buffer.alloc(4);
+            out.writeInt32LE(${helloTokId}, 0);
+            setTimeout(() => {
+              process.stdout.write(Buffer.concat([u32(0), u32(1), out, Buffer.alloc(20)]));
+            }, 6);
+            continue;
+          }
+          if (cmd === 3) {
+            if (!need(8)) return;
+            const batchSize = acc.readUInt32LE(off); off += 4;
+            const pLen = acc.readUInt32LE(off); off += 4;
+            if (!need(pLen * 4 + 4)) return;
+            off += pLen * 4;
+            const shLen = acc.readUInt32LE(off); off += 4;
+            if (!need(shLen * 4 + 4)) return;
+            off += shLen * 4;
+            const stLen = acc.readUInt32LE(off); off += 4;
+            if (!need(stLen * 4 + 16)) return;
+            off += stLen * 4;
+            off += 12; // eos + repPenalty + flags
+            const flags = acc.readUInt32LE(off - 4);
+            if (((flags >> 8) & 0xff) !== 8) process.exit(3);
+            const drafts = [];
+            for (let b = 0; b < batchSize; b++) {
+              if (!need(4)) return;
+              const sLen = acc.readUInt32LE(off); off += 4;
+              if (!need(sLen * 4 + 4)) return;
+              off += sLen * 4;
+              const dLen = acc.readUInt32LE(off); off += 4;
+              if (!need(dLen * 4 + 4)) return;
+              const dArr = [];
+              for (let k = 0; k < dLen; k++) dArr.push(acc.readInt32LE(off + k * 4));
+              drafts.push(dArr);
+              off += dLen * 4 + 4; // draft + maxNewTokens
+            }
+            acc = acc.subarray(off);
+            const parts = [u32(0), u32(batchSize)];
+            for (let b = 0; b < batchSize; b++) {
+              const toks = drafts[b].length > 0 ? drafts[b] : [${worldTokId}];
+              parts.push(u32(toks.length));
+              const ob = Buffer.alloc(toks.length * 4);
+              for (let k = 0; k < toks.length; k++) ob.writeInt32LE(toks[k], k * 4);
+              parts.push(ob);
+            }
+            parts.push(Buffer.alloc(20));
+            process.stdout.write(Buffer.concat(parts));
+            continue;
+          }
+          process.exit(2);
+        }
+      });
+      `,
+      { mode: 0o755 }
+    );
+
+    const client = await GpuWorkerClient.spawn(mockBatchWorkerPath, 'cuda', TEST_TMP_ROOT, 0);
+    // Spy on translateBatch vs translate
+    let batchCalls = 0;
+    let lastBatchSize = 0;
+    const origBatch = client.translateBatch.bind(client);
+    client.translateBatch = async req => {
+      batchCalls++;
+      lastBatchSize = req.items.length;
+      return origBatch(req);
+    };
+
+    const directBatch = await client.translateBatch({
+      sharedPrefixIds: Int32Array.of(1, 2),
+      items: [
+        { suffixIds: Int32Array.of(3), draftIds: Int32Array.of(helloTokId), maxNewTokens: 32 },
+        { suffixIds: Int32Array.of(4), draftIds: Int32Array.of(worldTokId), maxNewTokens: 32 },
+      ],
+      shortlistIds: null,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      repetitionPenalty: 1.0,
+      ngramSpeculative: true,
+      specDraftLen: 8,
+    });
+    expect(directBatch.map(a => Array.from(a))).toEqual([[helloTokId], [worldTokId]]);
+
+    batchCalls = 0;
+    let draftBatchCalls = 0;
+    const engine = new HyMt3EngineImpl(
+      {
+        directory: TEST_TMP_ROOT,
+        identity: 'test-batch',
+        variant: '30b-a3b',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        onnxPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        externalDataPath: path.join(TEST_TMP_ROOT, 'model.onnx.data'),
+        tokenizerPath: path.join(TEST_TMP_ROOT, 'tokenizer.json'),
+        manifestPath: path.join(TEST_TMP_ROOT, 'manifest.json'),
+        customOps: true,
+        config: {
+          arch: 'hunyuan-moe',
+          modelType: 'hy_v3',
+          vocabSize: vocab.tokens.length,
+          hiddenSize: 256,
+          intermediateSize: 256,
+          numHiddenLayers: 2,
+          numAttentionHeads: 2,
+          numKeyValueHeads: 1,
+          headDim: 128,
+          rmsNormEps: 1e-5,
+          ropeTheta: 11158840,
+          maxPositionEmbeddings: 2048,
+          tieWordEmbeddings: false,
+          bosTokenId: vocab.bosId,
+          eosTokenId: vocab.eosId,
+          stopTokenIds: [vocab.eosId],
+          numExperts: 4,
+          numExpertsPerTok: 2,
+          moeIntermediateSize: 64,
+          sharedExpertIntermediateSize: 64,
+          firstMoeLayer: 1,
+          routerScalingFactor: 2.826,
+          numSharedExperts: 1,
+          recommendedRepetitionPenalty: 1.0,
+        },
+        manifest: {
+          schema: 1,
+          identity: 'test-batch',
+          variant: '30b-a3b',
+          arch: 'hunyuan-moe',
+          config: {} as any,
+          customOps: true,
+          hasGpuOnnx: false,
+          files: [],
+          tensors: {},
+        },
+      },
+      tok,
+      client,
+      {
+        provider: 'cuda',
+        runtime: 'native-cuda',
+        cpuThreads: 1,
+        variant: '30b-a3b',
+        modelType: 'hy_v3',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        memLimitMb: 0,
+        customOps: true,
+        numLayers: 2,
+        vocabSize: vocab.tokens.length,
+      },
+      undefined,
+      async (_from, _to, items) => {
+        draftBatchCalls++;
+        return items.map(t => (t === 'Hello' ? 'Hello' : 'world'));
+      }
+    );
+
+    // 1. translateBatchAsync dispatches ONE translateBatch + ONE draftBatchProvider call
+    const bOut = await engine.translateBatchAsync('en', 'fr', ['Hello', 'world']);
+    expect(bOut).toEqual(['Hello', 'world']);
+    expect(batchCalls).toBe(1);
+    expect(lastBatchSize).toBe(2);
+    expect(draftBatchCalls).toBe(1);
+
+    // 2. Concurrent Promise.all translateAsync coalesces into ONE translateBatch call
+    batchCalls = 0;
+    const cOut = await Promise.all([
+      engine.translateAsync('en', 'fr', 'Hello'),
+      engine.translateAsync('en', 'fr', 'world'),
+      engine.translateAsync('en', 'fr', 'Hello'),
+    ]);
+    expect(cOut).toEqual(['Hello', 'world', 'Hello']);
+    expect(batchCalls).toBe(1);
+    expect(lastBatchSize).toBe(3);
+
+    // 3. Active-queue 1.5ms window coalescing: launch 1 active cmd=1 call (6ms), then 2 concurrent calls 0.2ms apart
+    batchCalls = 0;
+    const activeCall = engine.translateAsync('en', 'fr', 'Hello');
+    await new Promise(r => setTimeout(r, 0));
+    const q1 = engine.translateAsync('en', 'fr', 'Hello');
+    const q2 = engine.translateAsync('en', 'fr', 'world');
+    await Promise.all([activeCall, q1, q2]);
+    expect(batchCalls).toBe(1);
+    expect(lastBatchSize).toBe(2);
+
+    await engine.destroy();
   });
 
   test('Q4, Q2, and dequantizeRow helpers match reference math', () => {

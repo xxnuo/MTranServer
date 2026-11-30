@@ -39,6 +39,7 @@ export type {
   HyMt3PackageManifest,
   HyMt3RuntimeInfo,
   HyMt3DraftProvider,
+  HyMt3DraftBatchProvider,
   HyMt3TranslateOptions,
   PrepareHyMt3ModelOptions,
   PreparedHyMt3Model,

@@ -203,6 +203,12 @@ export type HyMt3DraftProvider = (
   text: string
 ) => Promise<string | undefined> | string | undefined;
 
+export type HyMt3DraftBatchProvider = (
+  fromLang: string,
+  toLang: string,
+  texts: string[]
+) => Promise<(string | undefined)[]>;
+
 export interface HyMt3TranslateOptions {
   html?: boolean;
 }
@@ -244,6 +250,7 @@ export interface GetSharedHyMt3EngineOptions {
   device?: HyMt3DeviceMode;
   url?: string;
   draftProvider?: HyMt3DraftProvider;
+  draftBatchProvider?: HyMt3DraftBatchProvider;
 }
 
 export interface HyMt3ServiceEngine {

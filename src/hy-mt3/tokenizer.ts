@@ -324,6 +324,7 @@ export class HyMt3Tokenizer {
     if (
       tpl.includes('reasoning_mode') ||
       tpl.includes('reasoning_effort') ||
+      tpl.includes('HYTK') ||
       this.arch === 'hunyuan-moe'
     ) {
       return '30b-a3b';
@@ -346,8 +347,21 @@ export class HyMt3Tokenizer {
     }
     if (kind === '30b-a3b') {
       const tpl = this.chatTemplate ?? '';
-      const hytkMatch = tpl.match(/set\s+HYTK\s*=\s*'([^']*)'/);
-      const hytk = hytkMatch ? hytkMatch[1] : '';
+      const hytkMatch = tpl.match(/set\s+HYTK\s*=\s*['"]([^'"]*)['"]/);
+      let hytk = hytkMatch ? hytkMatch[1] : '';
+      if (!hytk) {
+        const inlineMatch = tpl.match(/<think:([0-9a-f]+)>/);
+        if (inlineMatch) hytk = inlineMatch[1];
+      }
+      if (!hytk && !this.tokenToId.has('<think>')) {
+        for (const tok of this.tokens) {
+          const m = tok.match(/^<think:([0-9a-f]+)>$/);
+          if (m) {
+            hytk = m[1];
+            break;
+          }
+        }
+      }
       const thinkBegin = hytk ? `<think:${hytk}>` : '<think>';
       const thinkEnd = hytk ? `</think:${hytk}>` : '</think>';
       const bos = '<｜hy_begin▁of▁sentence｜>';
@@ -528,7 +542,13 @@ export class HyMt3Tokenizer {
       }
     }
     flushBytes();
-    return textParts.join('');
+    let result = textParts.join('');
+    if (skipSpecial) {
+      result = result
+        .replace(/<think(?::[0-9a-f]+)?\s*>\s*<\/think(?::[0-9a-f]+)?\s*>\s*/gi, '')
+        .replace(/^\s*<\/think(?::[0-9a-f]+)?\s*>\s*/i, '');
+    }
+    return result;
   }
 
   encodeTranslationPrompt(
