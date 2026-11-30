@@ -1,0 +1,625 @@
+import { parseFragment } from 'parse5';
+import {
+  buildHyMt3PromptParts,
+  buildTargetShortlist,
+  buildVocabShortlistIndex,
+  type VocabShortlistIndex,
+} from './languages.js';
+import type { HyMt3ArchitectureConfig } from './types.js';
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder('utf-8', { fatal: false });
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+// GPT-2 byte <-> unicode mapping
+const BYTE_TO_UNICODE: string[] = new Array(256);
+const UNICODE_TO_BYTE = new Map<string, number>();
+
+{
+  const bs: number[] = [];
+  for (let b = 33; b <= 126; b++) bs.push(b);
+  for (let b = 161; b <= 172; b++) bs.push(b);
+  for (let b = 174; b <= 255; b++) bs.push(b);
+  const cs = [...bs];
+  let n = 0;
+  for (let b = 0; b < 256; b++) {
+    if (!bs.includes(b)) {
+      bs.push(b);
+      cs.push(256 + n);
+      n++;
+    }
+  }
+  for (let i = 0; i < bs.length; i++) {
+    const ch = String.fromCodePoint(cs[i]);
+    BYTE_TO_UNICODE[bs[i]] = ch;
+    UNICODE_TO_BYTE.set(ch, bs[i]);
+  }
+}
+
+export function bytesToGpt2String(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += BYTE_TO_UNICODE[bytes[i]];
+  }
+  return out;
+}
+
+export function gpt2StringToBytes(str: string): Uint8Array | null {
+  const bytes: number[] = [];
+  for (const ch of str) {
+    const b = UNICODE_TO_BYTE.get(ch);
+    if (b === undefined) return null;
+    bytes.push(b);
+  }
+  return Uint8Array.from(bytes);
+}
+
+const PRE_TOKENIZER_HUNYUAN_DENSE: readonly RegExp[] = [
+  /\p{N}{1,3}/gu,
+  /[一-龥぀-ゟ゠-ヿ]+/gu,
+  /[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu,
+];
+
+const PRE_TOKENIZER_HUNYUAN_MOE: readonly RegExp[] = [
+  /(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu,
+];
+
+const PRE_TOKENIZER_GPT2: readonly RegExp[] = [
+  /(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu,
+];
+
+function splitByRegexSequence(text: string, regexes: readonly RegExp[]): string[] {
+  if (!text) return [];
+  let segments = [text];
+  for (let r = 0; r < regexes.length; r++) {
+    const re = regexes[r];
+    const next: string[] = [];
+    for (let s = 0; s < segments.length; s++) {
+      const seg = segments[s];
+      if (!seg) continue;
+      re.lastIndex = 0;
+      let last = 0;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(seg)) !== null) {
+        if (match[0].length === 0) {
+          re.lastIndex++;
+          continue;
+        }
+        if (match.index > last) {
+          next.push(seg.slice(last, match.index));
+        }
+        next.push(match[0]);
+        last = match.index + match[0].length;
+      }
+      if (last < seg.length) {
+        next.push(seg.slice(last));
+      }
+    }
+    segments = next;
+  }
+  return segments;
+}
+
+interface SpecialTrieNode {
+  children: Map<string, SpecialTrieNode>;
+  tokenId?: number;
+}
+
+function insertTrie(root: SpecialTrieNode, token: string, id: number): void {
+  let node = root;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token[i];
+    let next = node.children.get(ch);
+    if (!next) {
+      next = { children: new Map() };
+      node.children.set(ch, next);
+    }
+    node = next;
+  }
+  node.tokenId = id;
+}
+
+export type HyMt3ChatTemplateKind = '1.8b' | '7b' | '30b-a3b';
+
+export interface SerializedHyMt3Tokenizer {
+  version: 1;
+  preTokenizer: string;
+  tokens: string[];
+  tokenTypes: number[];
+  merges: string[];
+  bosTokenId: number;
+  eosTokenId: number;
+  padTokenId?: number;
+  stopTokenIds: number[];
+  chatTemplate?: string;
+  arch: 'hunyuan-dense' | 'hunyuan-moe';
+}
+
+export interface HyMt3PromptTokens {
+  prefixIds: Int32Array;
+  suffixIds: Int32Array;
+  sourceIds: Int32Array;
+  templateKind: HyMt3ChatTemplateKind;
+}
+
+const KNOWN_SPECIAL_TOKEN_PATTERNS = [
+  '<｜hy_begin▁of▁sentence｜>',
+  '<｜hy_end▁of▁sentence｜>',
+  '<｜hy_▁pad▁｜>',
+  '<｜hy_User｜>',
+  '<｜hy_Assistant｜>',
+  '<｜hy_place▁holder▁no▁2｜>',
+  '<｜hy_place▁holder▁no▁3｜>',
+  '<｜hy_place▁holder▁no▁8｜>',
+  '<｜reasoning_mode｜>',
+  '<think>',
+  '</think>',
+  '<|startoftext|>',
+  '<|endoftext|>',
+  '<|bos|>',
+  '<|eos|>',
+  '<|pad|>',
+  '<|extra_0|>',
+  '<|extra_4|>',
+  '<eos:6124c78e>',
+];
+
+export class HyMt3Tokenizer {
+  readonly vocabSize: number;
+  readonly tokens: string[];
+  readonly tokenTypes: number[];
+  readonly preTokenizer: string;
+  readonly bosTokenId: number;
+  readonly eosTokenId: number;
+  readonly padTokenId?: number;
+  readonly stopTokenIds: number[];
+  readonly stopTokenIdSet: Set<number>;
+  readonly chatTemplate?: string;
+  readonly arch: 'hunyuan-dense' | 'hunyuan-moe';
+  readonly templateKind: HyMt3ChatTemplateKind;
+
+  private readonly tokenToId = new Map<string, number>();
+  private readonly mergeRanks = new Map<string, number>();
+  private readonly specialTrie: SpecialTrieNode = { children: new Map() };
+  private readonly specialIds = new Set<number>();
+  private readonly bpeCache = new Map<string, number[]>();
+  private readonly regexes: readonly RegExp[];
+  private readonly prefixCache = new Map<string, Int32Array>();
+  private readonly shortlistIndex: VocabShortlistIndex;
+  private readonly roleSuffixIds: Int32Array;
+  private readonly templatePrefix: string;
+  private readonly templateSuffix: string;
+
+  constructor(data: SerializedHyMt3Tokenizer) {
+    this.tokens = data.tokens;
+    this.tokenTypes = data.tokenTypes;
+    this.vocabSize = data.tokens.length;
+    this.preTokenizer = data.preTokenizer;
+    this.bosTokenId = data.bosTokenId;
+    this.eosTokenId = data.eosTokenId;
+    this.padTokenId = data.padTokenId;
+    this.stopTokenIds = [...new Set(data.stopTokenIds)];
+    this.stopTokenIdSet = new Set(this.stopTokenIds);
+    this.chatTemplate = data.chatTemplate;
+    this.arch = data.arch;
+
+    for (let i = 0; i < data.tokens.length; i++) {
+      const tok = data.tokens[i];
+      if (!this.tokenToId.has(tok)) {
+        this.tokenToId.set(tok, i);
+      }
+      const ttype = data.tokenTypes[i] ?? 1;
+      if (ttype === 3 || ttype === 4) {
+        this.specialIds.add(i);
+        insertTrie(this.specialTrie, tok, i);
+      }
+    }
+
+    for (const pat of KNOWN_SPECIAL_TOKEN_PATTERNS) {
+      const id = this.tokenToId.get(pat);
+      if (id !== undefined && !this.specialIds.has(id)) {
+        this.specialIds.add(id);
+        insertTrie(this.specialTrie, pat, id);
+      }
+    }
+
+    // Also register any `<think:...>` / `</think:...>` / `<eos:...>` special tokens
+    for (let i = 0; i < data.tokens.length; i++) {
+      const tok = data.tokens[i];
+      if (
+        (tok.startsWith('<｜') && tok.endsWith('｜>')) ||
+        (tok.startsWith('<|') && tok.endsWith('|>')) ||
+        /^<\/?think(?::[0-9a-f]+)?>/.test(tok) ||
+        /^<eos:[0-9a-f]+>$/.test(tok)
+      ) {
+        if (!this.specialIds.has(i)) {
+          this.specialIds.add(i);
+          insertTrie(this.specialTrie, tok, i);
+        }
+      }
+    }
+
+    for (let i = 0; i < data.merges.length; i++) {
+      this.mergeRanks.set(data.merges[i], i);
+    }
+
+    if (this.preTokenizer === 'hunyuan-dense') {
+      this.regexes = PRE_TOKENIZER_HUNYUAN_DENSE;
+    } else if (this.preTokenizer === 'hunyuan') {
+      this.regexes = PRE_TOKENIZER_HUNYUAN_MOE;
+    } else {
+      this.regexes = PRE_TOKENIZER_GPT2;
+    }
+
+    this.templateKind = this.detectTemplateKind();
+    const { prefix, suffix } = this.buildTemplateAffixes(this.templateKind);
+    this.templatePrefix = prefix;
+    this.templateSuffix = suffix;
+    this.roleSuffixIds = this.encode(suffix, { parseSpecial: true });
+
+    const extraBaseIds = [this.bosTokenId, this.eosTokenId, ...this.stopTokenIds, ...this.specialIds];
+    if (this.padTokenId !== undefined) extraBaseIds.push(this.padTokenId);
+    this.shortlistIndex = buildVocabShortlistIndex(
+      this.vocabSize,
+      id => this.decodeTokenForClassification(id),
+      this.tokenTypes,
+      extraBaseIds
+    );
+  }
+
+  static fromGgufMetadata(
+    kv: Record<string, unknown>,
+    config: HyMt3ArchitectureConfig
+  ): HyMt3Tokenizer {
+    const rawTokens = kv['tokenizer.ggml.tokens'];
+    if (!Array.isArray(rawTokens) || rawTokens.length === 0) {
+      throw new Error('GGUF metadata missing tokenizer.ggml.tokens');
+    }
+    const tokens = rawTokens.map(t => String(t));
+    const rawTypes = kv['tokenizer.ggml.token_type'];
+    const tokenTypes = Array.isArray(rawTypes)
+      ? rawTypes.map(t => Number(t))
+      : new Array<number>(tokens.length).fill(1);
+    const rawMerges = kv['tokenizer.ggml.merges'];
+    const merges = Array.isArray(rawMerges) ? rawMerges.map(m => String(m)) : [];
+    const preTokenizer = typeof kv['tokenizer.ggml.pre'] === 'string'
+      ? kv['tokenizer.ggml.pre']
+      : config.arch === 'hunyuan-moe'
+        ? 'hunyuan'
+        : 'hunyuan-dense';
+
+    return new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer,
+      tokens,
+      tokenTypes,
+      merges,
+      bosTokenId: config.bosTokenId,
+      eosTokenId: config.eosTokenId,
+      padTokenId: config.padTokenId,
+      stopTokenIds: config.stopTokenIds,
+      chatTemplate: config.chatTemplate,
+      arch: config.arch,
+    });
+  }
+
+  toJSON(): SerializedHyMt3Tokenizer {
+    return {
+      version: 1,
+      preTokenizer: this.preTokenizer,
+      tokens: this.tokens,
+      tokenTypes: this.tokenTypes,
+      merges: [...this.mergeRanks.keys()],
+      bosTokenId: this.bosTokenId,
+      eosTokenId: this.eosTokenId,
+      padTokenId: this.padTokenId,
+      stopTokenIds: this.stopTokenIds,
+      chatTemplate: this.chatTemplate,
+      arch: this.arch,
+    };
+  }
+
+  private detectTemplateKind(): HyMt3ChatTemplateKind {
+    const tpl = this.chatTemplate ?? '';
+    if (
+      tpl.includes('reasoning_mode') ||
+      tpl.includes('reasoning_effort') ||
+      this.arch === 'hunyuan-moe'
+    ) {
+      return '30b-a3b';
+    }
+    if (
+      tpl.includes('<|extra_0|>') ||
+      (this.tokenToId.has('<|startoftext|>') && this.tokenToId.has('<|extra_0|>') && !this.tokenToId.has('<｜hy_User｜>'))
+    ) {
+      return '7b';
+    }
+    return '1.8b';
+  }
+
+  private buildTemplateAffixes(kind: HyMt3ChatTemplateKind): { prefix: string; suffix: string } {
+    if (kind === '7b') {
+      return {
+        prefix: '<|startoftext|>',
+        suffix: '<|extra_0|>',
+      };
+    }
+    if (kind === '30b-a3b') {
+      const tpl = this.chatTemplate ?? '';
+      const hytkMatch = tpl.match(/set\s+HYTK\s*=\s*'([^']*)'/);
+      const hytk = hytkMatch ? hytkMatch[1] : '';
+      const thinkBegin = hytk ? `<think:${hytk}>` : '<think>';
+      const thinkEnd = hytk ? `</think:${hytk}>` : '</think>';
+      const bos = '<｜hy_begin▁of▁sentence｜>';
+      const reasoning = '<｜reasoning_mode｜>';
+      const user = '<｜hy_User｜>';
+      const assistant = '<｜hy_Assistant｜>';
+      return {
+        prefix: `${bos}${reasoning}reasoning_effort:no_think${user}`,
+        suffix: `${assistant}${thinkBegin}${thinkEnd}`,
+      };
+    }
+    return {
+      prefix: '<｜hy_begin▁of▁sentence｜><｜hy_User｜>',
+      suffix: '<｜hy_Assistant｜>',
+    };
+  }
+
+  private bpePiece(piece: string): number[] {
+    const cached = this.bpeCache.get(piece);
+    if (cached !== undefined) return cached;
+
+    const bytes = TEXT_ENCODER.encode(piece);
+    const gpt2Str = bytesToGpt2String(bytes);
+    const wholeId = this.tokenToId.get(gpt2Str);
+    if (wholeId !== undefined && !this.specialIds.has(wholeId)) {
+      const out = [wholeId];
+      if (this.bpeCache.size < 32768) this.bpeCache.set(piece, out);
+      return out;
+    }
+
+    let word: string[] = Array.from(gpt2Str);
+    if (word.length > 1) {
+      while (word.length > 1) {
+        let bestRank = Infinity;
+        let bestIdx = -1;
+        for (let i = 0; i < word.length - 1; i++) {
+          const rank = this.mergeRanks.get(`${word[i]} ${word[i + 1]}`);
+          if (rank !== undefined && rank < bestRank) {
+            bestRank = rank;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx === -1) break;
+        const merged = word[bestIdx] + word[bestIdx + 1];
+        const next: string[] = [];
+        let i = 0;
+        while (i < word.length) {
+          if (i < word.length - 1 && word[i] === word[bestIdx] && word[i + 1] === word[bestIdx + 1]) {
+            next.push(merged);
+            i += 2;
+          } else {
+            next.push(word[i]);
+            i += 1;
+          }
+        }
+        word = next;
+      }
+    }
+
+    const ids: number[] = [];
+    for (let i = 0; i < word.length; i++) {
+      const id = this.tokenToId.get(word[i]);
+      if (id !== undefined) {
+        ids.push(id);
+      } else {
+        // Byte-level fallback per character
+        const subBytes = gpt2StringToBytes(word[i]) ?? TEXT_ENCODER.encode(word[i]);
+        for (let j = 0; j < subBytes.length; j++) {
+          const bId = this.tokenToId.get(BYTE_TO_UNICODE[subBytes[j]]);
+          if (bId !== undefined) ids.push(bId);
+        }
+      }
+    }
+    if (this.bpeCache.size < 32768) this.bpeCache.set(piece, ids);
+    return ids;
+  }
+
+  private encodeNormalSegment(text: string, out: number[]): void {
+    if (!text) return;
+    const pieces = splitByRegexSequence(text, this.regexes);
+    for (let i = 0; i < pieces.length; i++) {
+      const ids = this.bpePiece(pieces[i]);
+      for (let j = 0; j < ids.length; j++) out.push(ids[j]);
+    }
+  }
+
+  encode(text: string, options: { parseSpecial?: boolean } = {}): Int32Array {
+    if (!text) return new Int32Array(0);
+    const parseSpecial = options.parseSpecial ?? true;
+    const out: number[] = [];
+
+    if (!parseSpecial) {
+      this.encodeNormalSegment(text, out);
+      return Int32Array.from(out);
+    }
+
+    let pos = 0;
+    let plainStart = 0;
+    while (pos < text.length) {
+      let node: SpecialTrieNode | undefined = this.specialTrie;
+      let matchId: number | undefined;
+      let matchEnd = pos;
+      let cur = pos;
+      while (cur < text.length && node) {
+        node = node.children.get(text[cur]);
+        if (!node) break;
+        cur++;
+        if (node.tokenId !== undefined) {
+          matchId = node.tokenId;
+          matchEnd = cur;
+        }
+      }
+      if (matchId !== undefined) {
+        if (pos > plainStart) {
+          this.encodeNormalSegment(text.slice(plainStart, pos), out);
+        }
+        out.push(matchId);
+        pos = matchEnd;
+        plainStart = matchEnd;
+      } else {
+        pos++;
+      }
+    }
+    if (plainStart < text.length) {
+      this.encodeNormalSegment(text.slice(plainStart), out);
+    }
+    return Int32Array.from(out);
+  }
+
+  encodePlain(text: string): Int32Array {
+    return this.encode(text, { parseSpecial: false });
+  }
+
+  private decodeTokenForClassification(id: number): string | null {
+    const tok = this.tokens[id];
+    if (!tok) return null;
+    if (this.specialIds.has(id)) return null;
+    const raw = gpt2StringToBytes(tok);
+    if (!raw) return tok;
+    try {
+      return STRICT_UTF8_DECODER.decode(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  decode(ids: ArrayLike<number>, options: { skipSpecialTokens?: boolean } = {}): string {
+    const skipSpecial = options.skipSpecialTokens ?? true;
+    const byteChunks: number[] = [];
+    const textParts: string[] = [];
+
+    const flushBytes = () => {
+      if (byteChunks.length > 0) {
+        textParts.push(TEXT_DECODER.decode(Uint8Array.from(byteChunks)));
+        byteChunks.length = 0;
+      }
+    };
+
+    for (let i = 0; i < ids.length; i++) {
+      const id = Number(ids[i]);
+      if (id < 0 || id >= this.vocabSize) continue;
+      if (skipSpecial && (this.specialIds.has(id) || this.stopTokenIdSet.has(id))) {
+        continue;
+      }
+      const tok = this.tokens[id];
+      if (!tok) continue;
+      if (this.specialIds.has(id)) {
+        flushBytes();
+        textParts.push(tok);
+        continue;
+      }
+      const raw = gpt2StringToBytes(tok);
+      if (raw) {
+        for (let j = 0; j < raw.length; j++) byteChunks.push(raw[j]);
+      } else {
+        flushBytes();
+        textParts.push(tok);
+      }
+    }
+    flushBytes();
+    return textParts.join('');
+  }
+
+  encodeTranslationPrompt(fromLang: string, toLang: string, sourceText: string): HyMt3PromptTokens {
+    const { instruction, useChinesePrompt, targetEntry } = buildHyMt3PromptParts(fromLang, toLang);
+    const cacheKey = `${useChinesePrompt ? 'zh' : 'en'}:${targetEntry.code}`;
+    let prefixIds = this.prefixCache.get(cacheKey);
+    if (!prefixIds) {
+      const prefixText = `${this.templatePrefix}${instruction}`;
+      prefixIds = this.encode(prefixText, { parseSpecial: true });
+      this.prefixCache.set(cacheKey, prefixIds);
+    }
+    const sourceIds = this.encodePlain(sourceText);
+    const suffixIds = new Int32Array(sourceIds.length + this.roleSuffixIds.length);
+    suffixIds.set(sourceIds, 0);
+    suffixIds.set(this.roleSuffixIds, sourceIds.length);
+    return {
+      prefixIds,
+      suffixIds,
+      sourceIds,
+      templateKind: this.templateKind,
+    };
+  }
+
+  buildShortlist(toLang: string, sourceIds?: ArrayLike<number>): Int32Array | null {
+    return buildTargetShortlist(this.shortlistIndex, toLang, sourceIds);
+  }
+}
+
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function splitOuterWhitespace(text: string): { before: string; content: string; after: string } | null {
+  const match = text.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  if (!match || !match[2]) return null;
+  return { before: match[1], content: match[2], after: match[3] };
+}
+
+/**
+ * Translate HTML while preserving tags, attributes, script/style/noscript/template blocks,
+ * translate="no", and class="notranslate" regions.
+ */
+export async function translateHtmlPreservingStructure(
+  html: string,
+  translateBatch: (texts: string[]) => Promise<string[]>
+): Promise<string> {
+  const document = parseFragment(html, { sourceCodeLocationInfo: true });
+  const nodes: Array<{
+    start: number;
+    end: number;
+    before: string;
+    content: string;
+    after: string;
+  }> = [];
+
+  const visit = (node: any, blocked = false) => {
+    const attrs: Array<{ name: string; value: string }> = node.attrs ?? [];
+    const nextBlocked =
+      blocked ||
+      ['script', 'style', 'noscript', 'template'].includes(node.tagName) ||
+      attrs.some(a => a.name === 'translate' && a.value.toLowerCase() === 'no') ||
+      attrs.some(a => a.name === 'class' && a.value.split(/\s+/).includes('notranslate'));
+    if (nextBlocked) return;
+    if (node.nodeName === '#text' && typeof node.value === 'string' && node.value.trim() && node.sourceCodeLocation) {
+      const split = splitOuterWhitespace(node.value);
+      if (split) {
+        nodes.push({
+          start: node.sourceCodeLocation.startOffset,
+          end: node.sourceCodeLocation.endOffset,
+          ...split,
+        });
+      }
+    }
+    for (const child of node.childNodes ?? []) {
+      visit(child, nextBlocked);
+    }
+  };
+  visit(document);
+
+  if (nodes.length === 0) return html;
+
+  const translated = await translateBatch(nodes.map(n => n.content));
+  const edits = nodes.map((n, i) => ({
+    start: n.start,
+    end: n.end,
+    text: n.before + escapeHtmlText(translated[i]) + n.after,
+  }));
+  edits.sort((a, b) => b.start - a.start);
+  let out = html;
+  for (const edit of edits) {
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  }
+  return out;
+}

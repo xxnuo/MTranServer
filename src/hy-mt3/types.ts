@@ -1,0 +1,227 @@
+export type HyMt3Arch = 'hunyuan-dense' | 'hunyuan-moe';
+
+export type HyMt3ModelType = 'hunyuan_v1_dense' | 'hy_v3';
+
+export type HyMt3ScriptFamily =
+  | 'zh'
+  | 'latn'
+  | 'cyrl'
+  | 'arab'
+  | 'deva'
+  | 'beng'
+  | 'taml'
+  | 'telu'
+  | 'gujr'
+  | 'guru'
+  | 'knda'
+  | 'mlym'
+  | 'orya'
+  | 'sinh'
+  | 'thai'
+  | 'laoo'
+  | 'khmr'
+  | 'mymr'
+  | 'tibt'
+  | 'mong'
+  | 'hang'
+  | 'jpan'
+  | 'grek'
+  | 'hebr'
+  | 'armn'
+  | 'geor'
+  | 'ethi'
+  | 'other';
+
+export interface HyMt3LanguageEntry {
+  code: string;
+  hyMt3Code: string;
+  enName: string;
+  zhName: string;
+  script: HyMt3ScriptFamily;
+  tier: 'core33' | 'minority5' | 'extended64';
+}
+
+export interface HyMt3ModelSpec {
+  variant: string;
+  repoId?: string;
+  filename?: string;
+  localPath?: string;
+  cacheKey: string;
+  recommendedRepetitionPenalty: number;
+  defaultExpertBits: 2 | 4;
+}
+
+export interface HyMt3ArchitectureConfig {
+  arch: HyMt3Arch;
+  modelType: HyMt3ModelType;
+  modelName?: string;
+  vocabSize: number;
+  hiddenSize: number;
+  intermediateSize: number;
+  numHiddenLayers: number;
+  numAttentionHeads: number;
+  numKeyValueHeads: number;
+  headDim: number;
+  rmsNormEps: number;
+  ropeTheta: number;
+  ropeScalingAlpha?: number;
+  maxPositionEmbeddings: number;
+  tieWordEmbeddings: boolean;
+  bosTokenId: number;
+  eosTokenId: number;
+  padTokenId?: number;
+  stopTokenIds: number[];
+  numExperts: number;
+  numExpertsPerTok: number;
+  moeIntermediateSize: number;
+  sharedExpertIntermediateSize: number;
+  firstMoeLayer: number;
+  routerScalingFactor: number;
+  numSharedExperts: number;
+  chatTemplate?: string;
+}
+
+export const enum GgmlType {
+  F32 = 0,
+  F16 = 1,
+  Q4_0 = 2,
+  Q4_1 = 3,
+  Q5_0 = 6,
+  Q5_1 = 7,
+  Q8_0 = 8,
+  Q8_1 = 9,
+  Q2_K = 10,
+  Q3_K = 11,
+  Q4_K = 12,
+  Q5_K = 13,
+  Q6_K = 14,
+  Q8_K = 15,
+  IQ2_XXS = 16,
+  IQ2_XS = 17,
+  IQ3_XXS = 18,
+  IQ1_S = 19,
+  IQ4_NL = 20,
+  IQ3_S = 21,
+  IQ2_S = 22,
+  IQ4_XS = 23,
+  I8 = 24,
+  I16 = 25,
+  I32 = 26,
+  I64 = 27,
+  F64 = 28,
+  IQ1_M = 29,
+  BF16 = 30,
+}
+
+export const enum GgufValueType {
+  UINT8 = 0,
+  INT8 = 1,
+  UINT16 = 2,
+  INT16 = 3,
+  UINT32 = 4,
+  INT32 = 5,
+  FLOAT32 = 6,
+  BOOL = 7,
+  STRING = 8,
+  ARRAY = 9,
+  UINT64 = 10,
+  INT64 = 11,
+  FLOAT64 = 12,
+}
+
+export interface GgufTensorInfo {
+  name: string;
+  nDims: number;
+  /** Dimensions in GGML order: dims[0] is contiguous inner/row element count (K), dims[1] is rows (N), dims[2] is experts (E). */
+  dims: number[];
+  type: GgmlType;
+  /** Offset relative to start of GGUF tensor data section. */
+  offset: bigint;
+  /** Absolute byte offset in the GGUF file. */
+  fileOffset: bigint;
+  byteLength: bigint;
+}
+
+export interface GgufMetadata {
+  version: number;
+  tensorCount: number;
+  kvCount: number;
+  alignment: number;
+  dataOffset: bigint;
+  kv: Record<string, unknown>;
+}
+
+export interface HyMt3RuntimeInfo {
+  provider: 'cpu';
+  runtime: 'native-llm' | 'ort-cpu';
+  cpuThreads: number;
+  variant: string;
+  modelType: HyMt3ModelType;
+  modelPath: string;
+  memLimitMb: number;
+  customOps: boolean;
+  numLayers: number;
+  vocabSize: number;
+}
+
+export type HyMt3DraftProvider = (
+  fromLang: string,
+  toLang: string,
+  text: string
+) => Promise<string | undefined> | string | undefined;
+
+export interface HyMt3TranslateOptions {
+  html?: boolean;
+}
+
+export interface PrepareHyMt3ModelOptions {
+  spec?: string | false;
+  modelDir: string;
+  offline?: boolean;
+  force?: boolean;
+  customOps?: boolean;
+  expertBits?: 2 | 4;
+}
+
+export interface PreparedHyMt3Model {
+  directory: string;
+  identity: string;
+  variant: string;
+  ggufPath: string;
+  onnxPath: string;
+  externalDataPath: string;
+  expertsPath?: string;
+  tokenizerPath: string;
+  configPath: string;
+  customOps: boolean;
+  config: HyMt3ArchitectureConfig;
+}
+
+export interface GetSharedHyMt3EngineOptions {
+  spec?: string | false;
+  modelDir?: string;
+  offline?: boolean;
+  memLimitMb?: number;
+  intraOpThreads?: number;
+  useLutGemm?: boolean;
+  customOps?: boolean;
+  draftProvider?: HyMt3DraftProvider;
+}
+
+export interface HyMt3ServiceEngine {
+  readonly identity: string;
+  readonly backend: HyMt3RuntimeInfo;
+  translateAsync(
+    fromLang: string,
+    toLang: string,
+    text: string,
+    options?: HyMt3TranslateOptions
+  ): Promise<string>;
+  translateBatchAsync(
+    fromLang: string,
+    toLang: string,
+    texts: string[],
+    options?: HyMt3TranslateOptions
+  ): Promise<string[]>;
+  destroy(): Promise<void>;
+}
