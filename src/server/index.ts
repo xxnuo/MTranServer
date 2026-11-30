@@ -20,7 +20,7 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
   const app = express();
 
   app.use(requestId());
-  app.use(express.json());
+  app.use(express.json({ limit: config.maxBodySize }));
   app.use(cors());
   if (config.logRequests) {
     app.use(requestLogger());

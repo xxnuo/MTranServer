@@ -19,6 +19,7 @@ export interface Config {
   logConsole: boolean;
   logRequests: boolean;
   maxSentenceLength: number;
+  maxBodySize: string;
   checkUpdate: boolean;
   cacheSize: number;
   fast: boolean;
@@ -177,6 +178,7 @@ export function getConfig(): Config {
     workerIdleTimeout: getInt('--worker-idle-timeout', 'MT_WORKER_IDLE_TIMEOUT', fileConfig.workerIdleTimeout ?? 60),
     workersPerLanguage: getWorkers(fileConfig),
     maxSentenceLength: getInt('--max-sentence-length', 'MT_MAX_SENTENCE_LENGTH', fileConfig.maxSentenceLength ?? 512),
+    maxBodySize: getString('--max-body-size', 'MT_MAX_BODY_SIZE', fileConfig.maxBodySize || '10mb'),
     fullwidthZhPunctuation: getBool('--fullwidth-zh-punctuation', 'MT_FULLWIDTH_ZH_PUNCTUATION', fileConfig.fullwidthZhPunctuation ?? true),
 
     apiToken: getString('--api-token', 'MT_API_TOKEN', fileConfig.apiToken || ''),

@@ -209,3 +209,31 @@ test('fast and lexicalShortlist share state through mutation, setConfig and file
     resetConfig();
   }
 });
+
+test('maxBodySize defaults to 10mb and obeys CLI > environment > file', () => {
+  const argv = process.argv;
+  const env = process.env.MT_MAX_BODY_SIZE;
+  const read = spyOn(fs, 'readFileSync');
+  try {
+    for (const [file, environment, flags, expected] of [
+      [{}, undefined, [], '10mb'],
+      [{ maxBodySize: '25mb' }, undefined, [], '25mb'],
+      [{ maxBodySize: '25mb' }, '50mb', [], '50mb'],
+      [{ maxBodySize: '25mb' }, '50mb', ['--max-body-size', '2mb'], '2mb'],
+      [{}, undefined, ['--max-body-size=512kb'], '512kb'],
+    ] as const) {
+      read.mockReturnValue(JSON.stringify(file));
+      process.argv = ['bun', 'fixture', ...flags];
+      if (environment === undefined) delete process.env.MT_MAX_BODY_SIZE;
+      else process.env.MT_MAX_BODY_SIZE = environment;
+      resetConfig();
+      expect(getConfig().maxBodySize).toBe(expected);
+    }
+  } finally {
+    read.mockRestore();
+    process.argv = argv;
+    if (env === undefined) delete process.env.MT_MAX_BODY_SIZE;
+    else process.env.MT_MAX_BODY_SIZE = env;
+    resetConfig();
+  }
+});
