@@ -53,6 +53,8 @@ COPY --from=native-builder /native/dist/*.node ./
 COPY --from=builder /runtime/node_modules ./node_modules
 COPY --from=builder /runtime/package.json ./package.json
 
+RUN chmod -R a+rX /app
+
 ENV MT_HOST=0.0.0.0 \
     MT_PORT=8989 \
     MT_FAST=true \

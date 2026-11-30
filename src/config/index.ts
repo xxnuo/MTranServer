@@ -148,12 +148,50 @@ function getInt(flag: string, envKey: string, defaultValue: number): number {
   return defaultValue;
 }
 
+function getExplicitConfigDir(): string | undefined {
+  const argVal = getArgValue('--config-dir');
+  if (argVal !== null && argVal.trim()) return argVal;
+  const envVal = process.env.MT_CONFIG_DIR;
+  if (envVal && envVal.trim()) return envVal;
+  return undefined;
+}
+
+export function resolveHomeDir(explicitConfigDir?: string): string {
+  const explicitHome = getArgValue('--home-dir') || process.env.MT_HOME_DIR;
+  if (explicitHome && explicitHome.trim()) {
+    return explicitHome;
+  }
+
+  let osHome = '';
+  try {
+    osHome = os.homedir() || '';
+  } catch {
+    osHome = '';
+  }
+
+  const normalizedOsHome = osHome ? path.resolve(osHome) : '';
+  const isNonRoot = typeof process.getuid === 'function' && process.getuid() !== 0;
+  const isUnusableForNonRoot = !normalizedOsHome
+    || normalizedOsHome === path.parse(normalizedOsHome).root
+    || normalizedOsHome === '/root';
+
+  if (explicitConfigDir && (!normalizedOsHome || (isNonRoot && isUnusableForNonRoot))) {
+    return path.dirname(path.resolve(explicitConfigDir));
+  }
+
+  if (normalizedOsHome) {
+    return path.join(normalizedOsHome, '.config', 'mtran');
+  }
+
+  return path.join(process.cwd(), '.config', 'mtran');
+}
+
 export function getConfig(): Config {
   if (globalConfig !== null) {
     return globalConfig;
   }
 
-  const homeDir = path.join(os.homedir(), '.config', 'mtran');
+  const homeDir = resolveHomeDir(getExplicitConfigDir());
   const fileConfig = readConfigFile(homeDir);
 
   const configDir = getString('--config-dir', 'MT_CONFIG_DIR', fileConfig.configDir || path.join(homeDir, 'server'));
@@ -217,7 +255,7 @@ export function saveConfigFile(config: Partial<Config>) {
 }
 
 export function clearConfigFile() {
-  const homeDir = path.join(os.homedir(), '.config', 'mtran');
+  const homeDir = globalConfig?.homeDir ?? resolveHomeDir(getExplicitConfigDir());
   const configPath = getConfigFilePath(homeDir);
   try {
     if (fs.existsSync(configPath)) {

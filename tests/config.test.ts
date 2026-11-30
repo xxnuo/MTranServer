@@ -1,7 +1,9 @@
 import { expect, test, spyOn } from 'bun:test';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
-import { getConfig, resetConfig, setConfig, saveConfigFile } from '../src/config';
+import os from 'node:os';
+import path from 'node:path';
+import { getConfig, resetConfig, setConfig, saveConfigFile, clearConfigFile, resolveHomeDir } from '../src/config';
 
 test('workers default to auto, preserve explicit counts and reject invalid config values', () => {
   const argv = process.argv;
@@ -234,6 +236,106 @@ test('maxBodySize defaults to 10mb and obeys CLI > environment > file', () => {
     process.argv = argv;
     if (env === undefined) delete process.env.MT_MAX_BODY_SIZE;
     else process.env.MT_MAX_BODY_SIZE = env;
+    resetConfig();
+  }
+});
+
+test('resolveHomeDir and clearConfigFile support non-root Docker UID execution safely', () => {
+  const argv = process.argv;
+  const savedEnv = {
+    MT_HOME_DIR: process.env.MT_HOME_DIR,
+    MT_CONFIG_DIR: process.env.MT_CONFIG_DIR,
+    MT_LOG_DIR: process.env.MT_LOG_DIR,
+  };
+  const homedir = spyOn(os, 'homedir');
+  const getuid = typeof process.getuid === 'function' ? spyOn(process, 'getuid') : null;
+  const read = spyOn(fs, 'readFileSync').mockImplementation(() => { throw new Error('ENOENT'); });
+  const exists = spyOn(fs, 'existsSync');
+  const unlink = spyOn(fs, 'unlinkSync').mockImplementation(() => {});
+
+  const resetEnv = () => {
+    process.argv = ['bun', 'fixture'];
+    delete process.env.MT_HOME_DIR;
+    delete process.env.MT_CONFIG_DIR;
+    delete process.env.MT_LOG_DIR;
+    resetConfig();
+  };
+
+  try {
+    // 1. Explicit MT_HOME_DIR / --home-dir wins over everything
+    resetEnv();
+    homedir.mockReturnValue('/');
+    process.env.MT_HOME_DIR = '/custom/home';
+    expect(resolveHomeDir('/data/server')).toBe('/custom/home');
+
+    resetEnv();
+    process.argv = ['bun', 'fixture', '--home-dir', '/cli/home'];
+    expect(resolveHomeDir('/data/server')).toBe('/cli/home');
+
+    // 2. Non-root with explicit MT_CONFIG_DIR and homedir='/' or '/root' derives homeDir from configDir parent
+    if (getuid) {
+      getuid.mockReturnValue(1001);
+      for (const badHome of ['/', '/root']) {
+        resetEnv();
+        homedir.mockReturnValue(badHome);
+        process.env.MT_CONFIG_DIR = '/data/server';
+        const cfg = getConfig();
+        expect(cfg.homeDir).toBe('/data');
+        expect(cfg.configDir).toBe('/data/server');
+        expect(cfg.logDir).toBe('/data/logs');
+      }
+
+      // Also works with --config-dir CLI flag
+      resetEnv();
+      homedir.mockReturnValue('/');
+      process.argv = ['bun', 'fixture', '--config-dir', '/var/mtran/server'];
+      const cliCfg = getConfig();
+      expect(cliCfg.homeDir).toBe('/var/mtran');
+      expect(cliCfg.configDir).toBe('/var/mtran/server');
+
+      // 3. Root user keeps /root/.config/mtran for backward compatibility
+      resetEnv();
+      getuid.mockReturnValue(0);
+      homedir.mockReturnValue('/root');
+      process.env.MT_CONFIG_DIR = '/root/.config/mtran/server';
+      expect(getConfig().homeDir).toBe('/root/.config/mtran');
+
+      // 4. Normal non-root user with a real home dir keeps ~/.config/mtran
+      resetEnv();
+      getuid.mockReturnValue(1000);
+      homedir.mockReturnValue('/home/alice');
+      process.env.MT_CONFIG_DIR = '/data/server';
+      expect(getConfig().homeDir).toBe('/home/alice/.config/mtran');
+    }
+
+    // 5. os.homedir() throwing falls back to explicitConfigDir parent or cwd/.config/mtran
+    resetEnv();
+    homedir.mockImplementation(() => { throw new Error('homedir unavailable'); });
+    process.env.MT_CONFIG_DIR = '/data/server';
+    expect(getConfig().homeDir).toBe('/data');
+
+    resetEnv();
+    homedir.mockImplementation(() => { throw new Error('homedir unavailable'); });
+    expect(resolveHomeDir()).toBe(path.join(process.cwd(), '.config', 'mtran'));
+
+    // 6. clearConfigFile uses safe resolver instead of raw os.homedir()
+    resetEnv();
+    homedir.mockImplementation(() => { throw new Error('homedir unavailable'); });
+    process.env.MT_CONFIG_DIR = '/data/server';
+    exists.mockImplementation((p) => String(p) === '/data/server.json');
+    clearConfigFile();
+    expect(unlink).toHaveBeenCalledWith('/data/server.json');
+  } finally {
+    homedir.mockRestore();
+    getuid?.mockRestore();
+    read.mockRestore();
+    exists.mockRestore();
+    unlink.mockRestore();
+    process.argv = argv;
+    for (const [key, val] of Object.entries(savedEnv)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
     resetConfig();
   }
 });

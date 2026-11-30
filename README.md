@@ -87,6 +87,29 @@ docker compose -f compose.nvidia.yml up -d  # NVIDIA Container Toolkit
 
 GPU 配置会按实测选择后端，并保留 CPU 回退。
 
+如需以非 root 用户运行，可将读写目录挂载到 `/data` 并显式指定目录环境变量（确保宿主机的 `./data` 对目标 UID 可写）：
+
+```yml
+services:
+  mtranserver:
+    image: xxnuo/mtranserver:latest
+    container_name: mtranserver
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "8989:8989"
+    environment:
+      - MT_HOST=0.0.0.0
+      - MT_PORT=8989
+      - MT_CONFIG_DIR=/data/server
+      - MT_MODEL_DIR=/data/models
+      - MT_LOG_DIR=/data/logs
+      - MT_OFFLINE=false
+      - MT_CPU_ONLY=true
+    volumes:
+      - ./data:/data
+```
+
 ### 升级与离线
 
 1. 升级前保留原来的配置目录和模型目录。
