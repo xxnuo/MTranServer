@@ -1,5 +1,5 @@
 import * as ort from 'onnxruntime-node';
-import { availableParallelism, endianness } from 'node:os';
+import { availableParallelism } from 'node:os';
 import { createNativeSession, hasNativeAddon, hasNativeSsru, NativeRunError, type InferenceSession } from './native.js';
 import { parseFragment } from 'parse5';
 import { createMetalWorker, getMetalRuntime, type MetalWorker, type MetalInput } from './metal.js';
@@ -10,6 +10,7 @@ import { ensureNativeSsru } from '../converter/ssru-cache.js';
 import { createSession, selectBackend, type BackendInfo, type SessionTuning } from './backend.js';
 import * as logger from '../logger/index.js';
 import { isCJKCode } from '../utils/lang-alias.js';
+import { acquireGate, encodeInt64Ids, littleEndian, releaseGate, runBoundedPool, splitOuterWhitespace, type GateState } from './internal.js';
 
 export class GenerationLimitError extends Error {
   constructor() {
@@ -33,7 +34,6 @@ const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const recoverySegmenters = [sentenceSegmenter, wordSegmenter, graphemeSegmenter] as const;
-const littleEndian = endianness() === 'LE';
 const protectedSplitRe = /(\{\d+\}|\[\d+\]|\p{RI}\p{RI}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
 const protectedQuickRe = /\{\d+\}|\[\d+\]|\p{RI}|\p{Extended_Pictographic}/u;
 const translatableRe = /[\p{L}\p{M}]/u;
@@ -96,6 +96,8 @@ export class TranslationEngine {
   private requestEpoch = 0;
   private inferRunning = 0;
   private inferWaiters: Array<() => void> = [];
+  private readonly requestGate: GateState;
+  private readonly inferGate: GateState;
   private closing = false;
   private closed?: Promise<void>;
   private tokenLimit = 512;
@@ -106,7 +108,19 @@ export class TranslationEngine {
   private initializing?: Promise<void>;
   backend?: BackendInfo;
   identity = '';
-  constructor(private options: TranslationOptions = {}) {}
+  constructor(private options: TranslationOptions = {}) {
+    const engine = this;
+    this.requestGate = {
+      get running() { return engine.running; },
+      set running(value) { engine.running = value; },
+      waiters: this.waiters,
+    };
+    this.inferGate = {
+      get running() { return engine.inferRunning; },
+      set running(value) { engine.inferRunning = value; },
+      waiters: this.inferWaiters,
+    };
+  }
   get busy() { return this.pending > 0; }
   init(model: ConvertedModel, config: TranslationConfig = {}, sampleText = 'Hello, this is a translation test.') {
     if (this.closing) return Promise.reject(new Error('Engine is closing'));
@@ -145,6 +159,8 @@ export class TranslationEngine {
         };
         const cpuOnly = process.env.MT_CPU_ONLY === 'true' || !!getMetalRuntime(model);
         const canSsru = (!!model.lex || !!model.sourceModel) && process.env.MT_NATIVE_SSRU !== '0';
+        let ssruAvailable: boolean | undefined;
+        const checkNativeSsru = () => (ssruAvailable ??= hasNativeSsru());
         const poolSize = Number.parseInt(process.env.UV_THREADPOOL_SIZE ?? '4', 10) || 4;
         const ssruMaxConcurrentRuns = Math.min(
           config['max-concurrent-runs'] ?? Infinity,
@@ -160,7 +176,7 @@ export class TranslationEngine {
         let fallbackCpuTuning: SessionTuning | undefined = { ...ssruTuning, spinning: true };
 
         // Skip building & tearing down a 140MB ORT model.onnx session when CPU-only SSRU is active.
-        if (cpuOnly && config['cpu-threads'] === undefined && canSsru && hasNativeSsru()) {
+        if (cpuOnly && config['cpu-threads'] === undefined && canSsru && checkNativeSsru()) {
           const isShortlist = !!model.lex;
           const directInputNames = isShortlist ? ['X', 'eos_id', 'candidate_ids'] : ['X', 'eos_id'];
           let native: InferenceSession | undefined;
@@ -196,7 +212,7 @@ export class TranslationEngine {
         }
 
         if (!activeSession || !info) {
-          const skipCpuSweep = config['cpu-threads'] === undefined && ((!!model.lex && hasNativeAddon()) || (canSsru && hasNativeSsru()));
+          const skipCpuSweep = config['cpu-threads'] === undefined && ((!!model.lex && hasNativeAddon()) || (canSsru && checkNativeSsru()));
           const selected = await selectBackend(model.model, probe, config['cpu-threads'], model.identity, !!getMetalRuntime(model), skipCpuSweep);
           activeSession = selected.session;
           info = selected.info;
@@ -205,7 +221,7 @@ export class TranslationEngine {
           const inputNames = selected.session.inputNames ?? ['X', 'eos_id'];
           const isShortlist = inputNames.includes('candidate_ids');
           const preferSsru = selected.info.provider === 'cpu' && (isShortlist || !!model.sourceModel) && process.env.MT_NATIVE_SSRU !== '0';
-          const ssru = preferSsru && hasNativeSsru();
+          const ssru = preferSsru && checkNativeSsru();
           if (preferSsru && !ssru) info = { ...info, fallbackReason: 'Native SSRU addon unavailable' };
           if (selected.info.provider === 'cpu'
             && (ssru || !isShortlist || config['cpu-threads'] === undefined || config['cpu-threads'] === 1)) {
@@ -266,77 +282,36 @@ export class TranslationEngine {
     src?.close();
     if (dst && (dst !== src || typeof (dst as { retain?: () => Tokenizer }).retain === 'function')) dst.close();
   }
-  translateAsync(text: string, options: TranslateOptions = {}): Promise<string> {
-    if (this.closing || !this.session) return Promise.reject(new Error('Engine not initialized or closing'));
+  private runWithRequestGate<T>(fn: () => Promise<T>): Promise<T> {
     this.pending++;
     this.requestEpoch++;
     const task = (async () => {
-      if (this.running >= (this.backend?.maxConcurrentRuns ?? 1)) await new Promise<void>(resolve => this.waiters.push(resolve));
-      else this.running++;
-      try { return await (options.html ? this.translateHTML(text) : this.translateText(text)); }
+      const wait = acquireGate(this.requestGate, this.backend?.maxConcurrentRuns ?? 1);
+      if (wait) await wait;
+      try { return await fn(); }
       finally {
         this.pending--;
-        this.running--;
-        while (this.waiters.length && this.running < (this.backend?.maxConcurrentRuns ?? 1)) {
-          this.running++;
-          this.waiters.shift()!();
-        }
+        releaseGate(this.requestGate, this.backend?.maxConcurrentRuns ?? 1);
       }
     })();
     this.tasks.add(task);
     task.then(() => this.tasks.delete(task), () => this.tasks.delete(task));
     return task;
   }
+  translateAsync(text: string, options: TranslateOptions = {}): Promise<string> {
+    if (this.closing || !this.session) return Promise.reject(new Error('Engine not initialized or closing'));
+    return this.runWithRequestGate(() => (options.html ? this.translateHTML(text) : this.translateText(text)));
+  }
   translateBatchAsync(texts: string[], options: TranslateOptions = {}): Promise<string[]> {
     if (this.closing || !this.session) return Promise.reject(new Error('Engine not initialized or closing'));
     if (texts.length === 0) return Promise.resolve([]);
     if (texts.length === 1) return this.translateAsync(texts[0], options).then(res => [res]);
-    this.pending++;
-    this.requestEpoch++;
-    const task = (async () => {
-      if (this.running >= (this.backend?.maxConcurrentRuns ?? 1)) await new Promise<void>(resolve => this.waiters.push(resolve));
-      else this.running++;
-      try {
-        if (options.html) {
-          const out = new Array<string>(texts.length);
-          let next = 0, failed = false, failure: unknown;
-          const workers = Math.min(texts.length, this.backend?.maxConcurrentRuns ?? 1);
-          await Promise.all(Array.from({ length: workers }, async () => {
-            while (!failed && next < texts.length) {
-              const index = next++;
-              try { out[index] = await this.translateHTML(texts[index]); }
-              catch (error) { if (!failed) { failed = true; failure = error; } }
-            }
-          }));
-          if (failed) throw failure;
-          return out;
-        }
-        if (typeof this.session?.runBatch === 'function') return await this.translateBatchTexts(texts);
-        const out = new Array<string>(texts.length);
-        let next = 0, failed = false, failure: unknown;
-        const workers = Math.min(texts.length, this.backend?.maxConcurrentRuns ?? 1);
-        await Promise.all(Array.from({ length: workers }, async () => {
-          while (!failed && next < texts.length) {
-            const index = next++;
-            try { out[index] = await this.translateText(texts[index]); }
-            catch (error) { if (!failed) { failed = true; failure = error; } }
-          }
-        }));
-        if (failed) throw failure;
-        return out;
-      }
-      finally {
-        this.pending--;
-        this.running--;
-        while (this.waiters.length && this.running < (this.backend?.maxConcurrentRuns ?? 1)) {
-          this.running++;
-          this.waiters.shift()!();
-        }
-      }
-    })();
-    this.tasks.add(task);
-    task.then(() => this.tasks.delete(task), () => this.tasks.delete(task));
-    return task;
+    return this.runWithRequestGate(async () => {
+      const limit = this.backend?.maxConcurrentRuns ?? 1;
+      if (options.html) return runBoundedPool(texts.length, limit, i => this.translateHTML(texts[i]));
+      if (typeof this.session?.runBatch === 'function') return await this.translateBatchTexts(texts);
+      return runBoundedPool(texts.length, limit, i => this.translateText(texts[i]));
+    });
   }
   private async translateHTML(html: string) {
     const document = parseFragment(html, { sourceCodeLocationInfo: true });
@@ -393,16 +368,7 @@ export class TranslationEngine {
     return translated.join('');
   }
   private toInputIds(ids: number[]): BigInt64Array {
-    const inputIds = new BigInt64Array(ids.length + 1);
-    if (littleEndian) {
-      const view32 = new Int32Array(inputIds.buffer);
-      for (let i = 0; i < ids.length; i++) view32[i * 2] = ids[i];
-      view32[ids.length * 2] = this.src!.eos;
-    } else {
-      for (let i = 0; i < ids.length; i++) inputIds[i] = BigInt(ids[i]);
-      inputIds[ids.length] = BigInt(this.src!.eos);
-    }
-    return inputIds;
+    return encodeInt64Ids(ids, this.src!.eos);
   }
   private async recoverFragment(
     content: string,
@@ -438,18 +404,9 @@ export class TranslationEngine {
     const leaves: BatchLeaf[] = [];
     const collectPlain = (text: string): (() => string) => {
       if (!text || !translatableRe.test(text)) return () => text;
-      let before = '', content = text, after = '';
-      const firstCode = text.charCodeAt(0), lastCode = text.charCodeAt(text.length - 1);
-      if (firstCode <= 32 || lastCode <= 32 || firstCode >= 160 || lastCode >= 160) {
-        const trimmed = text.trim();
-        if (!trimmed) return () => text;
-        if (trimmed.length !== text.length) {
-          const start = text.indexOf(trimmed);
-          before = text.slice(0, start);
-          content = trimmed;
-          after = text.slice(start + trimmed.length);
-        }
-      }
+      const split = splitOuterWhitespace(text);
+      if (!split) return () => text;
+      const { before, content, after } = split;
       const completed = recovery.completed.get(content);
       if (completed !== undefined) return () => before + completed + after;
       const ids = content.length > this.tokenLimit ? undefined : this.src!.encode(content);
@@ -511,18 +468,9 @@ export class TranslationEngine {
     recoveryDepth = 0
   ): Promise<string> {
     if (!text || !translatableRe.test(text)) return text;
-    let before = '', content = text, after = '';
-    const firstCode = text.charCodeAt(0), lastCode = text.charCodeAt(text.length - 1);
-    if (firstCode <= 32 || lastCode <= 32 || firstCode >= 160 || lastCode >= 160) {
-      const trimmed = text.trim();
-      if (!trimmed) return text;
-      if (trimmed.length !== text.length) {
-        const start = text.indexOf(trimmed);
-        before = text.slice(0, start);
-        content = trimmed;
-        after = text.slice(start + trimmed.length);
-      }
-    }
+    const split = splitOuterWhitespace(text);
+    if (!split) return text;
+    const { before, content, after } = split;
     const completed = recovery.completed.get(content);
     if (completed !== undefined) return before + completed + after;
     // Skip encoding the entire document when character count already exceeds tokenLimit.
@@ -538,19 +486,14 @@ export class TranslationEngine {
         const translated = await this.translateBatchTexts(sentences, recovery, recoveryDepth);
         return before + translated.join('') + after;
       }
-      const out: string[] = new Array(sentences.length);
-      let next = 0, failed = false, failure: unknown;
       // Nested splits stay serial; all leaves still share the engine inference budget.
       const workers = parallel ? Math.min(sentences.length, this.backend?.maxConcurrentRuns ?? 1) : 1;
-      await Promise.all(Array.from({ length: workers }, async (_, worker) => {
-        while (!failed && next < sentences.length) {
-          if (worker > 0 && this.running > 1) return;
-          const index = next++;
-          try { out[index] = await this.translatePlain(sentences[index], false, recovery, recoveryDepth); }
-          catch (error) { if (!failed) { failed = true; failure = error; } }
-        }
-      }));
-      if (failed) throw failure;
+      const out = await runBoundedPool(
+        sentences.length,
+        workers,
+        index => this.translatePlain(sentences[index], false, recovery, recoveryDepth),
+        workerIndex => workerIndex > 0 && this.running > 1
+      );
       return before + out.join('') + after;
     }
     if (recoveryDepth > 0 && recovery.remainingAttempts-- <= 0) throw new GenerationLimitError();
@@ -600,8 +543,9 @@ export class TranslationEngine {
     const leaves: Array<MetalInput & { text: string; before: string; after: string }> = [];
     const parts: Array<string | number> = [];
     const collect = (text: string) => {
-      if (!text.trim()) { parts.push(text); return; }
-      const [, before, value, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(text)!;
+      const split = splitOuterWhitespace(text);
+      if (!split) { parts.push(text); return; }
+      const { before, content: value, after } = split;
       const ids = value.length > this.tokenLimit ? undefined : this.src!.encode(value);
       if (!ids || ids.length + 1 > this.tokenLimit) {
         parts.push(before); splitSentences(value).forEach(collect); parts.push(after);
@@ -655,6 +599,7 @@ export class TranslationEngine {
       return parts.map(part => typeof part === 'string' ? part : leaves[part].before + this.dst!.decode(results[part]) + leaves[part].after).join('');
     } catch (error) {
       this.metalDisabled = true;
+      this.metal = undefined;
       await worker?.close().catch(() => {});
       logger.warn(`GPU document acceleration unavailable; using CPU: ${error}`);
       if (this.backend) this.backend = { ...this.backend, documentAcceleration: {
@@ -668,8 +613,8 @@ export class TranslationEngine {
     // Initialization probes measure their own concurrency before this.session is published.
     const gated = !!this.session;
     if (gated) {
-      if (this.inferRunning >= (this.backend?.maxConcurrentRuns ?? 1)) await new Promise<void>(resolve => this.inferWaiters.push(resolve));
-      else this.inferRunning++;
+      const wait = this.acquireInferGate();
+      if (wait) await wait;
     }
     // Queued requests may still hold the session that a concurrent failure retired.
     const actual = gated ? this.session! : session;
@@ -680,13 +625,7 @@ export class TranslationEngine {
       throw error;
     }
     finally {
-      if (gated) {
-        this.inferRunning--;
-        while (this.inferWaiters.length && this.inferRunning < (this.backend?.maxConcurrentRuns ?? 1)) {
-          this.inferRunning++;
-          this.inferWaiters.shift()!();
-        }
-      }
+      if (gated) this.releaseInferGate();
     }
   }
   private extractOutputTokens(raw: unknown, inputLength: number, requireEos: boolean, wasNative: boolean): Int32Array {
@@ -726,16 +665,11 @@ export class TranslationEngine {
       ? this.shortlist.candidatesBigInt(inputIds)
       : BigInt64Array.from(this.shortlist.candidates(Array.from(inputIds, Number)), BigInt);
   }
-  private async acquireInferGate() {
-    if (this.inferRunning >= (this.backend?.maxConcurrentRuns ?? 1)) await new Promise<void>(resolve => this.inferWaiters.push(resolve));
-    else this.inferRunning++;
+  private acquireInferGate() {
+    return acquireGate(this.inferGate, this.backend?.maxConcurrentRuns ?? 1);
   }
   private releaseInferGate() {
-    this.inferRunning--;
-    while (this.inferWaiters.length && this.inferRunning < (this.backend?.maxConcurrentRuns ?? 1)) {
-      this.inferRunning++;
-      this.inferWaiters.shift()!();
-    }
+    releaseGate(this.inferGate, this.backend?.maxConcurrentRuns ?? 1);
   }
   private async infer(session: InferenceSession, input: ort.Tensor, eos: ort.Tensor, requireEos = true) {
     let candidates: ort.Tensor | undefined;
@@ -761,7 +695,10 @@ export class TranslationEngine {
     }
     const rawCandidates = this.getRawCandidates(session, inputIds);
     const gated = !!this.session;
-    if (gated) await this.acquireInferGate();
+    if (gated) {
+      const wait = this.acquireInferGate();
+      if (wait) await wait;
+    }
     const actual = gated ? this.session! : session;
     if (typeof actual.runRaw !== 'function') {
       if (gated) this.releaseInferGate();
@@ -785,7 +722,10 @@ export class TranslationEngine {
     if (batchInputs.length === 0) return [];
     if (typeof session.runBatch !== 'function') return Promise.all(batchInputs.map(inp => this.inferIds(session, inp, requireEos)));
     const gated = !!this.session;
-    if (gated) await this.acquireInferGate();
+    if (gated) {
+      const wait = this.acquireInferGate();
+      if (wait) await wait;
+    }
     const actual = gated ? this.session! : session;
     if (typeof actual.runBatch !== 'function') {
       if (gated) this.releaseInferGate();

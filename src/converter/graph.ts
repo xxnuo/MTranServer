@@ -25,6 +25,15 @@ export function roundEven(x: number) {
   const a = Math.floor(x), r = x - a;
   return r < .5 ? a : r > .5 ? a + 1 : a % 2 === 0 ? a : a + 1;
 }
+function quantizeDynamicInt8(length: number, readFloat: (index: number) => number): { raw: Uint8Array; scale: number } {
+  let amax = 0;
+  for (let i = 0; i < length; i++) amax = Math.max(amax, Math.abs(readFloat(i)));
+  let scale = Math.fround(Math.fround(amax * 2) / 254);
+  if (scale < 2 ** -126) scale = 1;
+  const raw = new Uint8Array(length);
+  for (let i = 0; i < length; i++) raw[i] = Math.max(-128, Math.min(127, roundEven(Math.fround(readFloat(i) / scale))));
+  return { raw, scale };
+}
 export function quantize4(w: Float32Array, k: number, n: number) {
   const blocks = Math.ceil(k / 64), packed = new Uint8Array(n * blocks * 32), scales = new Float32Array(n * blocks);
   for (let col = 0; col < n; col++) for (let block = 0; block < blocks; block++) {
@@ -141,12 +150,7 @@ function dynamicInt8(root: Graph, mode: Mode) {
       const qname = name + '_quantized', sname = name + '_scale', zname = name + '_zero_point';
       if (!converted.has(name)) {
         const raw = Buffer.from(w.rawData!.buffer, w.rawData!.byteOffset, w.rawData!.byteLength);
-        let amax = 0;
-        for (let i = 0; i < raw.length; i += 4) amax = Math.max(amax, Math.abs(raw.readFloatLE(i)));
-        let scale = Math.fround(Math.fround(amax * 2) / 254);
-        if (scale < 2 ** -126) scale = 1;
-        const q = new Uint8Array(raw.length / 4);
-        for (let i = 0; i < q.length; i++) q[i] = Math.max(-128, Math.min(127, roundEven(Math.fround(raw.readFloatLE(i * 4) / scale))));
+        const { raw: q, scale } = quantizeDynamicInt8(raw.length / 4, i => raw.readFloatLE(i * 4));
         root.initializer.push({ name: qname, dims: w.dims, dataType: 3, rawData: q }, ft(sname, [], [scale]), { name: zname, dims: [], dataType: 3, rawData: new Uint8Array([0]) });
         converted.add(name);
       }
@@ -216,12 +220,7 @@ export function buildModel(weights: Map<string, Weight>, c: ModelConfig, mode: M
       if (isEmb) {
         raw = new Uint8Array(w.int8.buffer, w.int8.byteOffset, w.int8.byteLength);
       } else {
-        let amax = 0;
-        for (let i = 0; i < w.values.length; i++) amax = Math.max(amax, Math.abs(w.values[i]));
-        scale = Math.fround(Math.fround(amax * 2) / 254);
-        if (scale < 2 ** -126) scale = 1;
-        raw = new Uint8Array(w.values.length);
-        for (let i = 0; i < raw.length; i++) raw[i] = Math.max(-128, Math.min(127, roundEven(Math.fround(w.values[i] / scale))));
+        ({ raw, scale } = quantizeDynamicInt8(w.values.length, i => w.values[i]));
       }
       t.dataType = 3;
       t.rawData = raw;

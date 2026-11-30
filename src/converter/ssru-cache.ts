@@ -1,36 +1,12 @@
 import fs from 'node:fs/promises';
-import { statSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { lock } from 'proper-lockfile';
 import { fileHash, runWorker, type ConvertedModel } from './cache.js';
+import { readSettledStat, sameStat } from './fs-utils.js';
 
 export const SSRU_CONVERSION_VERSION = 'marian-qall-native-ssru-v3';
 export const SSRU_GRAPH_ABI = 'com.mtran::SsruTranslate:1/X,eos,candidates,compact-int8-weights';
-
-interface StatToken {
-  ino: string;
-  size: string;
-  mtimeNs: string;
-}
-
-function readStat(filePath: string): { token: StatToken; settled: boolean } | null {
-  try {
-    const st = statSync(filePath, { bigint: true, throwIfNoEntry: false });
-    if (!st) return null;
-    const mtimeMs = Number(st.mtimeNs / 1_000_000n);
-    return {
-      token: { ino: st.ino.toString(), size: st.size.toString(), mtimeNs: st.mtimeNs.toString() },
-      settled: mtimeMs + 25 < Date.now(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function sameStat(a: StatToken | undefined, b: StatToken | undefined): boolean {
-  return !!a && !!b && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs;
-}
 
 function makeIdentity(modelIdentity: string, sourceHash: string, shortlist: boolean): string {
   return createHash('sha256').update(JSON.stringify({
@@ -48,8 +24,8 @@ export async function ensureNativeSsru(model: ConvertedModel, shortlist = true):
     const identity = makeIdentity(model.identity, model.sourceModelSha256, shortlist);
     const output = path.join(model.directory, `native-ssru-v3-${identity}.onnx`);
     const manifest = output + '.json';
-    const srcStat = readStat(model.sourceModel);
-    const outStat = readStat(output);
+    const srcStat = readSettledStat(model.sourceModel);
+    const outStat = readSettledStat(output);
     if (srcStat?.settled && outStat?.settled && BigInt(outStat.token.size) > 0n) {
       try {
         const cached = JSON.parse(await fs.readFile(manifest, 'utf8'));
@@ -72,8 +48,8 @@ export async function ensureNativeSsru(model: ConvertedModel, shortlist = true):
     if (await fileHash(model.sourceModel) !== sourceHash) throw new Error('Native SSRU source changed before conversion');
     try {
       const cached = JSON.parse(await fs.readFile(manifest, 'utf8'));
-      const srcStat = readStat(model.sourceModel);
-      const outStat = readStat(output);
+      const srcStat = readSettledStat(model.sourceModel);
+      const outStat = readSettledStat(output);
       if (cached.identity === identity && outStat && BigInt(outStat.token.size) > 0n) {
         if (srcStat?.settled && outStat.settled && sameStat(cached.sourceStat, srcStat.token) && sameStat(cached.outputStat, outStat.token)) {
           return { model: output, identity };
@@ -85,8 +61,8 @@ export async function ensureNativeSsru(model: ConvertedModel, shortlist = true):
     if (!(await fs.stat(staged)).size) throw new Error('Empty native SSRU graph');
     if (await fileHash(model.sourceModel) !== sourceHash) throw new Error('Native SSRU source changed during conversion');
     const sha256 = await fileHash(staged);
-    const sourceStat = readStat(model.sourceModel)?.token;
-    const outputStat = readStat(staged)?.token;
+    const sourceStat = readSettledStat(model.sourceModel)?.token;
+    const outputStat = readSettledStat(staged)?.token;
     await fs.writeFile(staged + '.json', JSON.stringify({ identity, sha256, ...(sourceStat ? { sourceStat } : {}), ...(outputStat ? { outputStat } : {}) }) + '\n');
     await fs.rename(staged, output);
     await fs.rename(staged + '.json', manifest);

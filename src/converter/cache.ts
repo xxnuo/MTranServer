@@ -1,11 +1,14 @@
 import fs from 'node:fs/promises';
-import { createReadStream, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { lock } from 'proper-lockfile';
 import * as logger from '../logger/index.js';
 import { VERSION } from '../version/index.js';
+import { assertSafeFilename, fileHash, pathExists, replaceFile, VALID_PAIR_RE } from './fs-utils.js';
+
+export { fileHash };
 
 export const CONVERSION_VERSION = 'marian-qall-k9-v1';
 export const CONVERSION_PARAMETERS = { strategy: 'qall', topK: 9, int4BlockSize: 64, int4AccuracyLevel: 4, int8WeightType: 'QInt8', perTensor: true, reduceRange: false, opset: 11, irVersion: 10 } as const;
@@ -40,14 +43,6 @@ interface Manifest {
 
 const pending = new Map<string, { key: string; task: Promise<ConvertedModel> }>();
 let conversionQueue: Promise<unknown> = Promise.resolve();
-
-export async function fileHash(file: string) {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest('hex');
-}
-
-async function exists(file: string) { try { await fs.access(file); return true; } catch { return false; } }
 
 function hashJson(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -91,8 +86,7 @@ function recordFiles(records: unknown): ManifestFile[] {
   return records.flatMap(record => {
     const compressedName = record?.attachment?.filename;
     if (typeof compressedName !== 'string') return [];
-    const filename = compressedName.replace(/\.zst$/, '');
-    if (path.basename(filename) !== filename) throw new Error('Invalid model filename');
+    const filename = assertSafeFilename(compressedName.replace(/\.zst$/, ''));
     return [{
       path: filename,
       role: `source-${record.fileType ?? 'file'}`,
@@ -118,7 +112,7 @@ async function hasRequiredFiles(target: string, manifest: Manifest, source: Sour
   if (!Array.isArray(manifest.files)) return false;
   const required = manifest.files.filter(file => file?.required);
   if (!required.length || required.some(file => typeof file.path !== 'string' || path.basename(file.path) !== file.path)) return false;
-  if (lexicalShortlist && source.lex && (!manifest.lexSha256 || !await exists(source.lex) || await fileHash(source.lex) !== manifest.lexSha256)) return false;
+  if (lexicalShortlist && source.lex && (!manifest.lexSha256 || !await pathExists(source.lex) || await fileHash(source.lex) !== manifest.lexSha256)) return false;
   const files = [
     ...required.map(file => path.join(target, file.path)),
     path.join(target, 'model.onnx'),
@@ -127,20 +121,7 @@ async function hasRequiredFiles(target: string, manifest: Manifest, source: Sour
     source.vocab_trg,
     ...(lexicalShortlist && source.lex ? [source.lex] : []),
   ];
-  return (await Promise.all([...new Set(files)].map(exists))).every(Boolean);
-}
-
-async function replaceFile(staged: string, destination: string) {
-  const previous = destination + '.previous';
-  await fs.rm(previous, { force: true });
-  if (await exists(destination)) await fs.rename(destination, previous);
-  try {
-    await fs.rename(staged, destination);
-    await fs.rm(previous, { force: true });
-  } catch (error) {
-    if (await exists(previous)) await fs.rename(previous, destination);
-    throw error;
-  }
+  return (await Promise.all([...new Set(files)].map(pathExists))).every(Boolean);
 }
 
 async function writeManifest(target: string, manifest: Manifest) {
@@ -150,7 +131,7 @@ async function writeManifest(target: string, manifest: Manifest) {
 }
 
 export function ensureConverted(root: string, pair: string, source: ConversionSource, repairSource: () => Promise<SourceFiles>, lexicalShortlist = false): Promise<ConvertedModel> {
-  if (!/^[A-Za-z0-9-]+_[A-Za-z0-9-]+$/.test(pair)) return Promise.reject(new Error('Invalid language pair'));
+  if (!VALID_PAIR_RE.test(pair)) return Promise.reject(new Error('Invalid language pair'));
   const target = path.resolve(root, pair);
   lexicalShortlist = lexicalShortlist === true && !!source.files.lex;
   const key = hashJson({ files: source.files, revision: sourceRevision(source.records, lexicalShortlist), lexicalShortlist });
@@ -199,7 +180,7 @@ async function prepare(target: string, source: ConversionSource, repairSource: (
     const files = repairedFiles ?? await repairSource();
     if (lexicalShortlist && !files.lex) throw new Error('Lexical shortlist requires a lex file after source repair');
     for (const file of [files.model, files.vocab_src, files.vocab_trg, ...(lexicalShortlist && files.lex ? [files.lex] : [])]) {
-      if (!await exists(file)) throw new Error(`Required source file not found: ${file}`);
+      if (!await pathExists(file)) throw new Error(`Required source file not found: ${file}`);
     }
     const sourceHashes = {
       model: await fileHash(files.model),

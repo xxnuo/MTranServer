@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { endianness } from 'node:os';
 import protobuf from 'protobufjs';
+import { littleEndian } from './internal.js';
 
-const littleEndian = endianness() === 'LE';
+function assertValidVocab(targetSize: number, eos: number): void {
+  assert(Number.isSafeInteger(targetSize) && targetSize > 1, 'invalid target size');
+  assert(Number.isSafeInteger(eos) && eos >= 0 && eos < targetSize && eos !== 1, 'invalid EOS');
+}
+
+function extractWordBits(w: number, wordIdx: number, out: Int32Array, pos: number): number {
+  const base = wordIdx << 5;
+  while (w !== 0) {
+    const lsb = w & -w;
+    out[pos++] = base + (31 - Math.clz32(lsb));
+    w ^= lsb;
+  }
+  return pos;
+}
 
 function sortInt32(arr: Int32Array, left: number, right: number): void {
   while (left < right) {
@@ -49,14 +62,12 @@ export class Shortlist {
   private readonly baseIds: Int32Array;
   private readonly extraIds: Int32Array;
   private readonly basePrefixLen: number;
-  private readonly extraWordStart: number;
   private readonly offsets: Int32Array;
   private readonly targets: Uint32Array;
   private readonly baseCount: number;
 
   private constructor(private lex: Lexicon, private targetSize: number, private shared: boolean, eos: number, byteIds: number[]) {
-    assert(Number.isSafeInteger(targetSize) && targetSize > 1, 'invalid target size');
-    assert(Number.isSafeInteger(eos) && eos >= 0 && eos < targetSize && eos !== 1, 'invalid EOS');
+    assertValidVocab(targetSize, eos);
     this.wordCount = (targetSize + 31) >>> 5;
     this.baseWords = new Uint32Array(this.wordCount);
     this.extraWords = new Uint32Array(this.wordCount);
@@ -79,20 +90,13 @@ export class Shortlist {
     const baseIds = new Int32Array(count);
     let bi = 0;
     for (let i = 0; i < this.baseWords.length; i++) {
-      let w = this.baseWords[i];
-      if (w === 0) continue;
-      const base = i << 5;
-      while (w !== 0) {
-        const lsb = w & -w;
-        baseIds[bi++] = base + (31 - Math.clz32(lsb));
-        w ^= lsb;
-      }
+      const w = this.baseWords[i];
+      if (w !== 0) bi = extractWordBits(w, i, baseIds, bi);
     }
     let prefix = 0;
     while (prefix < baseIds.length && baseIds[prefix] === prefix) prefix++;
     this.baseIds = baseIds;
     this.basePrefixLen = prefix;
-    this.extraWordStart = prefix >>> 5;
     this.extraIds = new Int32Array(targetSize - count);
   }
   static async load(lexPath: string, sourceVocab: string, targetVocab: string): Promise<Shortlist> {
@@ -171,26 +175,16 @@ export class Shortlist {
       sortInt32(dirtyWords, 0, dirtyCount - 1);
       for (let k = 0; k < dirtyCount; k++) {
         const idx = dirtyWords[k];
-        let w = extraWords[idx];
+        const w = extraWords[idx];
         extraWords[idx] = 0;
-        const base = idx << 5;
-        while (w !== 0) {
-          const lsb = w & -w;
-          extraIds[e++] = base + (31 - Math.clz32(lsb));
-          w ^= lsb;
-        }
+        e = extractWordBits(w, idx, extraIds, e);
       }
     } else {
       for (let i = minWord; i <= maxWord; i++) {
-        let w = extraWords[i];
+        const w = extraWords[i];
         if (w === 0) continue;
         extraWords[i] = 0;
-        const base = i << 5;
-        while (w !== 0) {
-          const lsb = w & -w;
-          extraIds[e++] = base + (31 - Math.clz32(lsb));
-          w ^= lsb;
-        }
+        e = extractWordBits(w, i, extraIds, e);
       }
     }
     return extraCount;
@@ -272,8 +266,7 @@ export function parseLexicon(bytes: Buffer, targetSize: number, sourceSize?: num
   return { first, offsets, targets };
 }
 export function generateCandidates(lex: Lexicon, source: number[], targetSize: number, shared: boolean, eos: number, byteIds: number[] = []): number[] {
-  assert(Number.isSafeInteger(targetSize) && targetSize > 1, 'invalid target size');
-  assert(Number.isSafeInteger(eos) && eos >= 0 && eos < targetSize && eos !== 1, 'invalid EOS');
+  assertValidVocab(targetSize, eos);
   const selected = new Set<number>();
   for (let id = 0; id < Math.min(lex.first, targetSize); id++) selected.add(id);
   for (const id of new Set(source)) {
@@ -328,8 +321,8 @@ export function vocabularyInfo(bytes: Uint8Array, expectedSize?: number): { size
   return { size: pieces, eos, byteIds: ids };
 }
 export function validateRequest(source: number[], candidates: number[], sourceSize: number, targetSize: number, eos: number) {
-  assert(Number.isSafeInteger(sourceSize) && sourceSize > 0 && Number.isSafeInteger(targetSize) && targetSize > 1, 'invalid vocab sizes');
-  assert(Number.isSafeInteger(eos) && eos >= 0 && eos < targetSize && eos !== 1, 'invalid EOS');
+  assert(Number.isSafeInteger(sourceSize) && sourceSize > 0, 'invalid vocab sizes');
+  assertValidVocab(targetSize, eos);
   assert(source.length > 0 && source.every(id => Number.isSafeInteger(id) && id >= 0 && id < sourceSize), 'invalid source IDs');
   assert(candidates.length > 0 && candidates.every((id, i) => Number.isSafeInteger(id) && id >= 0 && id < targetSize && (!i || id > candidates[i - 1])), 'candidates must be sorted unique in-range IDs');
   assert(candidates.includes(eos), 'candidates must include EOS');

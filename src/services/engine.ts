@@ -9,6 +9,7 @@ import * as logger from '@/logger/index.js';
 import * as models from '@/models/index.js';
 import { detectLanguage, detectMultipleLanguages } from './detector.js';
 import { readCache, writeCache } from '@/utils/cache.js';
+import { VALID_PAIR_RE } from '../converter/fs-utils.js';
 
 interface EngineInfo {
   engine: TranslationEngine;
@@ -36,6 +37,7 @@ let warmupPromise: Promise<void> | undefined;
 let warmupController: AbortController | undefined;
 const zhCommaTest = /,/;
 const zhCommaGlobal = /,/g;
+const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
 function isGenerationLimitError(error: unknown): boolean {
   return typeof coreEngine.GenerationLimitError === 'function'
@@ -261,7 +263,7 @@ export function warmupEngines(): Promise<void> {
       const entries = (await readdir(modelDir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       for (const entry of entries) {
         controller.signal.throwIfAborted();
-        if (!entry.isDirectory() || !/^[A-Za-z0-9-]+_[A-Za-z0-9-]+$/.test(entry.name)) continue;
+        if (!entry.isDirectory() || !VALID_PAIR_RE.test(entry.name)) continue;
         const [fromLang, toLang] = entry.name.split('_');
         try {
           try { await access(path.join(modelDir, entry.name, 'manifest.json')); }
@@ -318,6 +320,21 @@ function buildCacheArgs(
   return [fromLang, toLang, engine.identity, backend?.provider, backend?.runtime, backend?.cpuThreads, tuning, text, isHTML];
 }
 
+function getInFlightMap(engine: TranslationEngine): Map<string, Promise<string>> {
+  let pending = inFlightTranslations.get(engine);
+  if (!pending) {
+    pending = new Map();
+    inFlightTranslations.set(engine, pending);
+  }
+  return pending;
+}
+
+function runEngineBatch(engine: TranslationEngine, texts: string[], isHTML: boolean): Promise<string[]> {
+  return typeof engine.translateBatchAsync === 'function'
+    ? engine.translateBatchAsync(texts, { html: isHTML })
+    : Promise.all(texts.map(text => engine.translateAsync(text, { html: isHTML })));
+}
+
 async function translateSingleLanguageText(
   fromLang: string,
   toLang: string,
@@ -341,11 +358,7 @@ async function translateSingleLanguageText(
     return result;
   };
 
-  let pending = inFlightTranslations.get(engine);
-  if (!pending) {
-    pending = new Map();
-    inFlightTranslations.set(engine, pending);
-  }
+  const pending = getInFlightMap(engine);
   const existing = pending.get(key);
   if (existing) return existing;
   const promise = translate().finally(() => pending.delete(key));
@@ -365,18 +378,12 @@ async function translateSingleLanguageBatch(
   const engine = await getOrCreateSingleEngine(fromLang, toLang, texts[0]);
   if (getConfig().cacheSize <= 0) {
     readCache(EMPTY_CACHE_ARGS as any[]);
-    return typeof engine.translateBatchAsync === 'function'
-      ? engine.translateBatchAsync(texts, { html: isHTML })
-      : Promise.all(texts.map(text => engine.translateAsync(text, { html: isHTML })));
+    return runEngineBatch(engine, texts, isHTML);
   }
 
   const startPrefix = getCachePrefix(fromLang, toLang, engine, isHTML);
   const results = new Array<Promise<string> | string>(texts.length);
-  let pending = inFlightTranslations.get(engine);
-  if (!pending) {
-    pending = new Map();
-    inFlightTranslations.set(engine, pending);
-  }
+  const pending = getInFlightMap(engine);
 
   const misses: Array<{ text: string; key: string; startKey: unknown[]; resolve: (v: string) => void; reject: (e: unknown) => void }> = [];
   for (let i = 0; i < texts.length; i++) {
@@ -396,7 +403,7 @@ async function translateSingleLanguageBatch(
     let resolve!: (v: string) => void;
     let reject!: (e: unknown) => void;
     const itemPromise = new Promise<string>((res, rej) => { resolve = res; reject = rej; });
-    const tracked = itemPromise.finally(() => pending!.delete(key));
+    const tracked = itemPromise.finally(() => pending.delete(key));
     pending.set(key, tracked);
     misses.push({ text, key, startKey, resolve, reject });
     results[i] = tracked;
@@ -404,10 +411,7 @@ async function translateSingleLanguageBatch(
 
   if (misses.length > 0) {
     const batchInputs = misses.map(m => m.text);
-    const batchPromise = typeof engine.translateBatchAsync === 'function'
-      ? engine.translateBatchAsync(batchInputs, { html: isHTML })
-      : Promise.all(batchInputs.map(t => engine.translateAsync(t, { html: isHTML })));
-    batchPromise.then(
+    runEngineBatch(engine, batchInputs, isHTML).then(
       batchResults => {
         const stable = getCachePrefix(fromLang, toLang, engine, isHTML).flat === startPrefix.flat;
         for (let i = 0; i < misses.length; i++) {
@@ -613,8 +617,7 @@ async function translateLongText(
 ): Promise<string> {
   logger.debug(`Splitting long text (${text.length} chars) into sentences`);
 
-  const segmenterAny = new (Intl as any).Segmenter(undefined, { granularity: 'sentence' });
-  const sentences = Array.from(segmenterAny.segment(text)) as Array<{ segment: string, index: number }>;
+  const sentences = Array.from(sentenceSegmenter.segment(text));
 
   logger.debug(`Split into ${sentences.length} sentences`);
   const segments = sentences.map(s => s.segment);

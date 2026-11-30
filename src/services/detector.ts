@@ -18,6 +18,9 @@ const DEFAULT_CONFIDENCE_THRESHOLD = 0.5;
 const MAXIMUM_LANGUAGES_IN_ONE_TEXT = 2;
 const MAX_DETECTION_BYTES = 511;
 const MAX_FALLBACK_DETECTION_BYTES = 1023;
+const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
 let cldModule: any = null;
 let initPromise: Promise<void> | null = null;
@@ -29,8 +32,7 @@ function sanitizeInput(text: string): string {
 }
 
 function truncateByUtf8Bytes(text: string, maxBytes: number): string {
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(text);
+  const bytes = utf8Encoder.encode(text);
 
   if (bytes.length <= maxBytes) {
     return text;
@@ -40,7 +42,7 @@ function truncateByUtf8Bytes(text: string, maxBytes: number): string {
 
   while (truncated.length > 0) {
     try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(truncated);
+      return utf8Decoder.decode(truncated);
     } catch {
       truncated = truncated.slice(0, -1);
     }
@@ -118,6 +120,7 @@ async function initCLD(): Promise<void> {
       cldModule = module;
       logger.debug('CLD2 language detector initialized');
     } catch (error) {
+      initPromise = null;
       logger.error(`Failed to initialize CLD2: ${error}`);
       throw error;
     }
@@ -187,29 +190,12 @@ function isHangulCode(code: number): boolean {
   return code >= 0xac00 && code <= 0xd7af;
 }
 
-function hasKana(text: string, startIndex: number = 0, limit: number = text.length): boolean {
-  const end = Math.min(text.length, limit);
-  for (let i = startIndex; i < end; i++) {
-    if (isKanaCode(text.charCodeAt(i))) return true;
-  }
-  return false;
-}
-
-function hasHangul(text: string, startIndex: number = 0, limit: number = text.length): boolean {
-  const end = Math.min(text.length, limit);
-  for (let i = startIndex; i < end; i++) {
-    if (isHangulCode(text.charCodeAt(i))) return true;
-  }
-  return false;
+function isHanCode(code: number): boolean {
+  return code >= 0x4e00 && code <= 0x9fff;
 }
 
 function detectDistinctCjkScript(text: string, startIndex: number = 0): 'ja' | 'ko' | null {
   const limit = Math.min(text.length, startIndex + 2000);
-  const kana = hasKana(text, startIndex, limit);
-  const hangul = hasHangul(text, startIndex, limit);
-  if (!kana && !hangul) return null;
-  if (kana && !hangul) return 'ja';
-  if (hangul && !kana) return 'ko';
   let kanaCount = 0;
   let hangulCount = 0;
   for (let i = startIndex; i < limit; i++) {
@@ -217,6 +203,7 @@ function detectDistinctCjkScript(text: string, startIndex: number = 0): 'ja' | '
     if (isKanaCode(code)) kanaCount++;
     else if (isHangulCode(code)) hangulCount++;
   }
+  if (kanaCount === 0 && hangulCount === 0) return null;
   return kanaCount >= hangulCount ? 'ja' : 'ko';
 }
 
@@ -336,80 +323,91 @@ export async function detectLanguageWithConfidence(
   }
 }
 
-function hasMixedScripts(text: string): boolean {
-  let hasCJK = false;
-  let hasLatin = false;
+function isCjkCodePoint(code: number): boolean {
+  return isHanCode(code) || isKanaCode(code) || isHangulCode(code);
+}
 
+function isAsciiLetter(code: number): boolean {
+  return (code >= 0x0041 && code <= 0x005a) || (code >= 0x0061 && code <= 0x007a);
+}
+
+function scanScripts(text: string, stopWhenMixed = false): { cjkCount: number; latinCount: number } {
+  let cjkCount = 0;
+  let latinCount = 0;
   for (const char of text) {
     const code = char.charCodeAt(0);
-
-    if (
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3040 && code <= 0x309f) ||
-      (code >= 0x30a0 && code <= 0x30ff) ||
-      (code >= 0xac00 && code <= 0xd7af)
-    ) {
-      hasCJK = true;
-    } else if ((code >= 0x0041 && code <= 0x005a) || (code >= 0x0061 && code <= 0x007a)) {
-      hasLatin = true;
+    if (isCjkCodePoint(code)) {
+      cjkCount++;
+    } else if (isAsciiLetter(code)) {
+      latinCount++;
     }
-
-    if (hasCJK && hasLatin) {
-      return true;
-    }
+    if (stopWhenMixed && cjkCount > 0 && latinCount > 0) break;
   }
+  return { cjkCount, latinCount };
+}
 
-  return false;
+function hasMixedScripts(text: string): boolean {
+  const { cjkCount, latinCount } = scanScripts(text, true);
+  return cjkCount > 0 && latinCount > 0;
 }
 
 function getScriptType(text: string): 'Latin' | 'CJK' | 'Mixed' | 'Other' {
-  let hasCJK = false;
-  let hasLatin = false;
-
-  for (const char of text) {
-    const code = char.charCodeAt(0);
-
-    if (
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3040 && code <= 0x309f) ||
-      (code >= 0x30a0 && code <= 0x30ff) ||
-      (code >= 0xac00 && code <= 0xd7af)
-    ) {
-      hasCJK = true;
-    } else if ((code >= 0x0041 && code <= 0x005a) || (code >= 0x0061 && code <= 0x007a)) {
-      hasLatin = true;
-    }
-
-    if (hasCJK && hasLatin) return 'Mixed';
-  }
-
-  if (hasCJK) return 'CJK';
-  if (hasLatin) return 'Latin';
+  const { cjkCount, latinCount } = scanScripts(text, true);
+  if (cjkCount > 0 && latinCount > 0) return 'Mixed';
+  if (cjkCount > 0) return 'CJK';
+  if (latinCount > 0) return 'Latin';
   return 'Other';
 }
 
 function getDominantScript(text: string): 'Latin' | 'CJK' | 'Other' {
-  let cjkCount = 0;
-  let latinCount = 0;
-
-  for (const char of text) {
-    const code = char.charCodeAt(0);
-
-    if (
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3040 && code <= 0x309f) ||
-      (code >= 0x30a0 && code <= 0x30ff) ||
-      (code >= 0xac00 && code <= 0xd7af)
-    ) {
-      cjkCount++;
-    } else if ((code >= 0x0041 && code <= 0x005a) || (code >= 0x0061 && code <= 0x007a)) {
-      latinCount++;
-    }
-  }
-
+  const { cjkCount, latinCount } = scanScripts(text);
   if (cjkCount > latinCount) return 'CJK';
   if (latinCount > cjkCount) return 'Latin';
   return 'Other';
+}
+
+function resolveSegmentLanguage(
+  segment: string,
+  detectedLang: string,
+  confidence: number,
+  threshold: number,
+  effectiveFallback: string,
+  scriptType: 'Latin' | 'CJK' | 'Mixed' | 'Other'
+): { finalLang: string; usedLogic: string } {
+  if (confidence >= threshold) {
+    return { finalLang: detectedLang, usedLogic: 'confidence' };
+  }
+  const distinctCjk = detectDistinctCjkScript(segment);
+  if (scriptType === 'Latin' && isCJKCode(effectiveFallback)) {
+    return detectedLang && detectedLang !== 'un'
+      ? { finalLang: detectedLang, usedLogic: 'script-override-latin' }
+      : { finalLang: 'en', usedLogic: 'script-override-en' };
+  }
+  if (scriptType === 'CJK') {
+    if (distinctCjk) {
+      return { finalLang: distinctCjk, usedLogic: 'script-override-cjk-distinct' };
+    }
+    if (!isCJKCode(effectiveFallback) && detectedLang && detectedLang !== 'un') {
+      return { finalLang: detectedLang, usedLogic: 'script-override-cjk' };
+    }
+  }
+  if (scriptType === 'Mixed') {
+    if (distinctCjk) {
+      return { finalLang: distinctCjk, usedLogic: 'mixed-distinct-cjk-script' };
+    }
+    const dominant = getDominantScript(segment);
+    if (dominant === 'CJK') {
+      return detectedLang && isCJKCode(detectedLang)
+        ? { finalLang: detectedLang, usedLogic: 'mixed-dominant-cjk-detected' }
+        : { finalLang: 'zh-Hans', usedLogic: 'mixed-dominant-cjk-default' };
+    }
+    if (dominant === 'Latin') {
+      return detectedLang && detectedLang !== 'un' && !isCJKCode(detectedLang)
+        ? { finalLang: detectedLang, usedLogic: 'mixed-dominant-latin-detected' }
+        : { finalLang: 'en', usedLogic: 'mixed-dominant-latin-default' };
+    }
+  }
+  return { finalLang: effectiveFallback, usedLogic: 'fallback' };
 }
 
 export async function detectMultipleLanguages(text: string): Promise<TextSegment[]> {
@@ -443,68 +441,23 @@ export async function detectMultipleLanguagesWithThreshold(
   logger.debug(`DetectMultipleLanguages: mixed scripts detected, fallback=${effectiveFallback}, threshold=${threshold.toFixed(2)}`);
 
   const segments: TextSegment[] = [];
-
-  const segmenterAny = new (Intl as any).Segmenter(undefined, { granularity: 'sentence' });
-  const sentenceSegments = Array.from(segmenterAny.segment(text)) as Array<{ segment: string, index: number }>;
+  const sentenceSegments = Array.from(sentenceSegmenter.segment(text));
 
   for (const { segment, index } of sentenceSegments) {
     try {
-      await initCLD();
+      if (!cldModule) await initCLD();
       const result = detectLanguageWithCLD(segment);
       const detectedLang = bcp47Normalize(result.language);
       const confidence = result.percentScore / 100;
       const scriptType = getScriptType(segment);
-
-      let finalLang = effectiveFallback;
-      let usedLogic = 'fallback';
-
-      if (confidence >= threshold) {
-        finalLang = detectedLang;
-        usedLogic = 'confidence';
-      } else {
-        const distinctCjk = detectDistinctCjkScript(segment);
-        if (scriptType === 'Latin' && isCJKCode(effectiveFallback)) {
-          if (detectedLang && detectedLang !== 'un') {
-            finalLang = detectedLang;
-            usedLogic = 'script-override-latin';
-          } else {
-            finalLang = 'en';
-            usedLogic = 'script-override-en';
-          }
-        } else if (scriptType === 'CJK') {
-          if (distinctCjk) {
-            finalLang = distinctCjk;
-            usedLogic = 'script-override-cjk-distinct';
-          } else if (!isCJKCode(effectiveFallback) && detectedLang && detectedLang !== 'un') {
-            finalLang = detectedLang;
-            usedLogic = 'script-override-cjk';
-          }
-        } else if (scriptType === 'Mixed') {
-          if (distinctCjk) {
-            finalLang = distinctCjk;
-            usedLogic = 'mixed-distinct-cjk-script';
-          } else {
-            const dominant = getDominantScript(segment);
-            if (dominant === 'CJK') {
-              if (detectedLang && isCJKCode(detectedLang)) {
-                finalLang = detectedLang;
-                usedLogic = 'mixed-dominant-cjk-detected';
-              } else {
-                finalLang = 'zh-Hans';
-                usedLogic = 'mixed-dominant-cjk-default';
-              }
-            } else if (dominant === 'Latin') {
-              if (detectedLang && detectedLang !== 'un' && !isCJKCode(detectedLang)) {
-                finalLang = detectedLang;
-                usedLogic = 'mixed-dominant-latin-detected';
-              } else {
-                finalLang = 'en';
-                usedLogic = 'mixed-dominant-latin-default';
-              }
-            }
-          }
-        }
-      }
+      const { finalLang, usedLogic } = resolveSegmentLanguage(
+        segment,
+        detectedLang,
+        confidence,
+        threshold,
+        effectiveFallback,
+        scriptType
+      );
 
       logger.debug(`Segment[${segments.length}]: "${segment.replace(/\n/g, '\\n')}" -> lang=${detectedLang}, conf=${confidence.toFixed(2)}, script=${scriptType}, final=${finalLang} (${usedLogic})`);
 

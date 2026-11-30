@@ -1,10 +1,11 @@
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
-import { createDownloader } from '@/core/factory.js';
+import { createDownloader, type Downloader } from '@/core/factory.js';
 import { getConfig } from '@/config/index.js';
 import * as logger from '@/logger/index.js';
 import { ensureConverted, type SourceFiles } from '../converter/cache.js';
+import { assertSafeFilename, fileHash } from '../converter/fs-utils.js';
 import { getLargestVersion } from '@/utils/version.js';
 
 const RECORDS_URL = 'https://firefox.settings.services.mozilla.com/v1/buckets/main-preview/collections/translations-models-v2/records';
@@ -66,22 +67,12 @@ export function getSupportedLanguages(): string[] {
   return Array.from(langs);
 }
 
-function computeHash(data: Buffer): string {
-  return crypto.createHash('sha256').update(data).digest('hex');
-}
-
-async function computeFileHash(filePath: string): Promise<string> {
-  const data = await fs.readFile(filePath);
-  return computeHash(data);
-}
-
 async function loadCachedRecords(recordsPath: string): Promise<RecordsData> {
   const data = await fs.readFile(recordsPath, 'utf-8');
   const records = JSON.parse(data);
   if (!Array.isArray(records?.data)) throw new Error('Invalid cached model registry');
   return records as RecordsData;
 }
-
 let recordsLoading: Promise<void> | undefined;
 export function initRecords(): Promise<void> {
   return recordsLoading ??= loadRecords().finally(() => { recordsLoading = undefined; });
@@ -166,6 +157,53 @@ function selectRecords(fromLang: string, toLang: string, version?: string): Reco
   return targetRecords;
 }
 
+async function downloadRecordFile(record: RecordItem, langPairDir: string, downloader: Downloader): Promise<void> {
+  const filename = assertSafeFilename(record.attachment.filename);
+  const fileUrl = `${ATTACHMENTS_BASE_URL}/${record.attachment.location}`;
+  const compressedPath = path.join(langPairDir, filename + '.download');
+  const decompressedFilename = filename.replace(/\.zst$/, '');
+  const decompressedPath = path.join(langPairDir, decompressedFilename);
+  const receiptPath = decompressedPath + '.source.json';
+
+  let needDownload = false;
+  try {
+    await fs.access(decompressedPath);
+    if (record.decompressedHash) {
+      const localHash = await fileHash(decompressedPath);
+      if (localHash !== record.decompressedHash) {
+        logger.info(`Model file ${decompressedFilename} hash mismatch, updating...`);
+        needDownload = true;
+      }
+    } else {
+      const receipt = JSON.parse(await fs.readFile(receiptPath, 'utf8'));
+      needDownload = receipt.attachmentHash !== record.attachment.hash || receipt.localHash !== await fileHash(decompressedPath);
+    }
+  } catch {
+    needDownload = true;
+  }
+
+  if (!needDownload) {
+    logger.debug(`Model file up to date: ${decompressedFilename}`);
+    return;
+  }
+
+  logger.debug(`Downloading model file: ${filename} (type: ${record.fileType})`);
+  const unpacked = decompressedPath + '.unpacked';
+  try {
+    await downloader.download({ url: fileUrl, outputPath: compressedPath });
+    if (await fileHash(compressedPath) !== record.attachment.hash) throw new Error(`Download hash mismatch: ${filename}`);
+    if (filename.endsWith('.zst')) await downloader.decompress(compressedPath, unpacked);
+    else await fs.copyFile(compressedPath, unpacked);
+    const localHash = await fileHash(unpacked);
+    if (record.decompressedHash && localHash !== record.decompressedHash) throw new Error(`Decompressed hash mismatch: ${filename}`);
+    await fs.rename(unpacked, decompressedPath);
+    await fs.writeFile(receiptPath, JSON.stringify({ attachmentHash: record.attachment.hash, localHash }));
+  } finally {
+    await fs.rm(compressedPath, { force: true });
+    await fs.rm(unpacked, { force: true });
+  }
+}
+
 async function downloadRawModel(
   toLang: string,
   fromLang: string,
@@ -188,53 +226,8 @@ async function downloadRawModel(
   logger.info(`Downloading model files for ${fromLang} -> ${toLang}`);
 
   const downloader = createDownloader();
-
   for (const record of targetRecords) {
-    const filename = record.attachment.filename;
-    const fileUrl = `${ATTACHMENTS_BASE_URL}/${record.attachment.location}`;
-    if (path.basename(filename) !== filename) throw new Error('Invalid model filename');
-    const compressedPath = path.join(langPairDir, filename + '.download');
-    const decompressedFilename = filename.replace(/\.zst$/, '');
-    const decompressedPath = path.join(langPairDir, decompressedFilename);
-
-    const receiptPath = decompressedPath + '.source.json';
-    let needDownload = false;
-    try {
-      await fs.access(decompressedPath);
-      if (record.decompressedHash) {
-        const localHash = await computeFileHash(decompressedPath);
-        if (localHash !== record.decompressedHash) {
-          logger.info(`Model file ${decompressedFilename} hash mismatch, updating...`);
-          needDownload = true;
-        }
-      } else {
-        const receipt = JSON.parse(await fs.readFile(receiptPath, 'utf8'));
-        needDownload = receipt.attachmentHash !== record.attachment.hash || receipt.localHash !== await computeFileHash(decompressedPath);
-      }
-    } catch {
-      needDownload = true;
-    }
-
-    if (!needDownload) {
-      logger.debug(`Model file up to date: ${decompressedFilename}`);
-      continue;
-    }
-
-    logger.debug(`Downloading model file: ${filename} (type: ${record.fileType})`);
-    const unpacked = decompressedPath + '.unpacked';
-    try {
-      await downloader.download({ url: fileUrl, outputPath: compressedPath });
-      if (await computeFileHash(compressedPath) !== record.attachment.hash) throw new Error(`Download hash mismatch: ${filename}`);
-      if (filename.endsWith('.zst')) await downloader.decompress(compressedPath, unpacked);
-      else await fs.copyFile(compressedPath, unpacked);
-      const localHash = await computeFileHash(unpacked);
-      if (record.decompressedHash && localHash !== record.decompressedHash) throw new Error(`Decompressed hash mismatch: ${filename}`);
-      await fs.rename(unpacked, decompressedPath);
-      await fs.writeFile(receiptPath, JSON.stringify({ attachmentHash: record.attachment.hash, localHash }));
-    } finally {
-      await fs.rm(compressedPath, { force: true });
-      await fs.rm(unpacked, { force: true });
-    }
+    await downloadRecordFile(record, langPairDir, downloader);
   }
 
   logger.info(`Model files downloaded successfully for ${fromLang} -> ${toLang}`);
@@ -266,8 +259,7 @@ function resolveModelFiles(modelDir: string, fromLang: string, toLang: string, r
 
   for (const record of records) {
     if (record.sourceLanguage === fromLang && record.targetLanguage === toLang) {
-      const filename = record.attachment.filename.replace(/\.zst$/, '');
-      if (path.basename(filename) !== filename) throw new Error('Invalid model filename');
+      const filename = assertSafeFilename(record.attachment.filename.replace(/\.zst$/, ''));
       fileTypeMap.set(record.fileType, path.join(langPairDir, filename));
     }
   }
