@@ -1,10 +1,11 @@
 import * as ort from 'onnxruntime-node';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createNativeLlmSession, hasNativeLlm } from '../core/native-llm.js';
 import * as logger from '../logger/index.js';
 import { prepareHyMt3Model, resolveHyMt3Variant } from './model-manager.js';
 import {
@@ -14,111 +15,40 @@ import {
 } from './tokenizer.js';
 import type {
   GetSharedHyMt3EngineOptions,
+  HyMt3DeviceMode,
   HyMt3DraftProvider,
+  HyMt3Provider,
   HyMt3RuntimeInfo,
+  HyMt3RuntimeKind,
   HyMt3ServiceEngine,
   HyMt3TranslateOptions,
   PreparedHyMt3Model,
 } from './types.js';
 
-interface NativeLlmInitOptions {
-  numLayers?: number;
-  numKvHeads?: number;
-  headDim?: number;
-  maxSeqLen?: number;
-  intraOpThreads?: number;
-  interOpThreads?: number;
-  useLutGemm?: boolean;
-  prefixCacheCapacity?: number;
-  memLimitMb?: number;
-}
-
-interface NativeLlmTranslateRequest {
-  prefixIds?: Int32Array | BigInt64Array;
-  suffixIds: Int32Array | BigInt64Array;
+interface TranslateBackendRequest {
+  prefixIds?: Int32Array;
+  suffixIds: Int32Array;
   shortlistIds?: Int32Array | null;
   penalizedIds?: Int32Array | null;
   eosTokenId: number;
-  stopTokenIds?: Int32Array | number[];
+  stopTokenIds?: number[];
   maxNewTokens?: number;
-  draftIds?: Int32Array | BigInt64Array | null;
+  repetitionPenalty: number;
+  draftIds?: Int32Array | null;
   ngramSpeculative?: boolean;
   specDraftLen?: number;
 }
 
-interface NativeLlmTranslateResult {
-  tokens: Int32Array;
-  stats?: {
-    prefixHit: boolean;
-    forwardCalls: number;
-    promptTokens: number;
-    generatedTokens: number;
-    acceptedDraftTokens: number;
-    speculativeSteps: number;
-    ttftMs: number;
-    totalMs: number;
-  };
-}
-
-interface NativeLlmBinding {
-  llmVersion?: number;
-  llmInit?: (modelPath: string, ortLibraryPath: string, options?: NativeLlmInitOptions) => Promise<object>;
-  llmTranslate?: (handle: object, req: NativeLlmTranslateRequest) => Promise<NativeLlmTranslateResult>;
-  llmClose?: (handle: object) => Promise<void>;
-}
-
-let cachedNativeBinding: NativeLlmBinding | undefined;
-let bindingProbed = false;
-
-function loadNativeLlmBinding(): NativeLlmBinding | undefined {
-  if (bindingProbed) return cachedNativeBinding;
-  bindingProbed = true;
-  if (!['win32', 'linux', 'darwin'].includes(process.platform) || !['x64', 'arm64'].includes(process.arch)) {
-    return undefined;
-  }
-  const filename = `onnx-async-${process.platform}-${process.arch}.node`;
-  const candidates = [
-    new URL(`./${filename}`, import.meta.url),
-    new URL(`../../dist/${filename}`, import.meta.url),
-  ];
-  const addon = candidates.find(url => existsSync(url));
-  if (!addon) return undefined;
-  try {
-    const require = createRequire(import.meta.url);
-    const mod = require(fileURLToPath(addon)) as NativeLlmBinding;
-    if (
-      mod?.llmVersion === 1 &&
-      typeof mod.llmInit === 'function' &&
-      typeof mod.llmTranslate === 'function' &&
-      typeof mod.llmClose === 'function'
-    ) {
-      cachedNativeBinding = mod;
-    }
-  } catch (error) {
-    logger.warn(`Native Hy-MT3 LLM addon unavailable; falling back to ORT JS: ${error}`);
-  }
-  return cachedNativeBinding;
+interface LlmBackendSession {
+  readonly provider: HyMt3Provider;
+  readonly runtime: HyMt3RuntimeKind;
+  readonly deviceName?: string;
+  translate(req: TranslateBackendRequest): Promise<Int32Array>;
+  close(): Promise<void>;
 }
 
 export function hasNativeLlmAddon(): boolean {
-  return !!loadNativeLlmBinding();
-}
-
-function resolveOrtLibraryPath(): string {
-  const require = createRequire(import.meta.url);
-  const libraryName =
-    process.platform === 'win32'
-      ? 'onnxruntime.dll'
-      : process.platform === 'darwin'
-        ? 'libonnxruntime.1.dylib'
-        : 'libonnxruntime.so.1';
-  return path.resolve(
-    path.dirname(require.resolve('onnxruntime-node')),
-    '../bin/napi-v6',
-    process.platform,
-    process.arch,
-    libraryName
-  );
+  return hasNativeLlm();
 }
 
 function defaultIntraOpThreads(): number {
@@ -127,46 +57,264 @@ function defaultIntraOpThreads(): number {
   return Math.min(10, Math.max(1, logical - 6));
 }
 
-interface LlmBackendSession {
-  readonly runtime: 'native-llm' | 'ort-cpu';
-  translate(req: NativeLlmTranslateRequest): Promise<Int32Array>;
-  close(): Promise<void>;
+function resolveGpuWorkerBinary(kind: 'cuda' | 'metal'): string | undefined {
+  const exe = process.platform === 'win32' && kind === 'cuda'
+    ? 'hy-mt3-cuda-worker.exe'
+    : `hy-mt3-${kind}-worker`;
+  const candidates = [
+    fileURLToPath(new URL(`./${kind}/${exe}`, import.meta.url)),
+    fileURLToPath(new URL(`../${kind}/${exe}`, import.meta.url)),
+    fileURLToPath(new URL(`../../dist/${kind}/${exe}`, import.meta.url)),
+    path.resolve(process.cwd(), 'dist', kind, exe),
+  ];
+  return candidates.find(p => existsSync(p));
 }
 
-async function createNativeSessionWrapper(
-  modelPath: string,
-  options: NativeLlmInitOptions
-): Promise<LlmBackendSession | undefined> {
-  const binding = loadNativeLlmBinding();
-  if (!binding || !binding.llmInit || !binding.llmTranslate || !binding.llmClose) return undefined;
-  const ortLibrary = resolveOrtLibraryPath();
-  const handle = await binding.llmInit(modelPath, ortLibrary, options);
-  return {
-    runtime: 'native-llm',
-    async translate(req) {
-      const res = await binding.llmTranslate!(handle, req);
-      return res.tokens;
-    },
-    close: () => binding.llmClose!(handle),
-  };
+export function probeGpuWorker(binPath: string): { ok: boolean; deviceName?: string } {
+  try {
+    const out = execFileSync(binPath, ['--check'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (out.startsWith('GPU_RUNTIME_OK')) {
+      const deviceName = out.slice('GPU_RUNTIME_OK'.length).trim() || undefined;
+      return { ok: true, deviceName };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
 }
 
-async function createOrtFallbackSession(
+export class GpuWorkerClient implements LlmBackendSession {
+  readonly provider: HyMt3Provider;
+  readonly runtime: HyMt3RuntimeKind;
+  deviceName?: string;
+
+  private proc: ChildProcess;
+  private stdoutBuf: Buffer = Buffer.alloc(0);
+  private pendingRead: {
+    needed: number;
+    resolve: (buf: Buffer) => void;
+    reject: (err: Error) => void;
+  } | null = null;
+  private closed = false;
+  private exitError: Error | null = null;
+
+  private constructor(
+    proc: ChildProcess,
+    provider: 'cuda' | 'metal',
+    deviceName?: string
+  ) {
+    this.proc = proc;
+    this.provider = provider;
+    this.runtime = provider === 'cuda' ? 'native-cuda' : 'native-metal';
+    this.deviceName = deviceName;
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      this.stdoutBuf = this.stdoutBuf.length === 0 ? chunk : Buffer.concat([this.stdoutBuf, chunk]);
+      this.tryFulfill();
+    });
+
+    const onClose = (err?: Error) => {
+      this.exitError = err ?? new Error(`${this.runtime} worker exited unexpectedly`);
+      if (this.pendingRead) {
+        const pending = this.pendingRead;
+        this.pendingRead = null;
+        pending.reject(this.exitError);
+      }
+    };
+
+    proc.once('error', err => onClose(err));
+    proc.once('exit', code => {
+      if (!this.closed) {
+        onClose(new Error(`${this.runtime} worker exited with code ${code}`));
+      }
+    });
+  }
+
+  private tryFulfill(): void {
+    if (!this.pendingRead) return;
+    if (this.stdoutBuf.length >= this.pendingRead.needed) {
+      const pending = this.pendingRead;
+      this.pendingRead = null;
+      const out = this.stdoutBuf.subarray(0, pending.needed);
+      this.stdoutBuf = this.stdoutBuf.subarray(pending.needed);
+      pending.resolve(out);
+    }
+  }
+
+  private readExact(bytes: number): Promise<Buffer> {
+    if (bytes === 0) return Promise.resolve(Buffer.alloc(0));
+    if (this.stdoutBuf.length >= bytes) {
+      const out = this.stdoutBuf.subarray(0, bytes);
+      this.stdoutBuf = this.stdoutBuf.subarray(bytes);
+      return Promise.resolve(out);
+    }
+    if (this.exitError) {
+      return Promise.reject(this.exitError);
+    }
+    return new Promise<Buffer>((resolve, reject) => {
+      this.pendingRead = { needed: bytes, resolve, reject };
+    });
+  }
+
+  private async readU32(): Promise<number> {
+    const b = await this.readExact(4);
+    return b.readUInt32LE(0);
+  }
+
+  private writeStdin(buf: Buffer): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (!this.proc.stdin || this.proc.stdin.destroyed) {
+        reject(new Error(`${this.runtime} stdin is closed`));
+        return;
+      }
+      this.proc.stdin.write(buf, err => (err ? reject(err) : resolve()));
+    });
+  }
+
+  static async spawn(
+    binPath: string,
+    provider: 'cuda' | 'metal',
+    modelDir: string,
+    memLimitMb = 0
+  ): Promise<GpuWorkerClient> {
+    const args = memLimitMb > 0 ? [modelDir, String(memLimitMb)] : [modelDir];
+    const proc = spawn(binPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const client = new GpuWorkerClient(proc, provider);
+    try {
+      const status = await client.readU32();
+      const strLen = await client.readU32();
+      const msg = (await client.readExact(strLen)).toString('utf8');
+      if (status !== 0) {
+        throw new Error(`${provider} worker init failed: ${msg}`);
+      }
+      client.deviceName = msg;
+      return client;
+    } catch (error) {
+      await client.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  async translate(req: TranslateBackendRequest): Promise<Int32Array> {
+    const prefix = req.prefixIds ?? new Int32Array(0);
+    const suffix = req.suffixIds;
+    const shortlist = req.shortlistIds ?? new Int32Array(0);
+    const draft = req.draftIds ?? new Int32Array(0);
+    const stop = req.stopTokenIds ?? [req.eosTokenId];
+
+    const headerBytes =
+      4 + // cmd
+      4 + prefix.length * 4 +
+      4 + suffix.length * 4 +
+      4 + shortlist.length * 4 +
+      4 + draft.length * 4 +
+      4 + stop.length * 4 +
+      4 + // eosTokenId
+      4 + // maxNewTokens
+      4 + // repetitionPenalty
+      4; // flags
+
+    const buf = Buffer.allocUnsafe(headerBytes);
+    let off = 0;
+    const writeU32 = (v: number) => { buf.writeUInt32LE(v >>> 0, off); off += 4; };
+    const writeI32 = (v: number) => { buf.writeInt32LE(v | 0, off); off += 4; };
+    const writeI32Arr = (arr: ArrayLike<number>) => {
+      writeU32(arr.length);
+      for (let i = 0; i < arr.length; i++) writeI32(arr[i]);
+    };
+
+    writeU32(1); // cmd = translate
+    writeI32Arr(prefix);
+    writeI32Arr(suffix);
+    writeI32Arr(shortlist);
+    writeI32Arr(draft);
+    writeI32Arr(stop);
+    writeI32(req.eosTokenId);
+    writeU32(req.maxNewTokens ?? 2048);
+    buf.writeFloatLE(Math.fround(req.repetitionPenalty), off);
+    off += 4;
+    const specDraftLen = Math.max(1, Math.min(255, req.specDraftLen ?? 4));
+    const flags = (req.ngramSpeculative === false ? 0 : 1) | ((specDraftLen & 0xff) << 8);
+    writeU32(flags);
+
+    await this.writeStdin(buf);
+
+    const status = await this.readU32();
+    if (status !== 0) {
+      const errLen = await this.readU32();
+      const errMsg = (await this.readExact(errLen)).toString('utf8');
+      throw new Error(`${this.runtime} translate failed: ${errMsg}`);
+    }
+
+    const outLen = await this.readU32();
+    const outBuf = await this.readExact(outLen * 4);
+    // Read trailing stats: prefixHit, forwardCalls, acceptedDraftTokens, prefillMs, decodeMs (5 * 4 = 20B)
+    await this.readExact(20);
+
+    const out = new Int32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      out[i] = outBuf.readInt32LE(i * 4);
+    }
+    return out;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      const shutdown = Buffer.allocUnsafe(4);
+      shutdown.writeUInt32LE(2, 0);
+      await this.writeStdin(shutdown).catch(() => {});
+      this.proc.stdin?.end();
+    } catch {
+      // ignore
+    }
+    await new Promise<void>(resolve => {
+      if (this.proc.exitCode !== null || this.proc.killed) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        try { this.proc.kill('SIGKILL'); } catch { /* ignore */ }
+        resolve();
+      }, 2000);
+      this.proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
+
+async function createOrtSession(
   prepared: PreparedHyMt3Model,
+  onnxPath: string,
+  provider: HyMt3Provider,
   cpuThreads: number
 ): Promise<LlmBackendSession> {
-  const session = await ort.InferenceSession.create(prepared.onnxPath, {
-    executionProviders: ['cpu'],
+  const session = await ort.InferenceSession.create(onnxPath, {
+    executionProviders: [provider],
     intraOpNumThreads: cpuThreads,
     interOpNumThreads: 1,
     graphOptimizationLevel: 'all',
+    enableMemPattern: !['dml', 'webgpu'].includes(provider),
   });
   const L = prepared.config.numHiddenLayers;
   const kvHeads = prepared.config.numKeyValueHeads;
   const headDim = prepared.config.headDim;
+  const needsShortlist = session.inputNames.includes('shortlist_ids');
+  const needsPenalized = session.inputNames.includes('penalized_ids');
 
   return {
-    runtime: 'ort-cpu',
+    provider,
+    runtime: provider === 'cpu' ? 'ort-cpu' : 'ort-gpu',
     async translate(req) {
       const prefixLen = req.prefixIds?.length ?? 0;
       const suffixLen = req.suffixIds.length;
@@ -190,16 +338,20 @@ async function createOrtFallbackSession(
         for (let i = 0; i < req.stopTokenIds.length; i++) stopSet.add(Number(req.stopTokenIds[i]));
       }
 
-      const emptyShortlist = new ort.Tensor(
-        'int32',
-        req.shortlistIds && req.shortlistIds.length > 0 ? req.shortlistIds : new Int32Array(0),
-        [req.shortlistIds?.length ?? 0]
-      );
-      const emptyPen = new ort.Tensor(
-        'int32',
-        req.penalizedIds && req.penalizedIds.length > 0 ? req.penalizedIds : new Int32Array(0),
-        [req.penalizedIds?.length ?? 0]
-      );
+      const emptyShortlist = needsShortlist
+        ? new ort.Tensor(
+            'int32',
+            req.shortlistIds && req.shortlistIds.length > 0 ? req.shortlistIds : new Int32Array(0),
+            [req.shortlistIds?.length ?? 0]
+          )
+        : null;
+      const emptyPen = needsPenalized
+        ? new ort.Tensor(
+            'int32',
+            req.penalizedIds && req.penalizedIds.length > 0 ? req.penalizedIds : new Int32Array(0),
+            [req.penalizedIds?.length ?? 0]
+          )
+        : null;
 
       const runStep = async (stepIds: BigInt64Array, startPos: number) => {
         const s = stepIds.length;
@@ -218,9 +370,9 @@ async function createOrtFallbackSession(
           pos_ids: posIdsT,
           seqlens_k: seqlensT,
           total_seqlen: totalSeqT,
-          shortlist_ids: emptyShortlist,
-          penalized_ids: emptyPen,
         };
+        if (emptyShortlist) feeds.shortlist_ids = emptyShortlist;
+        if (emptyPen) feeds.penalized_ids = emptyPen;
         for (let l = 0; l < L; l++) {
           const pkT = new ort.Tensor('float32', pastKeys[l], kvShape);
           const pvT = new ort.Tensor('float32', pastValues[l], kvShape);
@@ -256,8 +408,8 @@ async function createOrtFallbackSession(
         }
         return Int32Array.from(generated);
       } finally {
-        emptyShortlist.dispose();
-        emptyPen.dispose();
+        emptyShortlist?.dispose();
+        emptyPen?.dispose();
       }
     },
     close: () => session.release(),
@@ -331,10 +483,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       }
     }
 
-    const maxNewTokens = Math.min(
-      4096,
-      Math.max(64, sourceIds.length * 4 + 64)
-    );
+    const maxNewTokens = Math.min(4096, Math.max(64, sourceIds.length * 4 + 64));
+    const repPenalty = this.prepared.config.recommendedRepetitionPenalty
+      ?? (this.prepared.config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
 
     const outTokens = await this.enqueue(() =>
       this.session.translate({
@@ -345,8 +496,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         eosTokenId: this.tokenizer.eosTokenId,
         stopTokenIds: this.tokenizer.stopTokenIds,
         maxNewTokens,
+        repetitionPenalty: repPenalty,
         draftIds,
         ngramSpeculative: true,
+        specDraftLen: 4,
       })
     );
 
@@ -425,61 +578,204 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   }
 }
 
-export async function createHyMt3Engine(options: GetSharedHyMt3EngineOptions & { modelDir: string }): Promise<HyMt3EngineImpl> {
-  const hasAddon = hasNativeLlmAddon();
-  const customOps = options.customOps ?? hasAddon;
+async function tryNativeGpuWorker(
+  kind: 'cuda' | 'metal',
+  prepared: PreparedHyMt3Model,
+  memLimitMb: number
+): Promise<LlmBackendSession | undefined> {
+  const binPath = resolveGpuWorkerBinary(kind);
+  if (!binPath) return undefined;
+  const check = probeGpuWorker(binPath);
+  if (!check.ok) return undefined;
+  return GpuWorkerClient.spawn(binPath, kind, prepared.directory, memLimitMb);
+}
+
+async function tryCpuSession(
+  prepared: PreparedHyMt3Model,
+  cpuThreads: number,
+  memLimitMb: number,
+  useLutGemm: boolean,
+  forceCustomOps?: boolean
+): Promise<LlmBackendSession> {
+  if (forceCustomOps !== false && prepared.customOps && hasNativeLlm()) {
+    const native = await createNativeLlmSession(prepared.onnxPath, {
+      numLayers: prepared.config.numHiddenLayers,
+      numKvHeads: prepared.config.numKeyValueHeads,
+      headDim: prepared.config.headDim,
+      maxSeqLen: 2048,
+      intraOpThreads: cpuThreads,
+      interOpThreads: 1,
+      useLutGemm,
+      prefixCacheCapacity: 16,
+      memLimitMb,
+    });
+    if (native) {
+      return {
+        provider: 'cpu',
+        runtime: 'native-llm',
+        async translate(req) {
+          const res = await native.translate({
+            prefixIds: req.prefixIds,
+            suffixIds: req.suffixIds,
+            shortlistIds: req.shortlistIds,
+            penalizedIds: req.penalizedIds,
+            eosTokenId: req.eosTokenId,
+            stopTokenIds: req.stopTokenIds,
+            maxNewTokens: req.maxNewTokens,
+            draftIds: req.draftIds,
+            ngramSpeculative: req.ngramSpeculative,
+            specDraftLen: req.specDraftLen,
+          });
+          return res.tokens;
+        },
+        close: () => native.close(),
+      };
+    }
+  }
+
+  const ortOnnx = prepared.gpuOnnxPath ?? (!prepared.customOps ? prepared.onnxPath : undefined);
+  if (!ortOnnx) {
+    throw new Error(
+      'Native LLM addon is unavailable and model.gpu.onnx is not present in package'
+    );
+  }
+  return createOrtSession(prepared, ortOnnx, 'cpu', cpuThreads);
+}
+
+async function selectBackendSession(
+  prepared: PreparedHyMt3Model,
+  deviceMode: HyMt3DeviceMode,
+  cpuThreads: number,
+  memLimitMb: number,
+  useLutGemm: boolean,
+  forceCustomOps?: boolean
+): Promise<LlmBackendSession> {
+  const effectiveDevice: HyMt3DeviceMode = process.env.MT_CPU_ONLY === 'true' ? 'cpu' : deviceMode;
+
+  if (effectiveDevice === 'cpu') {
+    return tryCpuSession(prepared, cpuThreads, memLimitMb, useLutGemm, forceCustomOps);
+  }
+
+  if (effectiveDevice === 'cuda') {
+    const cudaWorker = await tryNativeGpuWorker('cuda', prepared, memLimitMb).catch(err => {
+      logger.warn(`Native CUDA worker unavailable, trying ORT CUDA EP: ${err}`);
+      return undefined;
+    });
+    if (cudaWorker) return cudaWorker;
+    if (prepared.gpuOnnxPath) {
+      return createOrtSession(prepared, prepared.gpuOnnxPath, 'cuda', cpuThreads);
+    }
+    throw new Error('CUDA requested but neither hy-mt3-cuda-worker nor model.gpu.onnx is available');
+  }
+
+  if (effectiveDevice === 'metal') {
+    const metalWorker = await tryNativeGpuWorker('metal', prepared, memLimitMb);
+    if (!metalWorker) {
+      throw new Error('Metal requested but hy-mt3-metal-worker is unavailable or failed --check');
+    }
+    return metalWorker;
+  }
+
+  if (effectiveDevice === 'webgpu' || effectiveDevice === 'dml') {
+    if (!prepared.gpuOnnxPath) {
+      throw new Error(`${effectiveDevice} requested but model.gpu.onnx is not present in package`);
+    }
+    return createOrtSession(prepared, prepared.gpuOnnxPath, effectiveDevice, cpuThreads);
+  }
+
+  if (effectiveDevice === 'gpu') {
+    if (process.platform === 'linux' || process.platform === 'win32') {
+      try {
+        const w = await tryNativeGpuWorker('cuda', prepared, memLimitMb);
+        if (w) return w;
+      } catch (err) {
+        logger.warn(`Native CUDA worker failed: ${err}`);
+      }
+    }
+    if (process.platform === 'darwin' && process.arch === 'arm64') {
+      try {
+        const w = await tryNativeGpuWorker('metal', prepared, memLimitMb);
+        if (w) return w;
+      } catch (err) {
+        logger.warn(`Native Metal worker failed: ${err}`);
+      }
+    }
+    if (prepared.gpuOnnxPath) {
+      const supported = new Set(ort.listSupportedBackends().map(b => b.name));
+      for (const ep of ['cuda', 'webgpu', 'dml'] as const) {
+        if (!supported.has(ep)) continue;
+        try {
+          return await createOrtSession(prepared, prepared.gpuOnnxPath, ep, cpuThreads);
+        } catch (err) {
+          logger.warn(`ORT ${ep} EP failed: ${err}`);
+        }
+      }
+    }
+    throw new Error('GPU mode requested but no supported CUDA/Metal/ORT GPU backend succeeded');
+  }
+
+  // effectiveDevice === 'auto': probe native GPU workers, gracefully fallback to CPU
+  if (process.platform === 'linux' || process.platform === 'win32') {
+    try {
+      const w = await tryNativeGpuWorker('cuda', prepared, memLimitMb);
+      if (w) return w;
+    } catch (err) {
+      logger.warn(`Auto CUDA worker init failed, falling back to CPU: ${err}`);
+    }
+  } else if (process.platform === 'darwin' && process.arch === 'arm64') {
+    try {
+      const w = await tryNativeGpuWorker('metal', prepared, memLimitMb);
+      if (w) return w;
+    } catch (err) {
+      logger.warn(`Auto Metal worker init failed, falling back to CPU: ${err}`);
+    }
+  }
+
+  return tryCpuSession(prepared, cpuThreads, memLimitMb, useLutGemm, forceCustomOps);
+}
+
+export async function createHyMt3Engine(
+  options: GetSharedHyMt3EngineOptions & { modelDir: string }
+): Promise<HyMt3EngineImpl> {
   const prepared = await prepareHyMt3Model({
     spec: options.spec,
     modelDir: options.modelDir,
     offline: options.offline,
-    customOps,
+    url: options.url,
+    device: options.device,
   });
 
   const tokRaw = JSON.parse(await fs.readFile(prepared.tokenizerPath, 'utf8')) as SerializedHyMt3Tokenizer;
   const tokenizer = new HyMt3Tokenizer(tokRaw);
   const cpuThreads = options.intraOpThreads ?? defaultIntraOpThreads();
   const memLimitMb = options.memLimitMb ?? 0;
+  const deviceMode: HyMt3DeviceMode = options.device ?? 'auto';
 
-  let session: LlmBackendSession | undefined;
-  if (customOps && hasAddon) {
-    try {
-      session = await createNativeSessionWrapper(prepared.onnxPath, {
-        numLayers: prepared.config.numHiddenLayers,
-        numKvHeads: prepared.config.numKeyValueHeads,
-        headDim: prepared.config.headDim,
-        maxSeqLen: 2048,
-        intraOpThreads: cpuThreads,
-        interOpThreads: 1,
-        useLutGemm: options.useLutGemm ?? true,
-        prefixCacheCapacity: 16,
-        memLimitMb,
-      });
-    } catch (error) {
-      logger.warn(`Native Hy-MT3 LLM session init failed: ${error}`);
-      session = undefined;
-    }
-  }
+  const session = await selectBackendSession(
+    prepared,
+    deviceMode,
+    cpuThreads,
+    memLimitMb,
+    options.useLutGemm ?? true,
+    options.customOps
+  );
 
-  if (!session) {
-    if (customOps) {
-      throw new Error(
-        `Hy-MT3 model requires native addon (llmVersion=1) for customOps=true, but addon could not be initialized`
-      );
-    }
-    session = await createOrtFallbackSession(prepared, cpuThreads);
-  }
+  const modelPath = session.runtime === 'ort-gpu' || (session.runtime === 'ort-cpu' && prepared.gpuOnnxPath)
+    ? prepared.gpuOnnxPath!
+    : prepared.onnxPath;
 
   const runtimeInfo: HyMt3RuntimeInfo = {
-    provider: 'cpu',
+    provider: session.provider,
     runtime: session.runtime,
     cpuThreads,
     variant: prepared.variant,
     modelType: prepared.config.modelType,
-    modelPath: prepared.onnxPath,
+    modelPath,
     memLimitMb,
     customOps: prepared.customOps,
     numLayers: prepared.config.numHiddenLayers,
     vocabSize: prepared.config.vocabSize,
+    ...(session.deviceName ? { deviceName: session.deviceName } : {}),
   };
 
   return new HyMt3EngineImpl(prepared, tokenizer, session, runtimeInfo, options.draftProvider);
@@ -489,26 +785,35 @@ let sharedEngine: HyMt3EngineImpl | null = null;
 let sharedEngineKey = '';
 let sharedLoading: { key: string; promise: Promise<HyMt3EngineImpl> } | null = null;
 
-async function resolveDefaultOptions(options: GetSharedHyMt3EngineOptions = {}): Promise<GetSharedHyMt3EngineOptions & { modelDir: string }> {
+async function resolveDefaultOptions(
+  options: GetSharedHyMt3EngineOptions = {}
+): Promise<GetSharedHyMt3EngineOptions & { modelDir: string }> {
   if (options.modelDir !== undefined && options.spec !== undefined) {
     return options as GetSharedHyMt3EngineOptions & { modelDir: string };
   }
   const { getConfig } = await import('../config/index.js');
-  const cfg = getConfig() as ReturnType<typeof getConfig> & { hyMt3?: string | false; hyMt3MemLimit?: number };
+  const cfg = getConfig() as ReturnType<typeof getConfig> & {
+    hyMt3?: string | false;
+    hyMt3MemLimit?: number;
+    hyMt3Device?: HyMt3DeviceMode;
+    hyMt3Url?: string;
+  };
   return {
     ...options,
     spec: options.spec ?? cfg.hyMt3 ?? '1.8b',
     modelDir: options.modelDir ?? cfg.modelDir,
     offline: options.offline ?? cfg.enableOfflineMode,
     memLimitMb: options.memLimitMb ?? cfg.hyMt3MemLimit ?? 0,
+    device: options.device ?? cfg.hyMt3Device ?? 'auto',
+    url: options.url ?? (cfg.hyMt3Url || undefined),
   };
 }
 
 export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions = {}): Promise<HyMt3ServiceEngine> {
   const resolved = await resolveDefaultOptions(options);
   const spec = resolveHyMt3Variant(resolved.spec);
-  const customOps = resolved.customOps ?? hasNativeLlmAddon();
-  const key = `${spec.cacheKey}|${path.resolve(resolved.modelDir)}|mem=${resolved.memLimitMb ?? 0}|custom=${customOps}`;
+  const effectiveDevice = process.env.MT_CPU_ONLY === 'true' ? 'cpu' : (resolved.device ?? 'auto');
+  const key = `${spec.localDir ?? spec.packageDirName}|${path.resolve(resolved.modelDir)}|mem=${resolved.memLimitMb ?? 0}|dev=${effectiveDevice}|url=${resolved.url ?? ''}`;
 
   if (sharedEngine && sharedEngineKey === key) {
     if (resolved.draftProvider !== undefined) {

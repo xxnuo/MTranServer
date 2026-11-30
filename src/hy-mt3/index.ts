@@ -11,12 +11,12 @@ export {
   buildTargetShortlist,
 } from './languages.js';
 
-export { GgufReader, dequantizeRow, quantizeRowBlock64Q4, quantizeRowBlock64Q2 } from './gguf.js';
 export { HyMt3Tokenizer, translateHtmlPreservingStructure, bytesToGpt2String, gpt2StringToBytes } from './tokenizer.js';
-export { convertGgufToOnnx } from './graph-builder.js';
 export { resolveHyMt3Variant, prepareHyMt3Model } from './model-manager.js';
 export {
   HyMt3EngineImpl,
+  GpuWorkerClient,
+  probeGpuWorker,
   createHyMt3Engine,
   hasNativeLlmAddon,
   getSharedHyMt3Engine,
@@ -27,14 +27,16 @@ export {
 export type {
   HyMt3Arch,
   HyMt3ModelType,
+  HyMt3DeviceMode,
+  HyMt3Provider,
+  HyMt3RuntimeKind,
   HyMt3ScriptFamily,
   HyMt3LanguageEntry,
   HyMt3ModelSpec,
   HyMt3ArchitectureConfig,
-  GgmlType,
-  GgufValueType,
-  GgufTensorInfo,
-  GgufMetadata,
+  HyMt3TensorManifestEntry,
+  HyMt3ManifestFileEntry,
+  HyMt3PackageManifest,
   HyMt3RuntimeInfo,
   HyMt3DraftProvider,
   HyMt3TranslateOptions,

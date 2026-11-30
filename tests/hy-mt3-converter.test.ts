@@ -3,24 +3,24 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import protobuf from 'protobufjs';
 import schema from '../src/converter/schema.json';
+import { exportHyMt3Model } from '../src/hy-mt3/exporter.js';
+import { GgufReader, dequantizeRow, quantizeRowBlock64Q2, quantizeRowBlock64Q4 } from '../src/hy-mt3/gguf.js';
+import { convertGgufToOnnx } from '../src/hy-mt3/graph-builder.js';
 import {
   HY_MT3_LANGUAGES,
-  GgufReader,
+  GpuWorkerClient,
   HyMt3Tokenizer,
   buildHyMt3PromptParts,
   bytesToGpt2String,
   cleanupSharedHyMt3Engine,
-  convertGgufToOnnx,
   createHyMt3Engine,
-  dequantizeRow,
   getHyMt3LanguagePairs,
   getHyMt3SupportedLanguages,
   getSharedHyMt3Engine,
   getSharedHyMt3RuntimeInfo,
+  hasNativeLlmAddon,
   isHyMt3LanguageSupported,
   prepareHyMt3Model,
-  quantizeRowBlock64Q2,
-  quantizeRowBlock64Q4,
   resolveHyMt3Variant,
   shouldUseChinesePrompt,
 } from '../src/hy-mt3/index.js';
@@ -85,9 +85,7 @@ function encodeQ4_KRow(row: Float32Array): Uint8Array {
     const dmin = Math.max(0, -min);
     out.writeUInt16LE(float32ToFp16Bits(d), bp);
     out.writeUInt16LE(float32ToFp16Bits(dmin), bp + 2);
-    // scales[0..3]=1, scales[4..7]=1
     for (let i = 0; i < 8; i++) out[bp + 4 + i] = 1;
-    // high 4 bits for blocks 4..7: scales[8..11]
     for (let i = 8; i < 12; i++) out[bp + 4 + i] = 0x11;
     for (let j = 0; j < 256; j += 64) {
       const qBase = bp + 16 + (j / 64) * 32;
@@ -173,8 +171,8 @@ function writeGgufValue(chunks: Buffer[], type: GgufValueType, value: unknown): 
 function buildSyntheticGgufBuffer(kvs: SyntheticKv[], tensors: SyntheticTensor[], alignment = 32): Buffer {
   const chunks: Buffer[] = [];
   const hdr = Buffer.alloc(24);
-  hdr.writeUInt32LE(0x46554747, 0); // GGUF
-  hdr.writeUInt32LE(3, 4); // v3
+  hdr.writeUInt32LE(0x46554747, 0);
+  hdr.writeUInt32LE(3, 4);
   hdr.writeBigUInt64LE(BigInt(tensors.length), 8);
   hdr.writeBigUInt64LE(BigInt(kvs.length), 16);
   chunks.push(hdr);
@@ -227,7 +225,6 @@ function buildSyntheticGgufBuffer(kvs: SyntheticKv[], tensors: SyntheticTensor[]
 function buildMiniBpeVocab() {
   const tokens: string[] = [];
   const tokenTypes: number[] = [];
-  // 0..255: GPT-2 byte tokens
   for (let b = 0; b < 256; b++) {
     tokens.push(bytesToGpt2String(Uint8Array.of(b)));
     tokenTypes.push(1);
@@ -240,23 +237,20 @@ function buildMiniBpeVocab() {
     return tokens.length - 1;
   };
   const bStr = (s: string) => bytesToGpt2String(new TextEncoder().encode(s));
-  // Common words for roundtrip tests
-  addMerged(bStr('H'), bStr('e')); // He
-  addMerged(bStr('l'), bStr('l')); // ll
-  addMerged(bStr('He'), bStr('ll')); // Hell
-  addMerged(bStr('Hell'), bStr('o')); // Hello
-  addMerged(bStr(' '), bStr('w')); // ' w'
-  addMerged(bStr('o'), bStr('r')); // or
-  addMerged(bStr('l'), bStr('d')); // ld
-  addMerged(bStr(' or'), bStr('ld')); // unused
+  addMerged(bStr('H'), bStr('e'));
+  addMerged(bStr('l'), bStr('l'));
+  addMerged(bStr('He'), bStr('ll'));
+  addMerged(bStr('Hell'), bStr('o'));
+  addMerged(bStr(' '), bStr('w'));
+  addMerged(bStr('o'), bStr('r'));
+  addMerged(bStr('l'), bStr('d'));
+  addMerged(bStr(' or'), bStr('ld'));
   addMerged(bStr(' w'), bStr('or'));
-  addMerged(bStr(' wor'), bStr('ld')); // ' world'
+  addMerged(bStr(' wor'), bStr('ld'));
 
-  // Chinese token
   const ni = bStr('你');
   const hao = bStr('好');
   for (const s of [ni, hao]) {
-    // add multi-byte characters via merges
     const chars = Array.from(s);
     if (chars.length === 3) {
       addMerged(chars[0], chars[1]);
@@ -265,7 +259,6 @@ function buildMiniBpeVocab() {
   }
   addMerged(ni, hao);
 
-  // Special tokens (type 3)
   const bosId = tokens.length;
   tokens.push('<｜hy_begin▁of▁sentence｜>');
   tokenTypes.push(3);
@@ -295,7 +288,12 @@ function buildMiniBpeVocab() {
   return { tokens, tokenTypes, merges, bosId, eosId, userId, assistantId, reasoningId };
 }
 
-function makeMatrixRows(rows: number, cols: number, encodeFn: (r: Float32Array) => Uint8Array, fillVal: (r: number, c: number) => number): Buffer {
+function makeMatrixRows(
+  rows: number,
+  cols: number,
+  encodeFn: (r: Float32Array) => Uint8Array,
+  fillVal: (r: number, c: number) => number
+): Buffer {
   const chunks: Buffer[] = [];
   const row = new Float32Array(cols);
   for (let r = 0; r < rows; r++) {
@@ -349,7 +347,6 @@ describe('Hy-MT3 102-language registry & shortlist', () => {
 
   test('buildTargetShortlist includes script, base ASCII/control, sourceIds and falls back to null >60%', () => {
     const vocab = buildMiniBpeVocab();
-    // Add 300 filler Cyrillic tokens and 100 filler Arabic tokens so total vocab is >500 and French (latn) shortlist < 60%
     const tokens = [...vocab.tokens];
     const tokenTypes = [...vocab.tokenTypes];
     for (let i = 0; i < 300; i++) {
@@ -377,13 +374,10 @@ describe('Hy-MT3 102-language registry & shortlist', () => {
     const frShortlist = tok.buildShortlist('fr', [cyrlTokenId]);
     expect(frShortlist).not.toBeNull();
     expect(Array.from(frShortlist!)).toContain(vocab.eosId);
-    expect(Array.from(frShortlist!)).toContain(cyrlTokenId); // sourceIds preserved
+    expect(Array.from(frShortlist!)).toContain(cyrlTokenId);
 
-    // Cyrillic tokens are >50% of this synthetic vocab, + base ASCII 256 > 60% -> falls back to null (full vocab)
     const ruShortlist = tok.buildShortlist('ru');
     expect(ruShortlist).toBeNull();
-
-    // Unknown language -> null
     expect(tok.buildShortlist('xx')).toBeNull();
   });
 });
@@ -475,39 +469,34 @@ describe('Hy-MT3 BPE tokenizer & 3 chat templates', () => {
   });
 });
 
-describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT execution', () => {
-  test('resolves all official variants and local paths', async () => {
+describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU/GPU ONNX parity', () => {
+  test('resolves package variants and rejects raw .gguf files at runtime', async () => {
     expect(resolveHyMt3Variant('1.8b')).toMatchObject({
       variant: '1.8b',
-      repoId: 'tencent/Hy-MT3-1.8B-GGUF',
-      filename: 'Hy-MT3-1.8B-Q4_K_M.gguf',
+      packageDirName: 'hy-mt3-1.8b',
     });
-    expect(resolveHyMt3Variant('1.8b-q8').filename).toBe('Hy-MT3-1.8B-Q8_0.gguf');
-    expect(resolveHyMt3Variant('7b')).toMatchObject({
-      repoId: 'tencent/Hy-MT3-7B-GGUF',
-      filename: 'Hy-MT3-7B-Q4_K_M.gguf',
-    });
-    expect(resolveHyMt3Variant('30b')).toMatchObject({
-      repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
-      filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
-    });
-    expect(resolveHyMt3Variant('30b-a3b').filename).toBe('Hy-MT3-30B-A3B-IQ2.gguf');
-    expect(resolveHyMt3Variant('30b-q4').filename).toBe('Hy-MT3-30B-A3B-Q4_K_M.gguf');
-    expect(resolveHyMt3Variant('/some/dir/custom.gguf').localPath).toBe('/some/dir/custom.gguf');
+    expect(resolveHyMt3Variant('7b').packageDirName).toBe('hy-mt3-7b');
+    expect(resolveHyMt3Variant('30b').packageDirName).toBe('hy-mt3-30b-a3b');
+    expect(resolveHyMt3Variant('30b-a3b').packageDirName).toBe('hy-mt3-30b-a3b');
+
+    expect(() => resolveHyMt3Variant('/some/dir/model.gguf')).toThrow(/offline/i);
+    await expect(
+      prepareHyMt3Model({ spec: '/some/dir/model.gguf', modelDir: TEST_TMP_ROOT, offline: true })
+    ).rejects.toThrow(/offline/i);
   });
 
-  test('converts synthetic miniature GGUF (F32, F16, Q8_0, Q4_K) and executes in ORT 1.30.0', async () => {
+  test('exports dual model.onnx + model.gpu.onnx + manifest.json, verifies parity & HTTP hosted download', async () => {
     await fs.mkdir(TEST_TMP_ROOT, { recursive: true });
     const ggufPath = path.join(TEST_TMP_ROOT, 'mini-hy-mt3.gguf');
-    const modelDir = path.join(TEST_TMP_ROOT, 'models');
+    const exportedDir = path.join(TEST_TMP_ROOT, 'exported-pkg');
+    const hostedModelDir = path.join(TEST_TMP_ROOT, 'hosted-models');
 
     const vocab = buildMiniBpeVocab();
-    // Pad vocab up to 288 (multiple of 64 or any V, let's test non-power-of-2 V)
     const V = vocab.tokens.length;
-    const H = 256; // divisible by 256 so Q4_K works too!
+    const H = 256;
     const qHeads = 2;
     const kvHeads = 2;
-    const headDim = 128; // qDim = 256, kvDim = 256
+    const headDim = 128;
     const inter = 256;
     const L = 2;
 
@@ -533,8 +522,6 @@ describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT ex
       { key: 'tokenizer.ggml.eos_token_id', type: GgufValueType.UINT32, value: vocab.eosId },
     ];
 
-    // Bias embedding & weights so token eosId wins argmax cleanly after 1 or 2 steps,
-    // OR let token 'Hello' -> next token be eosId (so decode terminates deterministically!)
     const tensors: SyntheticTensor[] = [
       {
         name: 'token_embd.weight',
@@ -623,94 +610,137 @@ describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT ex
 
     await fs.writeFile(ggufPath, buildSyntheticGgufBuffer(kvs, tensors));
 
-    // Verify dynamic NTK RoPE base scaling from GGUF
-    const reader = await GgufReader.open(ggufPath);
-    const cfg = reader.getArchitectureConfig();
-    expect(cfg.ropeTheta).toBeCloseTo(11158839.925, 1);
-    expect(cfg.tieWordEmbeddings).toBe(true);
-
-    // 1. Verify customOps=true ONNX graph structure & external data sharing/alignment
-    const customOnnxPath = path.join(TEST_TMP_ROOT, 'custom.onnx');
-    const customDataPath = path.join(TEST_TMP_ROOT, 'custom.onnx.data');
-    const customRes = await convertGgufToOnnx(reader, {
-      onnxPath: customOnnxPath,
-      externalDataPath: customDataPath,
-      customOps: true,
+    // 1. Run offline exporter
+    const manifest = await exportHyMt3Model({
+      input: ggufPath,
+      variant: '1.8b',
+      outputDir: exportedDir,
     });
-    await reader.close();
+    expect(manifest.schema).toBe(1);
+    expect(manifest.customOps).toBe(true);
+    expect(manifest.hasGpuOnnx).toBe(true);
+    expect(manifest.config.ropeTheta).toBeCloseTo(11158839.925, 1);
+    expect(manifest.files.map(f => f.name).sort()).toEqual([
+      'model.gpu.onnx',
+      'model.onnx',
+      'model.onnx.data',
+      'tokenizer.json',
+    ]);
 
-    const decodedCustom = ModelProto.decode(customRes.onnxBytes) as any;
-    const nodes = decodedCustom.graph.node as any[];
-    expect(nodes[0].opType).toBe('GatherBlockQuantized');
-    expect(nodes[0].domain).toBe('com.microsoft');
-    expect(nodes[1].opType).toBe('RMSNormalization');
-    expect(nodes[1].domain || '').toBe('');
-    expect(nodes.some(n => n.opType === 'SkipSimplifiedLayerNormalization' && n.domain === 'com.microsoft')).toBe(true);
-    const gqaNode = nodes.find(n => n.opType === 'GroupQueryAttention');
-    expect(gqaNode).toBeDefined();
-    expect(gqaNode.attribute.some((a: any) => a.name === 'past_present_share_buffer')).toBe(false);
-    expect(nodes.some(n => n.opType === 'HunyuanRoPEQKNorm' && n.domain === 'com.mtran')).toBe(true);
-    expect(nodes.some(n => n.opType === 'SwiGLU' && n.domain === 'com.mtran')).toBe(true);
-    const lmNode = nodes.find(n => n.opType === 'ShortlistLmHeadQ4' && n.domain === 'com.mtran');
-    expect(lmNode).toBeDefined();
-    // Tied LM head reuses the exact same tok_embd_q4 & tok_embd_scales initializers
-    expect(lmNode.input[1]).toBe(nodes[0].input[0]);
-    expect(lmNode.input[2]).toBe(nodes[0].input[2]);
+    // Verify canonical tensor names and 64B alignment + tied emb/lm_head sharing
+    for (const key of [
+      'emb_q4',
+      'emb_scales',
+      'cos_cache',
+      'sin_cache',
+      'final_ln',
+      'lm_head_q4',
+      'lm_head_scales',
+      'l0_ln1',
+      'l0_ln2',
+      'l0_qn',
+      'l0_kn',
+      'l0_qkv_q4',
+      'l0_qkv_scales',
+      'l0_o_q4',
+      'l0_o_scales',
+      'l0_gu_q4',
+      'l0_gu_scales',
+      'l0_d_q4',
+      'l0_d_scales',
+      'l1_ln1',
+      'l1_qkv_q4',
+    ]) {
+      const entry = manifest.tensors[key];
+      expect(entry).toBeDefined();
+      expect(entry.offset % 64).toBe(0);
+    }
+    expect(manifest.tensors.emb_q4.offset).toBe(manifest.tensors.lm_head_q4.offset);
+    expect(manifest.tensors.emb_scales.offset).toBe(manifest.tensors.lm_head_scales.offset);
 
-    for (const init of decodedCustom.graph.initializer) {
-      if (init.dataLocation === 1) {
-        const offEntry = init.externalData.find((e: any) => e.key === 'offset');
-        expect(Number(offEntry.value) % 64).toBe(0);
-      }
+    // Verify model.onnx uses com.mtran and model.gpu.onnx uses pure ORT + com.microsoft without shortlist_ids/penalized_ids
+    const cpuProto = ModelProto.decode(await fs.readFile(path.join(exportedDir, 'model.onnx'))) as any;
+    const gpuProto = ModelProto.decode(await fs.readFile(path.join(exportedDir, 'model.gpu.onnx'))) as any;
+    expect(cpuProto.graph.node.some((n: any) => n.domain === 'com.mtran' && n.opType === 'HunyuanRoPEQKNorm')).toBe(true);
+    expect(gpuProto.graph.node.some((n: any) => n.domain === 'com.mtran')).toBe(false);
+    expect(gpuProto.graph.node.some((n: any) => n.opType === 'RotaryEmbedding' && n.domain === 'com.microsoft')).toBe(true);
+    expect(gpuProto.graph.input.map((i: any) => i.name)).not.toContain('shortlist_ids');
+    expect(gpuProto.graph.input.map((i: any) => i.name)).not.toContain('penalized_ids');
+
+    // 2. Test mock HTTP server download of pre-exported package via prepareHyMt3Model
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const reqPath = new URL(req.url).pathname;
+        const prefix = '/hy-mt3-1.8b/';
+        if (!reqPath.startsWith(prefix)) return new Response('Not Found', { status: 404 });
+        const rel = reqPath.slice(prefix.length);
+        const full = path.join(exportedDir, rel);
+        try {
+          const data = await fs.readFile(full);
+          return new Response(data);
+        } catch {
+          return new Response('Not Found', { status: 404 });
+        }
+      },
+    });
+    try {
+      const downloaded = await prepareHyMt3Model({
+        spec: '1.8b',
+        modelDir: hostedModelDir,
+        url: `http://127.0.0.1:${server.port}`,
+      });
+      expect(downloaded.identity).toBe(manifest.identity);
+      expect(downloaded.gpuOnnxPath).toBe(path.join(hostedModelDir, 'hy-mt3-1.8b', 'model.gpu.onnx'));
+    } finally {
+      server.stop(true);
     }
 
-    // 2. Full prepareHyMt3Model + ORT 1.30.0 execution (customOps=false fallback)
-    const prepared = await prepareHyMt3Model({
-      spec: ggufPath,
-      modelDir,
+    // 3. Test ORT execution of model.gpu.onnx (via customOps=false -> ort-cpu) and parity with native-llm if available
+    const ortEngine = await createHyMt3Engine({
+      spec: exportedDir,
+      modelDir: hostedModelDir,
       offline: true,
-      customOps: false,
-    });
-    expect(prepared.config.numHiddenLayers).toBe(2);
-
-    const stdOnnx = ModelProto.decode(await fs.readFile(prepared.onnxPath)) as any;
-    const stdInits = new Map<string, any>(stdOnnx.graph.initializer.map((t: any) => [t.name, t]));
-    const tokInit = stdInits.get('tok_embd_q4');
-    const lmInit = stdInits.get('lm_head_q4_3d');
-    expect(tokInit.externalData.find((e: any) => e.key === 'offset').value).toBe(
-      lmInit.externalData.find((e: any) => e.key === 'offset').value
-    );
-    expect(tokInit.externalData.find((e: any) => e.key === 'length').value).toBe(
-      lmInit.externalData.find((e: any) => e.key === 'length').value
-    );
-
-    const engine = await createHyMt3Engine({
-      spec: ggufPath,
-      modelDir,
-      offline: true,
+      device: 'cpu',
       customOps: false,
       intraOpThreads: 1,
     });
-    expect(engine.backend.runtime).toBe('ort-cpu');
-    const out = await engine.translateAsync('en', 'zh-Hans', 'Hello world');
-    expect(typeof out).toBe('string');
+    expect(ortEngine.backend.runtime).toBe('ort-cpu');
+    const ortOut = await ortEngine.translateAsync('en', 'zh-Hans', 'Hello world');
+    expect(typeof ortOut).toBe('string');
 
-    const batchOut = await engine.translateBatchAsync('en', 'fr', ['Hello', 'world']);
+    const batchOut = await ortEngine.translateBatchAsync('en', 'fr', ['Hello', 'world']);
     expect(batchOut).toHaveLength(2);
 
-    const htmlOut = await engine.translateAsync('en', 'zh-Hans', '<p title="Hi">Hello<script>keep()</script></p>', {
+    const htmlOut = await ortEngine.translateAsync('en', 'zh-Hans', '<p title="Hi">Hello<script>keep()</script></p>', {
       html: true,
     });
     expect(htmlOut).toContain('<p title="Hi">');
     expect(htmlOut).toContain('<script>keep()</script>');
-    await engine.destroy();
+    await ortEngine.destroy();
 
-    // Verify getSharedHyMt3Engine / getSharedHyMt3RuntimeInfo / draftProvider / cleanupSharedHyMt3Engine
+    if (hasNativeLlmAddon()) {
+      const nativeEngine = await createHyMt3Engine({
+        spec: exportedDir,
+        modelDir: hostedModelDir,
+        offline: true,
+        device: 'cpu',
+        customOps: true,
+        intraOpThreads: 1,
+      });
+      expect(nativeEngine.backend.runtime).toBe('native-llm');
+      const nativeOut = await nativeEngine.translateAsync('en', 'zh-Hans', 'Hello world');
+      expect(nativeOut).toBe(ortOut);
+      await nativeEngine.destroy();
+    }
+
+    // 4. Shared engine singleton + draftProvider + runtimeInfo + cleanup
     let draftCalled = false;
     const shared = await getSharedHyMt3Engine({
-      spec: ggufPath,
-      modelDir,
+      spec: exportedDir,
+      modelDir: hostedModelDir,
       offline: true,
+      device: 'cpu',
       customOps: false,
       intraOpThreads: 1,
       draftProvider: async () => {
@@ -723,6 +753,73 @@ describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT ex
     expect(draftCalled).toBe(true);
     await cleanupSharedHyMt3Engine();
     expect(getSharedHyMt3RuntimeInfo()).toBeNull();
+
+    // 5. GpuWorkerClient binary framing protocol test via executable mock script
+    const mockWorkerPath = path.join(TEST_TMP_ROOT, 'mock-gpu-worker.mjs');
+    await fs.writeFile(
+      mockWorkerPath,
+      `#!/usr/bin/env node
+      const u32 = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
+      const dev = Buffer.from('Mock CUDA GPU', 'utf8');
+      process.stdout.write(Buffer.concat([u32(0), u32(dev.length), dev]));
+      let acc = Buffer.alloc(0);
+      process.stdin.on('data', chunk => {
+        acc = Buffer.concat([acc, chunk]);
+        while (acc.length >= 4) {
+          const cmd = acc.readUInt32LE(0);
+          if (cmd === 2) { process.exit(0); }
+          if (cmd !== 1) process.exit(2);
+          let off = 4;
+          const need = n => acc.length >= off + n;
+          if (!need(4)) return;
+          const pLen = acc.readUInt32LE(off); off += 4;
+          if (!need(pLen * 4 + 4)) return;
+          off += pLen * 4;
+          const sLen = acc.readUInt32LE(off); off += 4;
+          if (!need(sLen * 4 + 4)) return;
+          off += sLen * 4;
+          const shLen = acc.readUInt32LE(off); off += 4;
+          if (!need(shLen * 4 + 4)) return;
+          off += shLen * 4;
+          const dLen = acc.readUInt32LE(off); off += 4;
+          if (!need(dLen * 4 + 4)) return;
+          off += dLen * 4;
+          const stLen = acc.readUInt32LE(off); off += 4;
+          if (!need(stLen * 4 + 16)) return;
+          off += stLen * 4 + 16;
+          acc = acc.subarray(off);
+          const out = Buffer.alloc(8);
+          out.writeInt32LE(72, 0);
+          out.writeInt32LE(101, 4);
+          const stats = Buffer.alloc(20);
+          stats.writeUInt32LE(1, 0);
+          stats.writeUInt32LE(2, 4);
+          stats.writeUInt32LE(1, 8);
+          stats.writeFloatLE(1.5, 12);
+          stats.writeFloatLE(2.5, 16);
+          process.stdout.write(Buffer.concat([u32(0), u32(2), out, stats]));
+        }
+      });
+      `,
+      { mode: 0o755 }
+    );
+    const gpuClient = await GpuWorkerClient.spawn(mockWorkerPath, 'cuda', exportedDir, 0);
+    expect(gpuClient.deviceName).toBe('Mock CUDA GPU');
+    expect(gpuClient.runtime).toBe('native-cuda');
+    const gpuTokens = await gpuClient.translate({
+      prefixIds: Int32Array.of(1, 2),
+      suffixIds: Int32Array.of(3, 4),
+      shortlistIds: Int32Array.of(72, 101),
+      eosTokenId: 2,
+      stopTokenIds: [2],
+      maxNewTokens: 16,
+      repetitionPenalty: 1.05,
+      draftIds: null,
+      ngramSpeculative: true,
+      specDraftLen: 4,
+    });
+    expect(Array.from(gpuTokens)).toEqual([72, 101]);
+    await gpuClient.close();
   });
 
   test('converts synthetic MoE GGUF into MTMOE001 experts.mtran.bin and MmapMoE graph', async () => {
@@ -804,14 +901,14 @@ describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT ex
     expect(bin.readUInt32LE(16)).toBe(1);
     expect(bin.readUInt32LE(20)).toBe(E);
     expect(bin.readUInt32LE(24)).toBe(2);
-    expect(bin.readUInt32LE(36)).toBe(2); // 2-bit
+    expect(bin.readUInt32LE(36)).toBe(2);
     expect(bin.readUInt32LE(40)).toBe(64);
     expect(bin.readFloatLE(44)).toBeCloseTo(2.826, 3);
-    expect(bin.readBigUInt64LE(64)).toBe(0n); // layer 0 dense
-    expect(bin.readBigUInt64LE(72)).toBe(4096n); // layer 1 MoE
+    expect(bin.readBigUInt64LE(64)).toBe(0n);
+    expect(bin.readBigUInt64LE(72)).toBe(4096n);
   });
 
-  test('Q4 and Q2 quantization helpers roundtrip within quantization step', () => {
+  test('Q4, Q2, and dequantizeRow helpers match reference math', () => {
     const row = new Float32Array(64);
     for (let i = 0; i < 64; i++) row[i] = (i - 32) * 0.05;
 
@@ -835,13 +932,11 @@ describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT ex
       expect(Math.abs(dq - row[i])).toBeLessThanOrEqual(s2[0] * 1.1);
     }
 
-    // Also verify dequantizeRow for Q8_0, BF16, F16, Q4_0, Q6_K, IQ2_XXS, IQ2_XS
     const q8Row = encodeQ8_0Row(new Float32Array(32).map((_, i) => i * 0.1));
     const dq8 = new Float32Array(32);
     dequantizeRow(GgmlType.Q8_0, q8Row, 0, 32, dq8);
     expect(dq8[10]).toBeCloseTo(1.0, 1);
 
-    // BF16: 0x3f80 = 1.0, 0xc000 = -2.0
     const bf16 = Buffer.alloc(4);
     bf16.writeUInt16LE(0x3f80, 0);
     bf16.writeUInt16LE(0xc000, 2);
@@ -850,7 +945,6 @@ describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT ex
     expect(dbf[0]).toBeCloseTo(1.0, 4);
     expect(dbf[1]).toBeCloseTo(-2.0, 4);
 
-    // Q4_0: d=0.5, q0=9 (+1 -> 0.5), q16=6 (-2 -> -1.0)
     const q40 = Buffer.alloc(18);
     q40.writeUInt16LE(float32ToFp16Bits(0.5), 0);
     q40[2] = 0x69;
@@ -859,17 +953,15 @@ describe('Hy-MT3 variant resolution & streaming GGUF -> ONNX conversion & ORT ex
     expect(dq40[0]).toBeCloseTo(0.5, 3);
     expect(dq40[16]).toBeCloseTo(-1.0, 3);
 
-    // Q6_K: d=1.0, sc[0]=2, q1=1 (33-32) -> 2.0
     const q6k = Buffer.alloc(210);
     q6k.writeUInt16LE(float32ToFp16Bits(1.0), 208);
     q6k.writeInt8(2, 192);
     q6k[0] = 0x01;
-    q6k[128] = 0x02 << 0; // q1 = 1 | (2 << 4) = 33 -> 33 - 32 = 1
+    q6k[128] = 0x02 << 0;
     const dq6k = new Float32Array(256);
     dequantizeRow(GgmlType.Q6_K, q6k, 0, 256, dq6k);
     expect(dq6k[0]).toBeCloseTo(2.0, 3);
 
-    // IQ2_XXS & IQ2_XS smoke check (finite values)
     const iq2xxs = Buffer.alloc(66);
     iq2xxs.writeUInt16LE(float32ToFp16Bits(0.25), 0);
     const diq2xxs = new Float32Array(256);

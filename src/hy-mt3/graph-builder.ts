@@ -3,7 +3,7 @@ import path from 'node:path';
 import protobuf from 'protobufjs';
 import schema from '../converter/schema.json';
 import { GgufReader, quantizeRowBlock64Q2, quantizeRowBlock64Q4 } from './gguf.js';
-import type { HyMt3ArchitectureConfig } from './types.js';
+import type { HyMt3ArchitectureConfig, HyMt3TensorManifestEntry } from './types.js';
 
 const modelType = protobuf.Root.fromJSON(schema).lookupType('onnx.ModelProto');
 
@@ -224,7 +224,7 @@ async function writeMoeExpertsBinary(
   try {
     const header = Buffer.alloc(4096);
     header.write('MTMOE001', 0, 'ascii');
-    header.writeUInt32LE(1, 8); // version
+    header.writeUInt32LE(1, 8);
     header.writeUInt32LE(config.numHiddenLayers, 12);
     header.writeUInt32LE(config.firstMoeLayer, 16);
     header.writeUInt32LE(config.numExperts, 20);
@@ -232,9 +232,9 @@ async function writeMoeExpertsBinary(
     header.writeUInt32LE(config.hiddenSize, 28);
     header.writeUInt32LE(config.moeIntermediateSize, 32);
     header.writeUInt32LE(bits, 36);
-    header.writeUInt32LE(64, 40); // blockSize
+    header.writeUInt32LE(64, 40);
     header.writeFloatLE(Math.fround(config.routerScalingFactor), 44);
-    header.writeUInt32LE(0, 48); // flags
+    header.writeUInt32LE(0, 48);
 
     let cursor = 4096;
     await fh.write(header, 0, 4096, 0);
@@ -313,7 +313,6 @@ async function writeMoeExpertsBinary(
       }
     }
 
-    // Flush updated header with layerOffsets
     await fh.write(header, 0, 4096, 0);
   } finally {
     await fh.close();
@@ -326,6 +325,7 @@ export interface ConvertGgufToOnnxOptions {
   externalDataFilename?: string;
   expertsPath?: string;
   customOps?: boolean;
+  emitGpuOnnx?: boolean;
   maxRopePositions?: number;
   repetitionPenalty?: number;
   expertBits?: 2 | 4;
@@ -334,8 +334,42 @@ export interface ConvertGgufToOnnxOptions {
 export interface ConvertGgufResult {
   config: HyMt3ArchitectureConfig;
   onnxBytes: Uint8Array;
+  gpuOnnxBytes?: Uint8Array;
   externalDataBytes: number;
   hasExperts: boolean;
+  tensors: Record<string, HyMt3TensorManifestEntry>;
+}
+
+function encodeModelProto(
+  name: string,
+  nodes: OnnxNodeProto[],
+  initializers: OnnxTensorProto[],
+  inputs: OnnxValueInfoProto[],
+  outputs: OnnxValueInfoProto[],
+  customOps: boolean
+): Uint8Array {
+  const opsetImport = [
+    { domain: '', version: 23 },
+    { domain: 'com.microsoft', version: 1 },
+    ...(customOps ? [{ domain: 'com.mtran', version: 1 }] : []),
+  ];
+  const model = {
+    irVersion: 10,
+    producerName: 'mtranserver-hy-mt3',
+    opsetImport,
+    graph: {
+      name,
+      node: nodes,
+      initializer: initializers,
+      input: inputs,
+      output: outputs,
+    },
+  };
+  const verifyErr = modelType.verify(model);
+  if (verifyErr) {
+    throw new Error(`Invalid Hy-MT3 ONNX protobuf: ${verifyErr}`);
+  }
+  return modelType.encode(modelType.create(model)).finish();
 }
 
 export async function convertGgufToOnnx(
@@ -344,16 +378,22 @@ export async function convertGgufToOnnx(
 ): Promise<ConvertGgufResult> {
   const config = gguf.getArchitectureConfig();
   const customOps = options.customOps ?? true;
+  const emitGpuOnnx = (options.emitGpuOnnx ?? (customOps && config.arch === 'hunyuan-dense'));
   const maxRopePos = Math.min(config.maxPositionEmbeddings, options.maxRopePositions ?? 8192);
   const repPenalty = options.repetitionPenalty ?? (config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
+  config.recommendedRepetitionPenalty = repPenalty;
 
   if (!customOps && config.arch === 'hunyuan-moe') {
     throw new Error('MoE model (30B-A3B / hy_v3) requires customOps=true for com.mtran::MmapMoE');
+  }
+  if (emitGpuOnnx && config.arch === 'hunyuan-moe') {
+    throw new Error('Standard GPU ONNX graph is only supported for dense models');
   }
 
   const externalFilename = options.externalDataFilename ?? path.basename(options.externalDataPath);
   const writer = await ExternalDataWriter.create(options.externalDataPath, externalFilename);
   let hasExperts = false;
+  const tensorManifest: Record<string, HyMt3TensorManifestEntry> = {};
 
   try {
     const H = config.hiddenSize;
@@ -366,31 +406,69 @@ export async function convertGgufToOnnx(
     const kvDim = kvHeads * headDim;
     const eps = config.rmsNormEps;
 
-    const initializers: OnnxTensorProto[] = [];
-    const nodes: OnnxNodeProto[] = [];
-    let serial = 0;
-    const nextName = (prefix: string) => `${prefix}_${++serial}`;
+    const sharedInitializers: OnnxTensorProto[] = [];
+    const cpuOnlyInitializers: OnnxTensorProto[] = [];
+    const gpuOnlyInitializers: OnnxTensorProto[] = [];
 
-    const addFloatExternal = async (name: string, dims: number[], data: Float32Array) => {
+    const cpuNodes: OnnxNodeProto[] = [];
+    const gpuNodes: OnnxNodeProto[] = [];
+    let cpuSerial = 0;
+    let gpuSerial = 0;
+    const nextCpuName = (prefix: string) => `${prefix}_${++cpuSerial}`;
+    const nextGpuName = (prefix: string) => `${prefix}_${++gpuSerial}`;
+
+    const recordManifest = (
+      manifestKey: string,
+      dims: number[],
+      dtype: 'uint8' | 'float32',
+      ref: { offset: number; length: number }
+    ) => {
+      tensorManifest[manifestKey] = {
+        offset: ref.offset,
+        length: ref.length,
+        dims,
+        dtype,
+      };
+    };
+
+    const addFloatExternal = async (name: string, manifestKey: string, dims: number[], data: Float32Array) => {
       const ref = await writer.writeBlob(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-      initializers.push(writer.makeExternalTensor(name, dims, ONNX_FLOAT, ref));
+      sharedInitializers.push(writer.makeExternalTensor(name, dims, ONNX_FLOAT, ref));
+      recordManifest(manifestKey, dims, 'float32', ref);
       return name;
     };
 
-    const addInt64Const = (name: string, dims: number[], vals: number[]) => {
-      initializers.push({ name, dims, dataType: ONNX_INT64, int64Data: vals });
+    const addGpuInt64Const = (name: string, dims: number[], vals: number[]) => {
+      gpuOnlyInitializers.push({ name, dims, dataType: ONNX_INT64, int64Data: vals });
       return name;
     };
 
-    const addNode = (
+    const addCpuNode = (
       opType: string,
       domain: string,
       input: string[],
       output: string[],
       ...attribute: OnnxAttribute[]
     ) => {
-      nodes.push({
-        name: nextName(opType),
+      cpuNodes.push({
+        name: nextCpuName(opType),
+        opType,
+        ...(domain ? { domain } : {}),
+        input,
+        output,
+        attribute,
+      });
+    };
+
+    const addGpuNode = (
+      opType: string,
+      domain: string,
+      input: string[],
+      output: string[],
+      ...attribute: OnnxAttribute[]
+    ) => {
+      gpuNodes.push({
+        name: nextGpuName(opType),
         opType,
         ...(domain ? { domain } : {}),
         input,
@@ -404,97 +482,134 @@ export async function convertGgufToOnnx(
     const nbH = Math.ceil(H / 64);
     const tokEmbQ4Name = 'tok_embd_q4';
     const tokEmbScalesName = 'tok_embd_scales';
-    initializers.push(
+    sharedInitializers.push(
       writer.makeExternalTensor(tokEmbQ4Name, [V, H / 2], ONNX_UINT8, embPacked.qRef),
       writer.makeExternalTensor(tokEmbScalesName, [V, nbH], ONNX_FLOAT, embPacked.sRef)
     );
+    recordManifest('emb_q4', [V, H / 2], 'uint8', embPacked.qRef);
+    recordManifest('emb_scales', [V, nbH], 'float32', embPacked.sRef);
 
-    let lmHeadQ4Name = tokEmbQ4Name;
-    let lmHeadScalesName = tokEmbScalesName;
+    let cpuLmHeadQ4Name = tokEmbQ4Name;
+    let cpuLmHeadScalesName = tokEmbScalesName;
+    let gpuLmHeadQ4Name = 'lm_head_q4_3d';
+    let gpuLmHeadScalesName = tokEmbScalesName;
+
     if (!config.tieWordEmbeddings) {
       const lmPacked = await streamQ4MatrixToExternal(writer, gguf, ['output.weight'], H);
-      lmHeadQ4Name = 'lm_head_q4';
-      lmHeadScalesName = 'lm_head_scales';
-      initializers.push(
-        writer.makeExternalTensor(
-          lmHeadQ4Name,
-          customOps ? [V, H / 2] : [V, nbH, 32],
-          ONNX_UINT8,
-          lmPacked.qRef
-        ),
-        writer.makeExternalTensor(lmHeadScalesName, [V, nbH], ONNX_FLOAT, lmPacked.sRef)
-      );
-    } else if (!customOps) {
-      // Standard MatMulNBits expects [V, nbH, 32] pointing to the exact same external bytes
-      lmHeadQ4Name = 'lm_head_q4_3d';
-      initializers.push(writer.makeExternalTensor(lmHeadQ4Name, [V, nbH, 32], ONNX_UINT8, embPacked.qRef));
+      cpuLmHeadQ4Name = 'lm_head_q4';
+      cpuLmHeadScalesName = 'lm_head_scales';
+      if (customOps) {
+        cpuOnlyInitializers.push(writer.makeExternalTensor(cpuLmHeadQ4Name, [V, H / 2], ONNX_UINT8, lmPacked.qRef));
+      } else {
+        cpuOnlyInitializers.push(writer.makeExternalTensor(cpuLmHeadQ4Name, [V, nbH, 32], ONNX_UINT8, lmPacked.qRef));
+      }
+      sharedInitializers.push(writer.makeExternalTensor(cpuLmHeadScalesName, [V, nbH], ONNX_FLOAT, lmPacked.sRef));
+      if (emitGpuOnnx) {
+        gpuOnlyInitializers.push(writer.makeExternalTensor(gpuLmHeadQ4Name, [V, nbH, 32], ONNX_UINT8, lmPacked.qRef));
+        gpuLmHeadScalesName = cpuLmHeadScalesName;
+      }
+      recordManifest('lm_head_q4', [V, H / 2], 'uint8', lmPacked.qRef);
+      recordManifest('lm_head_scales', [V, nbH], 'float32', lmPacked.sRef);
+    } else {
+      if (!customOps) {
+        cpuLmHeadQ4Name = 'lm_head_q4_3d';
+        cpuOnlyInitializers.push(writer.makeExternalTensor(cpuLmHeadQ4Name, [V, nbH, 32], ONNX_UINT8, embPacked.qRef));
+      }
+      if (emitGpuOnnx) {
+        gpuOnlyInitializers.push(writer.makeExternalTensor(gpuLmHeadQ4Name, [V, nbH, 32], ONNX_UINT8, embPacked.qRef));
+      }
+      recordManifest('lm_head_q4', [V, H / 2], 'uint8', embPacked.qRef);
+      recordManifest('lm_head_scales', [V, nbH], 'float32', embPacked.sRef);
     }
 
     // 2. Cos/Sin RoPE cache
     const { cos, sin } = buildCosSinCache(config.ropeTheta, headDim, maxRopePos);
-    const cosName = await addFloatExternal('cos_cache', [maxRopePos, headDim / 2], cos);
-    const sinName = await addFloatExternal('sin_cache', [maxRopePos, headDim / 2], sin);
+    const cosName = await addFloatExternal('cos_cache', 'cos_cache', [maxRopePos, headDim / 2], cos);
+    const sinName = await addFloatExternal('sin_cache', 'sin_cache', [maxRopePos, headDim / 2], sin);
 
     // 3. Embedding GatherBlockQuantized
-    const embOut = nextName('emb_out');
-    addNode(
+    const cpuEmbOut = nextCpuName('emb_out');
+    addCpuNode(
       'GatherBlockQuantized',
       'com.microsoft',
       [tokEmbQ4Name, 'input_ids', tokEmbScalesName],
-      [embOut],
+      [cpuEmbOut],
       ia('bits', 4),
       ia('block_size', 64),
       ia('gather_axis', 0),
       ia('quantize_axis', 1)
     );
 
+    let gpuEmbOut = '';
+    if (emitGpuOnnx) {
+      gpuEmbOut = nextGpuName('emb_out');
+      addGpuNode(
+        'GatherBlockQuantized',
+        'com.microsoft',
+        [tokEmbQ4Name, 'input_ids', tokEmbScalesName],
+        [gpuEmbOut],
+        ia('bits', 4),
+        ia('block_size', 64),
+        ia('gather_axis', 0),
+        ia('quantize_axis', 1)
+      );
+    }
+
     // 4. Layer 0 input norm
     const l0AttnNormW = await addFloatExternal(
       'blk_0_attn_norm',
+      'l0_ln1',
       [H],
       await gguf.readTensorFloat32('blk.0.attn_norm.weight')
     );
-    let currentNormed = nextName('l0_attn_in');
-    let currentResidual = embOut;
-    addNode(
-      'RMSNormalization',
-      '',
-      [embOut, l0AttnNormW],
-      [currentNormed],
-      ia('axis', -1),
-      fa('epsilon', eps)
-    );
+    let cpuNormed = nextCpuName('l0_attn_in');
+    let cpuResidual = cpuEmbOut;
+    addCpuNode('RMSNormalization', '', [cpuEmbOut, l0AttnNormW], [cpuNormed], ia('axis', -1), fa('epsilon', eps));
 
-    // Preload output_norm for last layer's fused SkipSimplifiedLayerNormalization
+    let gpuNormed = '';
+    let gpuResidual = gpuEmbOut;
+    if (emitGpuOnnx) {
+      gpuNormed = nextGpuName('l0_attn_in');
+      addGpuNode('RMSNormalization', '', [gpuEmbOut, l0AttnNormW], [gpuNormed], ia('axis', -1), fa('epsilon', eps));
+    }
+
+    // Preload output_norm for final layer's fused SkipSimplifiedLayerNormalization
     const outputNormW = await addFloatExternal(
       'output_norm_w',
+      'final_ln',
       [H],
       await gguf.readTensorFloat32('output_norm.weight')
     );
 
     let nextAttnNormW = l0AttnNormW;
 
-    // 5. Transformer layers
-    for (let l = 0; l < L; l++) {
-      const lp = `blk.${l}`;
-      const qkvPacked = await streamQ4MatrixToExternal(
-        writer,
-        gguf,
-        [`${lp}.attn_q.weight`, `${lp}.attn_k.weight`, `${lp}.attn_v.weight`],
-        H
-      );
-      const qkvQ4 = `l${l}_qkv_q4`;
-      const qkvScales = `l${l}_qkv_scales`;
-      initializers.push(
-        writer.makeExternalTensor(qkvQ4, [qDim + 2 * kvDim, nbH, 32], ONNX_UINT8, qkvPacked.qRef),
-        writer.makeExternalTensor(qkvScales, [qDim + 2 * kvDim, nbH], ONNX_FLOAT, qkvPacked.sRef)
-      );
-
+    const emitStandardAttentionAndMlpLayer = (
+      addNode: typeof addCpuNode,
+      nextName: typeof nextCpuName,
+      addConst: typeof addGpuInt64Const,
+      l: number,
+      normedIn: string,
+      residualIn: string,
+      qkvQ4: string,
+      qkvScales: string,
+      qkvBiasName: string | undefined,
+      qNormW: string,
+      kNormW: string,
+      woQ4: string,
+      woScales: string,
+      ffnNormW: string,
+      gateUpQ4: string,
+      gateUpScales: string,
+      inter: number,
+      downQ4: string,
+      downScales: string,
+      nextNormW: string
+    ) => {
       let qkvOut = nextName(`l${l}_qkv`);
       addNode(
         'MatMulNBits',
         'com.microsoft',
-        [currentNormed, qkvQ4, qkvScales],
+        [normedIn, qkvQ4, qkvScales],
         [qkvOut],
         ia('K', H),
         ia('N', qDim + 2 * kvDim),
@@ -502,117 +617,50 @@ export async function convertGgufToOnnx(
         ia('block_size', 64),
         ia('accuracy_level', 4)
       );
-
-      // Optional attention biases if present
-      if (
-        gguf.tensors.has(`${lp}.attn_q.bias`) &&
-        gguf.tensors.has(`${lp}.attn_k.bias`) &&
-        gguf.tensors.has(`${lp}.attn_v.bias`)
-      ) {
-        const bq = await gguf.readTensorFloat32(`${lp}.attn_q.bias`);
-        const bk = await gguf.readTensorFloat32(`${lp}.attn_k.bias`);
-        const bv = await gguf.readTensorFloat32(`${lp}.attn_v.bias`);
-        const bAll = new Float32Array(qDim + 2 * kvDim);
-        bAll.set(bq, 0);
-        bAll.set(bk, qDim);
-        bAll.set(bv, qDim + kvDim);
-        const bName = await addFloatExternal(`l${l}_qkv_bias`, [qDim + 2 * kvDim], bAll);
+      if (qkvBiasName) {
         const biased = nextName(`l${l}_qkv_b`);
-        addNode('Add', '', [qkvOut, bName], [biased]);
+        addNode('Add', '', [qkvOut, qkvBiasName], [biased]);
         qkvOut = biased;
       }
 
-      const qNormData = gguf.tensors.has(`${lp}.attn_q_norm.weight`)
-        ? await gguf.readTensorFloat32(`${lp}.attn_q_norm.weight`)
-        : new Float32Array(headDim).fill(1);
-      const kNormData = gguf.tensors.has(`${lp}.attn_k_norm.weight`)
-        ? await gguf.readTensorFloat32(`${lp}.attn_k_norm.weight`)
-        : new Float32Array(headDim).fill(1);
-      const qNormW = await addFloatExternal(`l${l}_q_norm_w`, [headDim], qNormData);
-      const kNormW = await addFloatExternal(`l${l}_k_norm_w`, [headDim], kNormData);
+      const qRaw = nextName(`l${l}_q_raw`);
+      const kRaw = nextName(`l${l}_k_raw`);
+      const vRaw = nextName(`l${l}_v_raw`);
+      const axisNeg1 = addConst(nextName('axis'), [1], [-1]);
+      addNode('Slice', '', [qkvOut, addConst(nextName('s0'), [1], [0]), addConst(nextName('e0'), [1], [qDim]), axisNeg1], [qRaw]);
+      addNode('Slice', '', [qkvOut, addConst(nextName('s1'), [1], [qDim]), addConst(nextName('e1'), [1], [qDim + kvDim]), axisNeg1], [kRaw]);
+      addNode('Slice', '', [qkvOut, addConst(nextName('s2'), [1], [qDim + kvDim]), addConst(nextName('e2'), [1], [qDim + 2 * kvDim]), axisNeg1], [vRaw]);
 
-      let qReady: string;
-      let kReady: string;
-      let vReady: string;
+      const qRot = nextName(`l${l}_q_rot`);
+      const kRot = nextName(`l${l}_k_rot`);
+      addNode('RotaryEmbedding', 'com.microsoft', [qRaw, 'pos_ids', cosName, sinName], [qRot], ia('interleaved', 0), ia('num_heads', qHeads));
+      addNode('RotaryEmbedding', 'com.microsoft', [kRaw, 'pos_ids', cosName, sinName], [kRot], ia('interleaved', 0), ia('num_heads', kvHeads));
 
-      if (customOps) {
-        qReady = nextName(`l${l}_q_rope_norm`);
-        kReady = nextName(`l${l}_k_rope_norm`);
-        vReady = nextName(`l${l}_v`);
-        addNode(
-          'HunyuanRoPEQKNorm',
-          'com.mtran',
-          [qkvOut, 'pos_ids', cosName, sinName, qNormW, kNormW],
-          [qReady, kReady, vReady],
-          ia('num_q_heads', qHeads),
-          ia('num_kv_heads', kvHeads),
-          ia('head_dim', headDim),
-          fa('eps', eps)
-        );
-      } else {
-        // Pure ORT fallback: Slice Q/K/V -> RotaryEmbedding (NeoX interleaved=0) -> Reshape+RMSNormalization
-        const qRaw = nextName(`l${l}_q_raw`);
-        const kRaw = nextName(`l${l}_k_raw`);
-        const vRaw = nextName(`l${l}_v_raw`);
-        const axisNeg1 = addInt64Const(nextName('axis'), [1], [-1]);
-        addNode('Slice', '', [qkvOut, addInt64Const(nextName('s0'), [1], [0]), addInt64Const(nextName('e0'), [1], [qDim]), axisNeg1], [qRaw]);
-        addNode('Slice', '', [qkvOut, addInt64Const(nextName('s1'), [1], [qDim]), addInt64Const(nextName('e1'), [1], [qDim + kvDim]), axisNeg1], [kRaw]);
-        addNode('Slice', '', [qkvOut, addInt64Const(nextName('s2'), [1], [qDim + kvDim]), addInt64Const(nextName('e2'), [1], [qDim + 2 * kvDim]), axisNeg1], [vRaw]);
+      const q4d = nextName(`l${l}_q_4d`);
+      const qNorm4d = nextName(`l${l}_q_norm4d`);
+      const qReady = nextName(`l${l}_q_norm`);
+      addNode('Reshape', '', [qRot, addConst(nextName('sh_q4'), [4], [0, 0, qHeads, headDim])], [q4d]);
+      addNode('RMSNormalization', '', [q4d, qNormW], [qNorm4d], ia('axis', -1), fa('epsilon', eps));
+      addNode('Reshape', '', [qNorm4d, addConst(nextName('sh_q3'), [3], [0, 0, qDim])], [qReady]);
 
-        const qRot = nextName(`l${l}_q_rot`);
-        const kRot = nextName(`l${l}_k_rot`);
-        addNode(
-          'RotaryEmbedding',
-          'com.microsoft',
-          [qRaw, 'pos_ids', cosName, sinName],
-          [qRot],
-          ia('interleaved', 0),
-          ia('num_heads', qHeads)
-        );
-        addNode(
-          'RotaryEmbedding',
-          'com.microsoft',
-          [kRaw, 'pos_ids', cosName, sinName],
-          [kRot],
-          ia('interleaved', 0),
-          ia('num_heads', kvHeads)
-        );
-
-        const q4d = nextName(`l${l}_q_4d`);
-        const qNorm4d = nextName(`l${l}_q_norm4d`);
-        qReady = nextName(`l${l}_q_norm`);
-        addNode('Reshape', '', [qRot, addInt64Const(nextName('sh_q4'), [4], [0, 0, qHeads, headDim])], [q4d]);
-        addNode('RMSNormalization', '', [q4d, qNormW], [qNorm4d], ia('axis', -1), fa('epsilon', eps));
-        addNode('Reshape', '', [qNorm4d, addInt64Const(nextName('sh_q3'), [3], [0, 0, qDim])], [qReady]);
-
-        const k4d = nextName(`l${l}_k_4d`);
-        const kNorm4d = nextName(`l${l}_k_norm4d`);
-        kReady = nextName(`l${l}_k_norm`);
-        addNode('Reshape', '', [kRot, addInt64Const(nextName('sh_k4'), [4], [0, 0, kvHeads, headDim])], [k4d]);
-        addNode('RMSNormalization', '', [k4d, kNormW], [kNorm4d], ia('axis', -1), fa('epsilon', eps));
-        addNode('Reshape', '', [kNorm4d, addInt64Const(nextName('sh_k3'), [3], [0, 0, kvDim])], [kReady]);
-        vReady = vRaw;
-      }
+      const k4d = nextName(`l${l}_k_4d`);
+      const kNorm4d = nextName(`l${l}_k_norm4d`);
+      const kReady = nextName(`l${l}_k_norm`);
+      addNode('Reshape', '', [kRot, addConst(nextName('sh_k4'), [4], [0, 0, kvHeads, headDim])], [k4d]);
+      addNode('RMSNormalization', '', [k4d, kNormW], [kNorm4d], ia('axis', -1), fa('epsilon', eps));
+      addNode('Reshape', '', [kNorm4d, addConst(nextName('sh_k3'), [3], [0, 0, kvDim])], [kReady]);
 
       const attnCtx = nextName(`l${l}_attn_ctx`);
       addNode(
         'GroupQueryAttention',
         'com.microsoft',
-        [qReady, kReady, vReady, `past_key_${l}`, `past_value_${l}`, 'seqlens_k', 'total_seqlen'],
+        [qReady, kReady, vRaw, `past_key_${l}`, `past_value_${l}`, 'seqlens_k', 'total_seqlen'],
         [attnCtx, `present_key_${l}`, `present_value_${l}`],
         ia('do_rotary', 0),
         ia('num_heads', qHeads),
         ia('kv_num_heads', kvHeads)
       );
 
-      const woPacked = await streamQ4MatrixToExternal(writer, gguf, [`${lp}.attn_output.weight`], qDim);
-      const nbQ = Math.ceil(qDim / 64);
-      const woQ4 = `l${l}_wo_q4`;
-      const woScales = `l${l}_wo_scales`;
-      initializers.push(
-        writer.makeExternalTensor(woQ4, [H, nbQ, 32], ONNX_UINT8, woPacked.qRef),
-        writer.makeExternalTensor(woScales, [H, nbQ], ONNX_FLOAT, woPacked.sRef)
-      );
       const attnOut = nextName(`l${l}_attn_out`);
       addNode(
         'MatMulNBits',
@@ -626,22 +674,115 @@ export async function convertGgufToOnnx(
         ia('accuracy_level', 4)
       );
 
+      const ffnIn = nextName(`l${l}_ffn_in`);
+      const ffnResidual = nextName(`l${l}_ffn_res`);
+      addNode('SkipSimplifiedLayerNormalization', 'com.microsoft', [residualIn, attnOut, ffnNormW], [ffnIn, '', '', ffnResidual], fa('epsilon', eps));
+
+      const gateUpOut = nextName(`l${l}_gate_up`);
+      addNode(
+        'MatMulNBits',
+        'com.microsoft',
+        [ffnIn, gateUpQ4, gateUpScales],
+        [gateUpOut],
+        ia('K', H),
+        ia('N', 2 * inter),
+        ia('bits', 4),
+        ia('block_size', 64),
+        ia('accuracy_level', 4)
+      );
+
+      const mlpAxisNeg1 = addConst(nextName('axis'), [1], [-1]);
+      const gatePart = nextName(`l${l}_gate`);
+      const upPart = nextName(`l${l}_up`);
+      const sigGate = nextName(`l${l}_sig`);
+      const siluGate = nextName(`l${l}_silu`);
+      const swigluOut = nextName(`l${l}_swiglu`);
+      addNode('Slice', '', [gateUpOut, addConst(nextName('gs'), [1], [0]), addConst(nextName('ge'), [1], [inter]), mlpAxisNeg1], [gatePart]);
+      addNode('Slice', '', [gateUpOut, addConst(nextName('us'), [1], [inter]), addConst(nextName('ue'), [1], [2 * inter]), mlpAxisNeg1], [upPart]);
+      addNode('Sigmoid', '', [gatePart], [sigGate]);
+      addNode('Mul', '', [gatePart, sigGate], [siluGate]);
+      addNode('Mul', '', [siluGate, upPart], [swigluOut]);
+
+      const denseOut = nextName(`l${l}_dense_out`);
+      addNode(
+        'MatMulNBits',
+        'com.microsoft',
+        [swigluOut, downQ4, downScales],
+        [denseOut],
+        ia('K', inter),
+        ia('N', H),
+        ia('bits', 4),
+        ia('block_size', 64),
+        ia('accuracy_level', 4)
+      );
+
+      const outNormed = nextName(`l${l}_out_normed`);
+      const outResidual = nextName(`l${l}_out_res`);
+      addNode('SkipSimplifiedLayerNormalization', 'com.microsoft', [ffnResidual, denseOut, nextNormW], [outNormed, '', '', outResidual], fa('epsilon', eps));
+      return { outNormed, outResidual };
+    };
+
+    // 5. Transformer layers
+    for (let l = 0; l < L; l++) {
+      const lp = `blk.${l}`;
+      const qkvPacked = await streamQ4MatrixToExternal(
+        writer,
+        gguf,
+        [`${lp}.attn_q.weight`, `${lp}.attn_k.weight`, `${lp}.attn_v.weight`],
+        H
+      );
+      const qkvQ4 = `l${l}_qkv_q4`;
+      const qkvScales = `l${l}_qkv_scales`;
+      sharedInitializers.push(
+        writer.makeExternalTensor(qkvQ4, [qDim + 2 * kvDim, nbH, 32], ONNX_UINT8, qkvPacked.qRef),
+        writer.makeExternalTensor(qkvScales, [qDim + 2 * kvDim, nbH], ONNX_FLOAT, qkvPacked.sRef)
+      );
+      recordManifest(qkvQ4, [qDim + 2 * kvDim, nbH, 32], 'uint8', qkvPacked.qRef);
+      recordManifest(qkvScales, [qDim + 2 * kvDim, nbH], 'float32', qkvPacked.sRef);
+
+      let qkvBiasName: string | undefined;
+      if (
+        gguf.tensors.has(`${lp}.attn_q.bias`) &&
+        gguf.tensors.has(`${lp}.attn_k.bias`) &&
+        gguf.tensors.has(`${lp}.attn_v.bias`)
+      ) {
+        const bq = await gguf.readTensorFloat32(`${lp}.attn_q.bias`);
+        const bk = await gguf.readTensorFloat32(`${lp}.attn_k.bias`);
+        const bv = await gguf.readTensorFloat32(`${lp}.attn_v.bias`);
+        const bAll = new Float32Array(qDim + 2 * kvDim);
+        bAll.set(bq, 0);
+        bAll.set(bk, qDim);
+        bAll.set(bv, qDim + kvDim);
+        qkvBiasName = await addFloatExternal(`l${l}_qkv_bias`, `l${l}_qkv_bias`, [qDim + 2 * kvDim], bAll);
+      }
+
+      const qNormData = gguf.tensors.has(`${lp}.attn_q_norm.weight`)
+        ? await gguf.readTensorFloat32(`${lp}.attn_q_norm.weight`)
+        : new Float32Array(headDim).fill(1);
+      const kNormData = gguf.tensors.has(`${lp}.attn_k_norm.weight`)
+        ? await gguf.readTensorFloat32(`${lp}.attn_k_norm.weight`)
+        : new Float32Array(headDim).fill(1);
+      const qNormW = await addFloatExternal(`l${l}_q_norm_w`, `l${l}_qn`, [headDim], qNormData);
+      const kNormW = await addFloatExternal(`l${l}_k_norm_w`, `l${l}_kn`, [headDim], kNormData);
+
+      const woPacked = await streamQ4MatrixToExternal(writer, gguf, [`${lp}.attn_output.weight`], qDim);
+      const nbQ = Math.ceil(qDim / 64);
+      const woQ4 = `l${l}_wo_q4`;
+      const woScales = `l${l}_wo_scales`;
+      sharedInitializers.push(
+        writer.makeExternalTensor(woQ4, [H, nbQ, 32], ONNX_UINT8, woPacked.qRef),
+        writer.makeExternalTensor(woScales, [H, nbQ], ONNX_FLOAT, woPacked.sRef)
+      );
+      recordManifest(`l${l}_o_q4`, [H, nbQ, 32], 'uint8', woPacked.qRef);
+      recordManifest(`l${l}_o_scales`, [H, nbQ], 'float32', woPacked.sRef);
+
       const ffnNormW = await addFloatExternal(
         `l${l}_ffn_norm_w`,
+        `l${l}_ln2`,
         [H],
         await gguf.readTensorFloat32(`${lp}.ffn_norm.weight`)
       );
-      const ffnIn = nextName(`l${l}_ffn_in`);
-      const ffnResidual = nextName(`l${l}_ffn_res`);
-      addNode(
-        'SkipSimplifiedLayerNormalization',
-        'com.microsoft',
-        [currentResidual, attnOut, ffnNormW],
-        [ffnIn, '', '', ffnResidual],
-        fa('epsilon', eps)
-      );
 
-      // MLP (dense or shared expert + routed MoE)
       const isMoeLayer =
         config.arch === 'hunyuan-moe' &&
         l >= config.firstMoeLayer &&
@@ -660,127 +801,236 @@ export async function convertGgufToOnnx(
       const gateUpPacked = await streamQ4MatrixToExternal(writer, gguf, [gateTensor, upTensor], H);
       const gateUpQ4 = `l${l}_gate_up_q4`;
       const gateUpScales = `l${l}_gate_up_scales`;
-      initializers.push(
+      sharedInitializers.push(
         writer.makeExternalTensor(gateUpQ4, [2 * inter, nbH, 32], ONNX_UINT8, gateUpPacked.qRef),
         writer.makeExternalTensor(gateUpScales, [2 * inter, nbH], ONNX_FLOAT, gateUpPacked.sRef)
       );
-      const gateUpOut = nextName(`l${l}_gate_up`);
-      addNode(
-        'MatMulNBits',
-        'com.microsoft',
-        [ffnIn, gateUpQ4, gateUpScales],
-        [gateUpOut],
-        ia('K', H),
-        ia('N', 2 * inter),
-        ia('bits', 4),
-        ia('block_size', 64),
-        ia('accuracy_level', 4)
-      );
-
-      let swigluOut: string;
-      if (customOps) {
-        swigluOut = nextName(`l${l}_swiglu`);
-        addNode('SwiGLU', 'com.mtran', [gateUpOut], [swigluOut]);
-      } else {
-        const axisNeg1 = addInt64Const(nextName('axis'), [1], [-1]);
-        const gatePart = nextName(`l${l}_gate`);
-        const upPart = nextName(`l${l}_up`);
-        const sigGate = nextName(`l${l}_sig`);
-        const siluGate = nextName(`l${l}_silu`);
-        swigluOut = nextName(`l${l}_swiglu`);
-        addNode('Slice', '', [gateUpOut, addInt64Const(nextName('gs'), [1], [0]), addInt64Const(nextName('ge'), [1], [inter]), axisNeg1], [gatePart]);
-        addNode('Slice', '', [gateUpOut, addInt64Const(nextName('us'), [1], [inter]), addInt64Const(nextName('ue'), [1], [2 * inter]), axisNeg1], [upPart]);
-        addNode('Sigmoid', '', [gatePart], [sigGate]);
-        addNode('Mul', '', [gatePart, sigGate], [siluGate]);
-        addNode('Mul', '', [siluGate, upPart], [swigluOut]);
-      }
+      recordManifest(`l${l}_gu_q4`, [2 * inter, nbH, 32], 'uint8', gateUpPacked.qRef);
+      recordManifest(`l${l}_gu_scales`, [2 * inter, nbH], 'float32', gateUpPacked.sRef);
 
       const downPacked = await streamQ4MatrixToExternal(writer, gguf, [downTensor], inter);
       const downQ4 = `l${l}_down_q4`;
       const downScales = `l${l}_down_scales`;
-      initializers.push(
+      sharedInitializers.push(
         writer.makeExternalTensor(downQ4, [H, nbInter, 32], ONNX_UINT8, downPacked.qRef),
         writer.makeExternalTensor(downScales, [H, nbInter], ONNX_FLOAT, downPacked.sRef)
       );
-      const denseOut = nextName(`l${l}_dense_out`);
-      addNode(
-        'MatMulNBits',
-        'com.microsoft',
-        [swigluOut, downQ4, downScales],
-        [denseOut],
-        ia('K', inter),
-        ia('N', H),
-        ia('bits', 4),
-        ia('block_size', 64),
-        ia('accuracy_level', 4)
-      );
-
-      let mlpOut = denseOut;
-      if (isMoeLayer) {
-        hasExperts = true;
-        const routerW = await addFloatExternal(
-          `l${l}_router_w`,
-          [config.numExperts, H],
-          await gguf.readTensorFloat32(`${lp}.ffn_gate_inp.weight`)
-        );
-        const biasName = gguf.tensors.has(`${lp}.ffn_gate_inp.bias`)
-          ? `${lp}.ffn_gate_inp.bias`
-          : gguf.tensors.has(`${lp}.exp_probs_b.bias`)
-            ? `${lp}.exp_probs_b.bias`
-            : undefined;
-        const biasData = biasName
-          ? await gguf.readTensorFloat32(biasName)
-          : new Float32Array(config.numExperts);
-        const routerBias = await addFloatExternal(`l${l}_router_bias`, [config.numExperts], biasData);
-        const moeOut = nextName(`l${l}_moe_out`);
-        addNode(
-          'MmapMoE',
-          'com.mtran',
-          [ffnIn, routerW, routerBias],
-          [moeOut],
-          ia('layer_idx', l),
-          ia('top_k', config.numExpertsPerTok),
-          fa('route_scale', config.routerScalingFactor),
-          sa('experts_path', options.expertsPath ? path.basename(options.expertsPath) : 'experts.mtran.bin')
-        );
-        mlpOut = nextName(`l${l}_mlp_sum`);
-        addNode('Add', '', [denseOut, moeOut], [mlpOut]);
-      }
+      recordManifest(`l${l}_d_q4`, [H, nbInter, 32], 'uint8', downPacked.qRef);
+      recordManifest(`l${l}_d_scales`, [H, nbInter], 'float32', downPacked.sRef);
 
       if (l < L - 1) {
         nextAttnNormW = await addFloatExternal(
           `blk_${l + 1}_attn_norm`,
+          `l${l + 1}_ln1`,
           [H],
           await gguf.readTensorFloat32(`blk.${l + 1}.attn_norm.weight`)
         );
       }
       const nextNormW = l < L - 1 ? nextAttnNormW : outputNormW;
-      currentNormed = nextName(`l${l}_out_normed`);
-      currentResidual = nextName(`l${l}_out_res`);
-      addNode(
-        'SkipSimplifiedLayerNormalization',
-        'com.microsoft',
-        [ffnResidual, mlpOut, nextNormW],
-        [currentNormed, '', '', currentResidual],
-        fa('epsilon', eps)
-      );
+
+      if (customOps) {
+        let qkvOut = nextCpuName(`l${l}_qkv`);
+        addCpuNode(
+          'MatMulNBits',
+          'com.microsoft',
+          [cpuNormed, qkvQ4, qkvScales],
+          [qkvOut],
+          ia('K', H),
+          ia('N', qDim + 2 * kvDim),
+          ia('bits', 4),
+          ia('block_size', 64),
+          ia('accuracy_level', 4)
+        );
+        if (qkvBiasName) {
+          const biased = nextCpuName(`l${l}_qkv_b`);
+          addCpuNode('Add', '', [qkvOut, qkvBiasName], [biased]);
+          qkvOut = biased;
+        }
+        const qReady = nextCpuName(`l${l}_q_rope_norm`);
+        const kReady = nextCpuName(`l${l}_k_rope_norm`);
+        const vReady = nextCpuName(`l${l}_v`);
+        addCpuNode(
+          'HunyuanRoPEQKNorm',
+          'com.mtran',
+          [qkvOut, 'pos_ids', cosName, sinName, qNormW, kNormW],
+          [qReady, kReady, vReady],
+          ia('num_q_heads', qHeads),
+          ia('num_kv_heads', kvHeads),
+          ia('head_dim', headDim),
+          fa('eps', eps)
+        );
+        const attnCtx = nextCpuName(`l${l}_attn_ctx`);
+        addCpuNode(
+          'GroupQueryAttention',
+          'com.microsoft',
+          [qReady, kReady, vReady, `past_key_${l}`, `past_value_${l}`, 'seqlens_k', 'total_seqlen'],
+          [attnCtx, `present_key_${l}`, `present_value_${l}`],
+          ia('do_rotary', 0),
+          ia('num_heads', qHeads),
+          ia('kv_num_heads', kvHeads)
+        );
+        const attnOut = nextCpuName(`l${l}_attn_out`);
+        addCpuNode(
+          'MatMulNBits',
+          'com.microsoft',
+          [attnCtx, woQ4, woScales],
+          [attnOut],
+          ia('K', qDim),
+          ia('N', H),
+          ia('bits', 4),
+          ia('block_size', 64),
+          ia('accuracy_level', 4)
+        );
+        const ffnIn = nextCpuName(`l${l}_ffn_in`);
+        const ffnResidual = nextCpuName(`l${l}_ffn_res`);
+        addCpuNode(
+          'SkipSimplifiedLayerNormalization',
+          'com.microsoft',
+          [cpuResidual, attnOut, ffnNormW],
+          [ffnIn, '', '', ffnResidual],
+          fa('epsilon', eps)
+        );
+        const gateUpOut = nextCpuName(`l${l}_gate_up`);
+        addCpuNode(
+          'MatMulNBits',
+          'com.microsoft',
+          [ffnIn, gateUpQ4, gateUpScales],
+          [gateUpOut],
+          ia('K', H),
+          ia('N', 2 * inter),
+          ia('bits', 4),
+          ia('block_size', 64),
+          ia('accuracy_level', 4)
+        );
+        const swigluOut = nextCpuName(`l${l}_swiglu`);
+        addCpuNode('SwiGLU', 'com.mtran', [gateUpOut], [swigluOut]);
+        const denseOut = nextCpuName(`l${l}_dense_out`);
+        addCpuNode(
+          'MatMulNBits',
+          'com.microsoft',
+          [swigluOut, downQ4, downScales],
+          [denseOut],
+          ia('K', inter),
+          ia('N', H),
+          ia('bits', 4),
+          ia('block_size', 64),
+          ia('accuracy_level', 4)
+        );
+
+        let mlpOut = denseOut;
+        if (isMoeLayer) {
+          hasExperts = true;
+          const routerW = await addFloatExternal(
+            `l${l}_router_w`,
+            `l${l}_router_w`,
+            [config.numExperts, H],
+            await gguf.readTensorFloat32(`${lp}.ffn_gate_inp.weight`)
+          );
+          const biasName = gguf.tensors.has(`${lp}.ffn_gate_inp.bias`)
+            ? `${lp}.ffn_gate_inp.bias`
+            : gguf.tensors.has(`${lp}.exp_probs_b.bias`)
+              ? `${lp}.exp_probs_b.bias`
+              : undefined;
+          const biasData = biasName
+            ? await gguf.readTensorFloat32(biasName)
+            : new Float32Array(config.numExperts);
+          const routerBias = await addFloatExternal(`l${l}_router_bias`, `l${l}_router_bias`, [config.numExperts], biasData);
+          const moeOut = nextCpuName(`l${l}_moe_out`);
+          addCpuNode(
+            'MmapMoE',
+            'com.mtran',
+            [ffnIn, routerW, routerBias],
+            [moeOut],
+            ia('layer_idx', l),
+            ia('top_k', config.numExpertsPerTok),
+            fa('route_scale', config.routerScalingFactor),
+            sa('experts_path', options.expertsPath ? path.basename(options.expertsPath) : 'experts.mtran.bin')
+          );
+          mlpOut = nextCpuName(`l${l}_mlp_sum`);
+          addCpuNode('Add', '', [denseOut, moeOut], [mlpOut]);
+        }
+        cpuNormed = nextCpuName(`l${l}_out_normed`);
+        cpuResidual = nextCpuName(`l${l}_out_res`);
+        addCpuNode(
+          'SkipSimplifiedLayerNormalization',
+          'com.microsoft',
+          [ffnResidual, mlpOut, nextNormW],
+          [cpuNormed, '', '', cpuResidual],
+          fa('epsilon', eps)
+        );
+      } else {
+        const res = emitStandardAttentionAndMlpLayer(
+          addCpuNode,
+          nextCpuName,
+          (name, dims, vals) => {
+            cpuOnlyInitializers.push({ name, dims, dataType: ONNX_INT64, int64Data: vals });
+            return name;
+          },
+          l,
+          cpuNormed,
+          cpuResidual,
+          qkvQ4,
+          qkvScales,
+          qkvBiasName,
+          qNormW,
+          kNormW,
+          woQ4,
+          woScales,
+          ffnNormW,
+          gateUpQ4,
+          gateUpScales,
+          inter,
+          downQ4,
+          downScales,
+          nextNormW
+        );
+        cpuNormed = res.outNormed;
+        cpuResidual = res.outResidual;
+      }
+
+      if (emitGpuOnnx) {
+        const res = emitStandardAttentionAndMlpLayer(
+          addGpuNode,
+          nextGpuName,
+          addGpuInt64Const,
+          l,
+          gpuNormed,
+          gpuResidual,
+          qkvQ4,
+          qkvScales,
+          qkvBiasName,
+          qNormW,
+          kNormW,
+          woQ4,
+          woScales,
+          ffnNormW,
+          gateUpQ4,
+          gateUpScales,
+          inter,
+          downQ4,
+          downScales,
+          nextNormW
+        );
+        gpuNormed = res.outNormed;
+        gpuResidual = res.outResidual;
+      }
     }
 
     // 6. Final LM Head + ArgMax
     if (customOps) {
-      addNode(
+      addCpuNode(
         'ShortlistLmHeadQ4',
         'com.mtran',
-        [currentNormed, lmHeadQ4Name, lmHeadScalesName, 'shortlist_ids', 'penalized_ids', 'input_ids'],
+        [cpuNormed, cpuLmHeadQ4Name, cpuLmHeadScalesName, 'shortlist_ids', 'penalized_ids', 'input_ids'],
         ['next_tokens'],
         fa('repetition_penalty', repPenalty)
       );
     } else {
-      const logits = nextName('logits');
-      addNode(
+      const logits = nextCpuName('logits');
+      addCpuNode(
         'MatMulNBits',
         'com.microsoft',
-        [currentNormed, lmHeadQ4Name, lmHeadScalesName],
+        [cpuNormed, cpuLmHeadQ4Name, cpuLmHeadScalesName],
         [logits],
         ia('K', H),
         ia('N', V),
@@ -788,7 +1038,23 @@ export async function convertGgufToOnnx(
         ia('block_size', 64),
         ia('accuracy_level', 4)
       );
-      addNode('ArgMax', '', [logits], ['next_tokens'], ia('axis', -1), ia('keepdims', 0));
+      addCpuNode('ArgMax', '', [logits], ['next_tokens'], ia('axis', -1), ia('keepdims', 0));
+    }
+
+    if (emitGpuOnnx) {
+      const gpuLogits = nextGpuName('logits');
+      addGpuNode(
+        'MatMulNBits',
+        'com.microsoft',
+        [gpuNormed, gpuLmHeadQ4Name, gpuLmHeadScalesName],
+        [gpuLogits],
+        ia('K', H),
+        ia('N', V),
+        ia('bits', 4),
+        ia('block_size', 64),
+        ia('accuracy_level', 4)
+      );
+      addGpuNode('ArgMax', '', [gpuLogits], ['next_tokens'], ia('axis', -1), ia('keepdims', 0));
     }
 
     if (hasExperts) {
@@ -799,54 +1065,54 @@ export async function convertGgufToOnnx(
       await writeMoeExpertsBinary(options.expertsPath, gguf, config, expertBits);
     }
 
-    const inputs: OnnxValueInfoProto[] = [
+    const baseInputs: OnnxValueInfoProto[] = [
       valueInfo('input_ids', ONNX_INT64, ['B', 'S']),
       valueInfo('pos_ids', ONNX_INT64, ['B', 'S']),
       valueInfo('seqlens_k', ONNX_INT32, ['B']),
       valueInfo('total_seqlen', ONNX_INT32, [1]),
+    ];
+    const cpuInputs: OnnxValueInfoProto[] = [
+      ...baseInputs,
       valueInfo('shortlist_ids', ONNX_INT32, ['N_short']),
       valueInfo('penalized_ids', ONNX_INT32, ['N_pen']),
     ];
+    const gpuInputs: OnnxValueInfoProto[] = [...baseInputs];
     const outputs: OnnxValueInfoProto[] = [valueInfo('next_tokens', ONNX_INT64, ['B', 'S'])];
 
     for (let l = 0; l < L; l++) {
-      inputs.push(
-        valueInfo(`past_key_${l}`, ONNX_FLOAT, ['B', kvHeads, 'max_seq', headDim]),
-        valueInfo(`past_value_${l}`, ONNX_FLOAT, ['B', kvHeads, 'max_seq', headDim])
-      );
+      const pk = valueInfo(`past_key_${l}`, ONNX_FLOAT, ['B', kvHeads, 'max_seq', headDim]);
+      const pv = valueInfo(`past_value_${l}`, ONNX_FLOAT, ['B', kvHeads, 'max_seq', headDim]);
+      cpuInputs.push(pk, pv);
+      gpuInputs.push(pk, pv);
       outputs.push(
         valueInfo(`present_key_${l}`, ONNX_FLOAT, ['B', kvHeads, 'max_seq', headDim]),
         valueInfo(`present_value_${l}`, ONNX_FLOAT, ['B', kvHeads, 'max_seq', headDim])
       );
     }
 
-    const opsetImport = [
-      { domain: '', version: 23 },
-      { domain: 'com.microsoft', version: 1 },
-      ...(customOps ? [{ domain: 'com.mtran', version: 1 }] : []),
-    ];
+    const onnxBytes = encodeModelProto(
+      `hy_mt3_${config.modelType}`,
+      cpuNodes,
+      [...sharedInitializers, ...cpuOnlyInitializers],
+      cpuInputs,
+      outputs,
+      customOps
+    );
 
-    const model = {
-      irVersion: 10,
-      producerName: 'mtranserver-hy-mt3',
-      opsetImport,
-      graph: {
-        name: `hy_mt3_${config.modelType}`,
-        node: nodes,
-        initializer: initializers,
-        input: inputs,
-        output: outputs,
-      },
-    };
+    const gpuOnnxBytes = emitGpuOnnx
+      ? encodeModelProto(
+          `hy_mt3_${config.modelType}_gpu`,
+          gpuNodes,
+          [...sharedInitializers, ...gpuOnlyInitializers],
+          gpuInputs,
+          outputs,
+          false
+        )
+      : undefined;
 
-    const verifyErr = modelType.verify(model);
-    if (verifyErr) {
-      throw new Error(`Invalid Hy-MT3 ONNX protobuf: ${verifyErr}`);
-    }
-    const onnxBytes = modelType.encode(modelType.create(model)).finish();
     const externalDataBytes = await writer.close();
 
-    return { config, onnxBytes, externalDataBytes, hasExperts };
+    return { config, onnxBytes, gpuOnnxBytes, externalDataBytes, hasExperts, tensors: tensorManifest };
   } catch (error) {
     await writer.close().catch(() => {});
     throw error;

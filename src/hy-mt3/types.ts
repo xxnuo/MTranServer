@@ -2,6 +2,12 @@ export type HyMt3Arch = 'hunyuan-dense' | 'hunyuan-moe';
 
 export type HyMt3ModelType = 'hunyuan_v1_dense' | 'hy_v3';
 
+export type HyMt3DeviceMode = 'auto' | 'cpu' | 'gpu' | 'cuda' | 'metal' | 'webgpu' | 'dml';
+
+export type HyMt3Provider = 'cuda' | 'metal' | 'webgpu' | 'dml' | 'cpu';
+
+export type HyMt3RuntimeKind = 'native-cuda' | 'native-metal' | 'ort-gpu' | 'native-llm' | 'ort-cpu';
+
 export type HyMt3ScriptFamily =
   | 'zh'
   | 'latn'
@@ -43,10 +49,10 @@ export interface HyMt3LanguageEntry {
 
 export interface HyMt3ModelSpec {
   variant: string;
+  packageDirName: string;
   repoId?: string;
-  filename?: string;
-  localPath?: string;
-  cacheKey: string;
+  ggufFilename?: string;
+  localDir?: string;
   recommendedRepetitionPenalty: number;
   defaultExpertBits: 2 | 4;
 }
@@ -79,6 +85,32 @@ export interface HyMt3ArchitectureConfig {
   routerScalingFactor: number;
   numSharedExperts: number;
   chatTemplate?: string;
+  recommendedRepetitionPenalty?: number;
+}
+
+export interface HyMt3TensorManifestEntry {
+  offset: number;
+  length: number;
+  dims: number[];
+  dtype: 'uint8' | 'float32' | 'float16';
+}
+
+export interface HyMt3ManifestFileEntry {
+  name: string;
+  size: number;
+  sha256: string;
+}
+
+export interface HyMt3PackageManifest {
+  schema: 1;
+  identity: string;
+  variant: string;
+  arch: HyMt3Arch;
+  config: HyMt3ArchitectureConfig;
+  customOps: boolean;
+  hasGpuOnnx: boolean;
+  files: HyMt3ManifestFileEntry[];
+  tensors: Record<string, HyMt3TensorManifestEntry>;
 }
 
 export const enum GgmlType {
@@ -152,8 +184,8 @@ export interface GgufMetadata {
 }
 
 export interface HyMt3RuntimeInfo {
-  provider: 'cpu';
-  runtime: 'native-llm' | 'ort-cpu';
+  provider: HyMt3Provider;
+  runtime: HyMt3RuntimeKind;
   cpuThreads: number;
   variant: string;
   modelType: HyMt3ModelType;
@@ -162,6 +194,7 @@ export interface HyMt3RuntimeInfo {
   customOps: boolean;
   numLayers: number;
   vocabSize: number;
+  deviceName?: string;
 }
 
 export type HyMt3DraftProvider = (
@@ -180,21 +213,24 @@ export interface PrepareHyMt3ModelOptions {
   offline?: boolean;
   force?: boolean;
   customOps?: boolean;
-  expertBits?: 2 | 4;
+  url?: string;
+  device?: HyMt3DeviceMode;
 }
 
 export interface PreparedHyMt3Model {
   directory: string;
   identity: string;
   variant: string;
-  ggufPath: string;
+  modelPath: string;
   onnxPath: string;
+  gpuOnnxPath?: string;
   externalDataPath: string;
   expertsPath?: string;
   tokenizerPath: string;
-  configPath: string;
+  manifestPath: string;
   customOps: boolean;
   config: HyMt3ArchitectureConfig;
+  manifest: HyMt3PackageManifest;
 }
 
 export interface GetSharedHyMt3EngineOptions {
@@ -205,6 +241,8 @@ export interface GetSharedHyMt3EngineOptions {
   intraOpThreads?: number;
   useLutGemm?: boolean;
   customOps?: boolean;
+  device?: HyMt3DeviceMode;
+  url?: string;
   draftProvider?: HyMt3DraftProvider;
 }
 
