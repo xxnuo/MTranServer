@@ -24,6 +24,12 @@ export type HyMt3DraftProvider = (
   text: string
 ) => Promise<string | undefined> | string | undefined;
 
+export type HyMt3DraftBatchProvider = (
+  fromLang: string,
+  toLang: string,
+  texts: string[]
+) => Promise<(string | undefined)[]>;
+
 export interface HyMt3ServiceEngine {
   readonly identity: string;
   readonly backend: HyMt3RuntimeInfo;
@@ -73,6 +79,7 @@ export interface HyMt3SharedEngineOptions {
   device?: HyMt3Device;
   url?: string;
   draftProvider?: HyMt3DraftProvider;
+  draftBatchProvider?: HyMt3DraftBatchProvider;
 }
 
 export interface HyMt3Adapter {

@@ -100,6 +100,11 @@ function hasLocalManifestSync(manifestPath: string): boolean {
   return exists;
 }
 
+function hasLocalBergamotManifest(modelDir: string, fromLang: string, toLang: string): boolean {
+  if (!fromLang || !toLang || fromLang === toLang) return false;
+  return hasLocalManifestSync(path.join(modelDir, `${fromLang}_${toLang}`, 'manifest.json'));
+}
+
 async function hyMt3DraftProvider(
   fromLang: string,
   toLang: string,
@@ -107,8 +112,7 @@ async function hyMt3DraftProvider(
 ): Promise<string | undefined> {
   if (!text || fromLang === toLang) return undefined;
   const config = getConfig();
-  const manifestPath = path.join(config.modelDir, `${fromLang}_${toLang}`, 'manifest.json');
-  if (!hasLocalManifestSync(manifestPath)) return undefined;
+  if (!hasLocalBergamotManifest(config.modelDir, fromLang, toLang)) return undefined;
   try {
     const engine = await getOrCreateSingleEngine(fromLang, toLang, text, true);
     const draft = await engine.translateAsync(text, { html: false });
@@ -116,6 +120,30 @@ async function hyMt3DraftProvider(
   } catch (error) {
     logger.debug(`Hy-MT3 Bergamot draft skipped for ${fromLang} -> ${toLang}: ${error}`);
     return undefined;
+  }
+}
+
+export async function getHyMt3DraftBatch(
+  fromLang: string,
+  toLang: string,
+  texts: string[]
+): Promise<(string | undefined)[]> {
+  if (texts.length === 0) return [];
+  const fallback = () => new Array<string | undefined>(texts.length).fill(undefined);
+  if (fromLang === toLang) return fallback();
+  const sampleText = texts.find(t => t.length > 0);
+  if (!sampleText) return fallback();
+
+  const config = getConfig();
+  if (!hasLocalBergamotManifest(config.modelDir, fromLang, toLang)) return fallback();
+
+  try {
+    const localEngine = await getOrCreateSingleEngine(fromLang, toLang, sampleText, true);
+    const drafts = await runEngineBatch(localEngine, texts, false);
+    return texts.map((text, idx) => (text && drafts[idx] ? drafts[idx] : undefined));
+  } catch (error) {
+    logger.debug(`Hy-MT3 Bergamot batch draft skipped for ${fromLang} -> ${toLang}: ${error}`);
+    return fallback();
   }
 }
 
@@ -128,6 +156,7 @@ function ensureHyMt3Engine(config: Config = getConfig()): Promise<HyMt3ServiceEn
     device: getEffectiveHyMt3Device(config.hyMt3Device),
     url: config.hyMt3Url || undefined,
     draftProvider: hyMt3DraftProvider,
+    draftBatchProvider: getHyMt3DraftBatch,
   });
 }
 

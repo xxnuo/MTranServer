@@ -99,6 +99,15 @@ test('hyMt3, hyMt3MemLimit, hyMt3Device, and hyMt3Url parse CLI flags, env vars,
     configure({}, {}, ['--hy-mt3=30b']);
     expect(getConfig().hyMt3).toBe('30b');
 
+    configure({}, {}, ['--hy-mt3=30b-a3b']);
+    expect(getConfig().hyMt3).toBe('30b-a3b');
+
+    configure({}, {}, ['--hy-mt3=30b-q4']);
+    expect(getConfig().hyMt3).toBe('30b-q4');
+
+    configure({}, { hyMt3: '30b-a3b' }, []);
+    expect(getConfig().hyMt3).toBe('30b-a3b');
+
     configure({}, {}, ['--hy-mt3', '  30b-q4  ']);
     expect(getConfig().hyMt3).toBe('30b-q4');
 
@@ -297,6 +306,20 @@ test('--download handles --hy-mt3 --download, --download hy-mt3*, and regular Be
       await runDownloadCommand(
         records,
         async (to, from) => { bergamotDownloads.push({ to, from }); },
+        ['node', 'mtran', '--hy-mt3=30b-a3b', '--download']
+      )
+    ).toBe(0);
+    expect(
+      await runDownloadCommand(
+        records,
+        async (to, from) => { bergamotDownloads.push({ to, from }); },
+        ['node', 'mtran', '--download', 'hy-mt3-30b-q4']
+      )
+    ).toBe(0);
+    expect(
+      await runDownloadCommand(
+        records,
+        async (to, from) => { bergamotDownloads.push({ to, from }); },
         ['node', 'mtran', '--hy-mt3', '--download', 'en_zh']
       )
     ).toBe(0);
@@ -305,6 +328,8 @@ test('--download handles --hy-mt3 --download, --download hy-mt3*, and regular Be
       { spec: '1.8b', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
       { spec: '1.8b', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
       { spec: '30b', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
+      { spec: '30b-a3b', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
+      { spec: '30b-q4', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
     ]);
     process.env.MT_CPU_ONLY = 'true';
     expect(
@@ -314,7 +339,7 @@ test('--download handles --hy-mt3 --download, --download hy-mt3*, and regular Be
         ['node', 'mtran', '--download', 'hy-mt3-7b']
       )
     ).toBe(0);
-    expect(prepared[3]).toEqual({
+    expect(prepared[5]).toEqual({
       spec: '7b',
       modelDir: tempRoot,
       offline: true,
@@ -406,6 +431,7 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
     const actualRecords = await import('./src/models/records.ts');
     const bergamotPrepareCalls = [];
     const bergamotTranslateCalls = [];
+    const bergamotBatchCalls = [];
     mock.module('./src/core/engine.ts', () => ({
       TranslationEngine: class {
         identity = '';
@@ -426,7 +452,11 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
           return 'bergamot-draft:' + this.from + '->' + this.to + ':' + text;
         }
         async translateBatchAsync(texts, opts) {
-          return Promise.all(texts.map(t => this.translateAsync(t, opts)));
+          bergamotBatchCalls.push({ from: this.from, to: this.to, texts: [...texts], html: opts?.html });
+          if (this.from === 'en' && this.to === 'de') {
+            throw new Error('simulated local bergamot batch failure');
+          }
+          return texts.map(t => (t ? 'bergamot-draft:' + this.from + '->' + this.to + ':' + t : ''));
         }
         async destroy() {}
       },
@@ -453,8 +483,10 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
     const hySingleCalls = [];
     const hyBatchCalls = [];
     const draftResults = [];
+    const batchDraftResults = [];
     const seenEngineOptions = [];
     let currentDraftProvider;
+    let currentDraftBatchProvider;
     let cleanupCount = 0;
     let activeRuntime = null;
     let sharedEngine = null;
@@ -466,6 +498,7 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       },
       async getSharedHyMt3Engine(opts) {
         currentDraftProvider = opts?.draftProvider;
+        currentDraftBatchProvider = opts?.draftBatchProvider;
         const spec = String(opts?.spec || getConfig().hyMt3 || '1.8b');
         const device = String(opts?.device || getConfig().hyMt3Device || 'auto');
         seenEngineOptions.push({ spec, device, url: opts?.url });
@@ -478,11 +511,11 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
           runtime: device === 'cuda' ? 'native-cuda' : 'native-llm',
           cpuThreads: 8,
           variant: spec,
-          modelType: 'hunyuan-dense',
+          modelType: spec.startsWith('30b') ? 'hy_v3' : 'hunyuan_v1_dense',
           modelPath: path.join(root, 'hy-mt3-' + spec + '.onnx'),
           memLimitMb: opts?.memLimitMb ?? 0,
           customOps: true,
-          numLayers: 24,
+          numLayers: spec.startsWith('30b') ? 48 : 24,
           vocabSize: 128000,
           device,
         };
@@ -499,6 +532,10 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
             return '[hy:' + spec + ':' + fromLang + '->' + toLang + ':' + (options?.html ? 'html:' : '') + text + ']';
           },
           async translateBatchAsync(fromLang, toLang, texts, options) {
+            const drafts = currentDraftBatchProvider
+              ? await currentDraftBatchProvider(fromLang, toLang, texts)
+              : undefined;
+            batchDraftResults.push({ fromLang, toLang, texts: [...texts], drafts });
             hyBatchCalls.push({ spec, device, fromLang, toLang, texts: [...texts], html: Boolean(options?.html) });
             return texts.map(t => '[hy:' + spec + ':' + fromLang + '->' + toLang + ':' + t + ']');
           },
@@ -681,6 +718,83 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       assert.equal(d3, '[hy:7b:fr->de:Bonjour dedup]');
       assert.equal(hySingleCalls.length, beforeDedupCalls + 2);
       assert.equal(hySingleCalls.at(-1).device, 'webgpu');
+
+      // 30b, 30b-a3b, and 30b-q4 service flow + cache isolation + /translate/batch + draftBatchProvider
+      for (const variant of ['30b', '30b-a3b', '30b-q4']) {
+        const applyVariantRes = await fetch(base + '/ui/api/settings/apply', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ server: { hyMt3: variant, hyMt3Device: 'cuda' } }),
+        });
+        assert.equal(applyVariantRes.status, 200);
+        const applyVariantJson = await applyVariantRes.json();
+        assert.equal(applyVariantJson.config.server.hyMt3, variant);
+
+        const single30b = await fetch(base + '/translate', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ from: 'en', to: 'zh-CN', text: 'MoE single' }),
+        });
+        assert.equal(single30b.status, 200);
+        assert.deepEqual(await single30b.json(), { result: '[hy:' + variant + ':en->zh-Hans:MoE single]' });
+      }
+
+      // Batch routing: all cache misses (deduplicated) go in ONE translateBatchAsync call + batched Bergamot drafts
+      const beforeBatchCount = hyBatchCalls.length;
+      const beforeBergamotBatchCount = bergamotBatchCalls.length;
+      const batchZhRes = await fetch(base + '/translate/batch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          from: 'en',
+          to: 'zh-CN',
+          texts: ['MoE single', 'Batch alpha, 1', 'MoE single', 'Batch beta, 2'],
+        }),
+      });
+      assert.equal(batchZhRes.status, 200);
+      assert.deepEqual(await batchZhRes.json(), {
+        results: [
+          '[hy:30b-q4:en->zh-Hans:MoE single]',
+          '[hy:30b-q4:en->zh-Hans:Batch alpha， 1]',
+          '[hy:30b-q4:en->zh-Hans:MoE single]',
+          '[hy:30b-q4:en->zh-Hans:Batch beta， 2]',
+        ],
+      });
+      assert.equal(hyBatchCalls.length, beforeBatchCount + 1);
+      assert.deepEqual(hyBatchCalls.at(-1).texts, ['Batch alpha, 1', 'Batch beta, 2']);
+      assert.deepEqual(batchDraftResults.at(-1).drafts, [
+        'bergamot-draft:en->zh-Hans:Batch alpha, 1',
+        'bergamot-draft:en->zh-Hans:Batch beta, 2',
+      ]);
+      assert.equal(bergamotBatchCalls.length, beforeBergamotBatchCount + 1);
+      assert.deepEqual(bergamotBatchCalls.at(-1), {
+        from: 'en',
+        to: 'zh-Hans',
+        texts: ['Batch alpha, 1', 'Batch beta, 2'],
+        html: false,
+      });
+
+      // getHyMt3DraftBatch direct edge cases: empty array, same-lang, empty items, missing manifest, failure fallback
+      assert.deepEqual(await service.getHyMt3DraftBatch('en', 'zh-Hans', []), []);
+      assert.deepEqual(await service.getHyMt3DraftBatch('en', 'en', ['One', 'Two']), [undefined, undefined]);
+      assert.deepEqual(await service.getHyMt3DraftBatch('ja', 'fr', ['One', 'Two']), [undefined, undefined]);
+      assert.deepEqual(await service.getHyMt3DraftBatch('en', 'zh-Hans', ['', '']), [undefined, undefined]);
+      assert.deepEqual(await service.getHyMt3DraftBatch('en', 'zh-Hans', ['', 'Draft item']), [
+        undefined,
+        'bergamot-draft:en->zh-Hans:Draft item',
+      ]);
+      assert.deepEqual(await service.getHyMt3DraftBatch('en', 'de', ['Fail A', 'Fail B']), [undefined, undefined]);
+
+      // translateLongText splits and dispatches via translateSegmentBatch in ONE hyEngine.translateBatchAsync call
+      setConfig({ maxSentenceLength: 20 });
+      const beforeLongBatch = hyBatchCalls.length;
+      const longResult = await service.translateWithPivot('auto', 'zh-Hans', 'First sentence. Second sentence. Third sentence.', false);
+      assert.equal(
+        longResult,
+        '[hy:30b-q4:en->zh-Hans:First sentence. ][hy:30b-q4:en->zh-Hans:Second sentence. ][hy:30b-q4:en->zh-Hans:Third sentence.]'
+      );
+      assert.equal(hyBatchCalls.length, beforeLongBatch + 1);
+      assert.equal(hyBatchCalls.at(-1).texts.length, 3);
     } finally {
       await stop();
       assert.equal(cleanupCount, 1);
