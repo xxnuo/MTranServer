@@ -3,7 +3,26 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 
-test('Python benchmark_common helpers work and benchmark CLIs compile and validate args', async () => {
+function findPythonRunner(): string[] | null {
+  const candidates: string[][] = [];
+  if (Bun.which('uv')) candidates.push(['uv', 'run', 'python']);
+  if (Bun.which('python3')) candidates.push(['python3']);
+  if (Bun.which('python')) candidates.push(['python']);
+
+  for (const cmd of candidates) {
+    const probe = Bun.spawnSync([...cmd, '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    if (probe.exitCode === 0) return cmd;
+  }
+  return null;
+}
+
+const python = findPythonRunner();
+
+test.if(python !== null)('Python benchmark_common helpers work and benchmark CLIs compile and validate args', async () => {
+  if (!python) return;
   mkdirSync('.tmp', { recursive: true });
   const root = mkdtempSync(path.resolve('.tmp/py-bench-test-'));
   const server = createServer((req, res) => {
@@ -17,7 +36,7 @@ test('Python benchmark_common helpers work and benchmark CLIs compile and valida
     writeFileSync(sampleFile, 'abc');
 
     const pyTest = `
-import json, pathlib, sys
+import pathlib, sys
 sys.path.insert(0, ${JSON.stringify(path.resolve('scripts'))})
 import benchmark_common as bc
 
@@ -34,7 +53,7 @@ summary = bc.summarize_engine_rounds([
 assert summary == [{"engine": "fast", "group": "SHORT_EN", "concurrency": 1, "mean_latency_ms": 25.0, "requests_per_second": 20.0, "requests_total": 6}]
 print("OK")
 `;
-    const proc = Bun.spawn(['uv', 'run', 'python', '-c', pyTest], { stdout: 'pipe', stderr: 'pipe' });
+    const proc = Bun.spawn([...python, '-c', pyTest], { stdout: 'pipe', stderr: 'pipe' });
     const [out, err, exit] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -49,7 +68,7 @@ print("OK")
       'scripts/benchmark-ssru.py',
       'scripts/benchmark-native.py',
     ]) {
-      const compile = Bun.spawn(['uv', 'run', 'python', '-m', 'py_compile', script], { stderr: 'pipe' });
+      const compile = Bun.spawn([...python, '-m', 'py_compile', script], { stderr: 'pipe' });
       const compileErr = await new Response(compile.stderr).text();
       expect(await compile.exited, compileErr).toBe(0);
     }
@@ -59,7 +78,7 @@ print("OK")
       'scripts/benchmark-ssru.py',
       'scripts/benchmark-native.py',
     ]) {
-      const help = Bun.spawn(['uv', 'run', 'python', script, '--help'], { stdout: 'pipe', stderr: 'pipe' });
+      const help = Bun.spawn([...python, script, '--help'], { stdout: 'pipe', stderr: 'pipe' });
       const [helpOut, helpErr, helpExit] = await Promise.all([
         new Response(help.stdout).text(),
         new Response(help.stderr).text(),

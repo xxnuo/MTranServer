@@ -173,7 +173,12 @@ def build_linguaspark_arg_parser(description: str, *, with_corpus: bool) -> argp
             type=pathlib.Path,
             default=pathlib.Path("docs/benchmarks/fast-corpus.json"),
         )
-    parser.add_argument("--cpus", default=",".join(map(str, sorted(os.sched_getaffinity(0)))))
+    default_cpus = (
+        ",".join(map(str, sorted(os.sched_getaffinity(0))))
+        if hasattr(os, "sched_getaffinity")
+        else ""
+    )
+    parser.add_argument("--cpus", default=default_cpus)
     return parser
 
 
@@ -250,10 +255,12 @@ def run_linguaspark_suite(
     extra_report_fields: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Run rotated 3-round HTTP benchmarks for MTranServer engines vs LinguaSpark."""
+    if not hasattr(os, "sched_getaffinity"):
+        raise RuntimeError("Linux os.sched_getaffinity is required")
     work = args.work_dir.resolve()
     assert work.is_relative_to(root / ".tmp") and not work.exists(), "Use a new directory inside .tmp"
     assert not args.output.exists(), "Output already exists"
-    cpus = [int(x) for x in args.cpus.split(",")]
+    cpus = [int(x) for x in args.cpus.split(",") if x]
     assert cpus and set(cpus).issubset(os.sched_getaffinity(0)), "Unavailable CPUs"
     assert set(cpus) == set(range(os.cpu_count() or 0)), (
         "Use all host CPUs: ORT automatic threads can override narrower affinity masks"
