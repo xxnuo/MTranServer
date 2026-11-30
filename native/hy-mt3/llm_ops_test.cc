@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -290,7 +291,10 @@ void testMmapMoe(std::uint32_t bits) {
     for (std::size_t i = 0; i < H * nb_i; ++i) ds[i] = 0.05f + std::abs(fdist(rng)) * 0.1f;
   }
 
-  std::filesystem::path tmp_dir = std::filesystem::path("/home/xxnuo/projects/MTranServer/.tmp");
+  const char* env_tmp = std::getenv("MTRAN_TMP_DIR");
+  std::filesystem::path tmp_dir = (env_tmp && *env_tmp)
+      ? std::filesystem::path(env_tmp)
+      : (std::filesystem::exists("../../.git") ? std::filesystem::path("../../.tmp") : std::filesystem::path(".tmp"));
   std::filesystem::create_directories(tmp_dir);
   std::filesystem::path bin_path = tmp_dir / ("test_moe_q" + std::to_string(bits) + ".mtran.bin");
   {

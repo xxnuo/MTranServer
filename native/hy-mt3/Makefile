@@ -2,7 +2,7 @@ CXX ?= c++
 CPPFLAGS ?=
 CXXFLAGS ?= -O2 -g
 TEST_FLAGS = -std=c++20 -Wall -Wextra -Werror -Wpedantic -ffp-contract=off -pthread
-OUTPUT = /home/xxnuo/projects/MTranServer/.tmp/hy-mt3-test
+OUTPUT ?= ../../.tmp/hy-mt3-test
 
 UNAME_M := $(shell uname -m)
 

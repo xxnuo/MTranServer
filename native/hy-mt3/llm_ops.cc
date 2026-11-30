@@ -724,7 +724,7 @@ void shortlistLmHeadQ4(
     float score = -std::numeric_limits<float>::infinity();
     std::size_t idx = std::numeric_limits<std::size_t>::max();
   };
-  constexpr std::size_t kTopRefine = 16;
+  constexpr std::size_t kTopRefine = 64;
   constexpr std::size_t kVocabChunk = 256;
   const std::size_t num_chunks = (count + kVocabChunk - 1) / kVocabChunk;
 

@@ -41,6 +41,7 @@ struct StepParams {
   int has_shortlist;
   float eps;
   float rep_penalty;
+  int argmax_chunks;
 };
 
 kernel void gather_emb_q4(
@@ -148,7 +149,84 @@ kernel void skip_rmsnorm(
   }
 }
 
-kernel void q4_matmul_tile4(
+inline float dot_u4_shared_x_bf(uint4 packed, threadgroup const float* sx_swiz) {
+  float bsum = 0.0f;
+  const uint words[4] = {packed.x, packed.y, packed.z, packed.w};
+  for (int w = 0; w < 4; ++w) {
+    const uint p = words[w];
+    threadgroup const float* s = sx_swiz + w * 8;
+    bsum += float(int((p) & 0x0Fu) - 8) * s[0];
+    bsum += float(int((p >> 4) & 0x0Fu) - 8) * s[1];
+    bsum += float(int((p >> 8) & 0x0Fu) - 8) * s[2];
+    bsum += float(int((p >> 12) & 0x0Fu) - 8) * s[3];
+    bsum += float(int((p >> 16) & 0x0Fu) - 8) * s[4];
+    bsum += float(int((p >> 20) & 0x0Fu) - 8) * s[5];
+    bsum += float(int((p >> 24) & 0x0Fu) - 8) * s[6];
+    bsum += float(int((p >> 28) & 0x0Fu) - 8) * s[7];
+  }
+  return bsum;
+}
+
+kernel void q4_gemv_shared_x(
+    device const float* x [[buffer(0)]],
+    device const uint* w_q4 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    constant StepParams& p [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int row = int(tg_id) * 8 + int(simd_id);
+  threadgroup float sx[2112];
+
+  const int nb = p.K >> 6;
+  const int total_words = nb << 3;
+  const bool valid_row = (row < p.N);
+  device const uint* row_q = valid_row ? (w_q4 + ulong(row) * ulong(total_words)) : nullptr;
+  device const float* row_s = valid_row ? (w_scales + ulong(row) * ulong(nb)) : nullptr;
+
+  float acc = 0.0f;
+  for (int k0 = 0; k0 < p.K; k0 += 2048) {
+    const int chunk = min(2048, p.K - k0);
+    const int chunk_f4 = chunk >> 2;
+    device const float4* xf4 = reinterpret_cast<device const float4*>(x + k0);
+    for (int i = int(tid); i < chunk_f4; i += int(tg_size)) {
+      const float4 fv = xf4[i];
+      const int kk = i << 2;
+      const int sidx = kk + (kk >> 5);
+      sx[sidx] = fv.x;
+      sx[sidx + 1] = fv.y;
+      sx[sidx + 2] = fv.z;
+      sx[sidx + 3] = fv.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_row) {
+      const int u4_base = k0 >> 5;
+      const int blk_base = k0 >> 6;
+      const int chunk_u4 = chunk >> 5;
+      for (int idx = int(lane); idx < chunk_u4; idx += 32) {
+        const int uoff = (u4_base + idx) << 2;
+        const uint4 packed = uint4(row_q[uoff], row_q[uoff + 1], row_q[uoff + 2], row_q[uoff + 3]);
+        const float sc = row_s[blk_base + (idx >> 1)];
+        acc += dot_u4_shared_x_bf(packed, sx + (idx << 5) + idx) * sc;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (valid_row) {
+    acc = simd_sum(acc);
+    if (lane == 0) {
+      out[row] = acc + (p.has_bias ? bias[row] : 0.0f);
+    }
+  }
+}
+
+kernel void q4_gemm_tiled_s8(
     device const float* x [[buffer(0)]],
     device const uint* w_q4 [[buffer(1)]],
     device const float* w_scales [[buffer(2)]],
@@ -156,63 +234,164 @@ kernel void q4_matmul_tile4(
     constant StepParams& p [[buffer(4)]],
     device float* out [[buffer(5)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const int row = int(tg_id.x) * 4 + int(simd_id);
-  const int s0 = int(tg_id.y) * 4;
-  if (row >= p.N || s0 >= p.S) return;
-  const int s_count = min(4, p.S - s0);
+  const int row = int(tg_id.x) * 8 + int(simd_id);
+  const int s0 = int(tg_id.y) * 8;
+  const int tile_s = min(8, p.S - s0);
+  if (tile_s <= 0) return;
+
+  threadgroup float sx[8][264];
 
   const int nb = p.K >> 6;
   const int total_words = nb << 3;
-  device const uint* row_q = w_q4 + ulong(row) * ulong(total_words);
-  device const float* row_s = w_scales + ulong(row) * ulong(nb);
+  const bool valid_row = (row < p.N);
+  device const uint* row_q = valid_row ? (w_q4 + ulong(row) * ulong(total_words)) : nullptr;
+  device const float* row_s = valid_row ? (w_scales + ulong(row) * ulong(nb)) : nullptr;
 
-  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-  for (int w = int(lane); w < total_words; w += 32) {
-    const uint packed = row_q[w];
-    const int blk = w >> 3;
-    const int col = (blk << 6) + ((w & 7) << 3);
-    const float sc = row_s[blk];
-    float qf[8];
-    for (int j = 0; j < 8; ++j) {
-      qf[j] = float(int((packed >> (4 * j)) & 0x0Fu) - 8) * sc;
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k0 = 0; k0 < p.K; k0 += 256) {
+    const int chunk = min(256, p.K - k0);
+    const int chunk_f4 = chunk >> 2;
+    const int total_f4 = tile_s * chunk_f4;
+    for (int idx = int(tid); idx < total_f4; idx += 256) {
+      const int ts = (chunk_f4 == 64) ? (idx >> 6) : (idx / chunk_f4);
+      const int k4 = (chunk_f4 == 64) ? (idx & 63) : (idx % chunk_f4);
+      const float4 fv = *reinterpret_cast<device const float4*>(x + ulong(s0 + ts) * ulong(p.K) + ulong(k0 + (k4 << 2)));
+      const int kk = k4 << 2;
+      const int sidx = kk + (kk >> 5);
+      sx[ts][sidx] = fv.x;
+      sx[ts][sidx + 1] = fv.y;
+      sx[ts][sidx + 2] = fv.z;
+      sx[ts][sidx + 3] = fv.w;
     }
-    if (s_count >= 1) {
-      device const float* xk = x + ulong(s0) * ulong(p.K) + ulong(col);
-      float ps = 0.0f;
-      for (int j = 0; j < 8; ++j) ps += qf[j] * xk[j];
-      acc0 += ps;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_row) {
+      const int chunk_w = chunk >> 3;
+      const int w_base = k0 >> 3;
+      const int blk_base = k0 >> 6;
+      for (int w = int(lane); w < chunk_w; w += 32) {
+        const uint packed = row_q[w_base + w];
+        const float sc = row_s[blk_base + (w >> 3)];
+        const int kk = w << 3;
+        const int sidx = kk + (kk >> 5);
+        float qf[8];
+        for (int j = 0; j < 8; ++j) {
+          qf[j] = float(int((packed >> (4 * j)) & 0x0Fu) - 8) * sc;
+        }
+        for (int ts = 0; ts < tile_s; ++ts) {
+          threadgroup const float* rsx = sx[ts] + sidx;
+          float ps = 0.0f;
+          for (int j = 0; j < 8; ++j) ps += qf[j] * rsx[j];
+          acc[ts] += ps;
+        }
+      }
     }
-    if (s_count >= 2) {
-      device const float* xk = x + ulong(s0 + 1) * ulong(p.K) + ulong(col);
-      float ps = 0.0f;
-      for (int j = 0; j < 8; ++j) ps += qf[j] * xk[j];
-      acc1 += ps;
-    }
-    if (s_count >= 3) {
-      device const float* xk = x + ulong(s0 + 2) * ulong(p.K) + ulong(col);
-      float ps = 0.0f;
-      for (int j = 0; j < 8; ++j) ps += qf[j] * xk[j];
-      acc2 += ps;
-    }
-    if (s_count >= 4) {
-      device const float* xk = x + ulong(s0 + 3) * ulong(p.K) + ulong(col);
-      float ps = 0.0f;
-      for (int j = 0; j < 8; ++j) ps += qf[j] * xk[j];
-      acc3 += ps;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (valid_row) {
+    const float bval = p.has_bias ? bias[row] : 0.0f;
+    for (int ts = 0; ts < tile_s; ++ts) {
+      const float v = simd_sum(acc[ts]);
+      if (lane == 0) {
+        out[ulong(s0 + ts) * ulong(p.N) + ulong(row)] = v + bval;
+      }
     }
   }
-  const float bval = p.has_bias ? bias[row] : 0.0f;
-  acc0 = simd_sum(acc0);
-  if (s_count >= 2) acc1 = simd_sum(acc1);
-  if (s_count >= 3) acc2 = simd_sum(acc2);
-  if (s_count >= 4) acc3 = simd_sum(acc3);
-  if (lane == 0) {
-    out[ulong(s0) * ulong(p.N) + ulong(row)] = acc0 + bval;
-    if (s_count >= 2) out[ulong(s0 + 1) * ulong(p.N) + ulong(row)] = acc1 + bval;
-    if (s_count >= 3) out[ulong(s0 + 2) * ulong(p.N) + ulong(row)] = acc2 + bval;
-    if (s_count >= 4) out[ulong(s0 + 3) * ulong(p.N) + ulong(row)] = acc3 + bval;
+}
+
+kernel void q4_gemm_simd16x32(
+    device const float* x [[buffer(0)]],
+    device const uint* w_q4 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    constant StepParams& p [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  const int n0 = int(tg_id.x) * 32;
+  const int s0 = int(tg_id.y) * 16;
+  const int tile_s = min(16, p.S - s0);
+  if (tile_s <= 0 || n0 >= p.N) return;
+
+  threadgroup float sx[16][68];
+  threadgroup float sw[32][68];
+
+  const int nb = p.K >> 6;
+  const int total_words = nb << 3;
+  const int rn = int(tid) >> 2;
+  const int rq = int(tid) & 3;
+  const int row = n0 + rn;
+  const bool valid_row = (row < p.N);
+  device const uint* row_q = valid_row ? (w_q4 + ulong(row) * ulong(total_words)) : nullptr;
+  device const float* row_s = valid_row ? (w_scales + ulong(row) * ulong(nb)) : nullptr;
+
+  simdgroup_float8x8 mc0(0.0f);
+  simdgroup_float8x8 mc1(0.0f);
+
+  for (int blk = 0; blk < nb; ++blk) {
+    const int k0 = blk << 6;
+    for (int i = int(tid); i < 256; i += 128) {
+      const int ts = i >> 4;
+      const int kk = (i & 15) << 2;
+      float4 fv = float4(0.0f);
+      if (ts < tile_s) {
+        fv = *reinterpret_cast<device const float4*>(x + ulong(s0 + ts) * ulong(p.K) + ulong(k0 + kk));
+      }
+      sx[ts][kk] = fv.x;
+      sx[ts][kk + 1] = fv.y;
+      sx[ts][kk + 2] = fv.z;
+      sx[ts][kk + 3] = fv.w;
+    }
+
+    const int col_base = rq << 4;
+    if (valid_row) {
+      const float sc = row_s[blk];
+      const int woff = (blk << 3) + (rq << 1);
+      const uint p0 = row_q[woff];
+      const uint p1 = row_q[woff + 1];
+      for (int j = 0; j < 8; ++j) {
+        sw[rn][col_base + j] = float(int((p0 >> (4 * j)) & 0x0Fu) - 8) * sc;
+        sw[rn][col_base + 8 + j] = float(int((p1 >> (4 * j)) & 0x0Fu) - 8) * sc;
+      }
+    } else {
+      for (int j = 0; j < 16; ++j) sw[rn][col_base + j] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k_sub = 0; k_sub < 64; k_sub += 8) {
+      simdgroup_float8x8 ma0, mb;
+      simdgroup_load(ma0, &sx[0][k_sub], 68, ulong2(0, 0), false);
+      simdgroup_load(mb, &sw[simd_id * 8][k_sub], 68, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(mc0, ma0, mb, mc0);
+      if (tile_s > 8) {
+        simdgroup_float8x8 ma1;
+        simdgroup_load(ma1, &sx[8][k_sub], 68, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(mc1, ma1, mb, mc1);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(mc0, &sx[0][simd_id * 8], 68, ulong2(0, 0), false);
+  if (tile_s > 8) {
+    simdgroup_store(mc1, &sx[8][simd_id * 8], 68, ulong2(0, 0), false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int out_elems = tile_s * 32;
+  for (int idx = int(tid); idx < out_elems; idx += 128) {
+    const int ts = idx >> 5;
+    const int r = idx & 31;
+    const int out_row = n0 + r;
+    if (out_row < p.N) {
+      const float bval = p.has_bias ? bias[out_row] : 0.0f;
+      out[ulong(s0 + ts) * ulong(p.N) + ulong(out_row)] = sx[ts][r] + bval;
+    }
   }
 }
 
@@ -323,18 +502,81 @@ kernel void gqa_attention(
   const int qh = int(tg_id.x);
   const int s = int(tg_id.y);
   const int d = int(tid);
-  if (s >= p.S || qh >= p.num_q_heads || d >= p.head_dim) return;
+  if (s >= p.S || qh >= p.num_q_heads) return;
 
   const int group_size = p.num_q_heads / p.num_kv_heads;
   const int kvh = qh / group_size;
   const int q_dim = p.num_q_heads * p.head_dim;
   const float scale = rsqrt(float(p.head_dim));
-  const float q_val = q_in[ulong(s) * ulong(q_dim) + ulong(qh * p.head_dim + d)];
-
+  device const float* q_base = q_in + ulong(s) * ulong(q_dim) + ulong(qh * p.head_dim);
   device const float* kh_base = k_cache + ulong(kvh) * ulong(p.max_seq) * ulong(p.head_dim);
   device const float* vh_base = v_cache + ulong(kvh) * ulong(p.max_seq) * ulong(p.head_dim);
-
   const int valid_len = p.past_len + s + 1;
+
+  if (p.head_dim == 128) {
+    const int d0 = int(lane);
+    const int d1 = d0 + 32;
+    const int d2 = d0 + 64;
+    const int d3 = d0 + 96;
+    const float q0 = q_base[d0];
+    const float q1 = q_base[d1];
+    const float q2 = q_base[d2];
+    const float q3 = q_base[d3];
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (int t = int(simd_id); t < valid_len; t += 4) {
+      device const float* kt = kh_base + ulong(t) * 128ul;
+      const float dot = simd_sum(q0 * kt[d0] + q1 * kt[d1] + q2 * kt[d2] + q3 * kt[d3]);
+      const float score = dot * scale;
+      const float m_new = fmax(m, score);
+      const float alpha = exp(m - m_new);
+      const float beta = exp(score - m_new);
+      l = l * alpha + beta;
+      m = m_new;
+      device const float* vt = vh_base + ulong(t) * 128ul;
+      o0 = o0 * alpha + beta * vt[d0];
+      o1 = o1 * alpha + beta * vt[d1];
+      o2 = o2 * alpha + beta * vt[d2];
+      o3 = o3 * alpha + beta * vt[d3];
+    }
+
+    threadgroup float sm[4];
+    threadgroup float sl[4];
+    threadgroup float so[4][128];
+    if (lane == 0 && simd_id < 4) {
+      sm[simd_id] = m;
+      sl[simd_id] = l;
+    }
+    if (simd_id < 4) {
+      so[simd_id][d0] = o0;
+      so[simd_id][d1] = o1;
+      so[simd_id][d2] = o2;
+      so[simd_id][d3] = o3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0) {
+      const float gm = fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3]));
+      const float ws0 = (sl[0] > 0.0f) ? exp(sm[0] - gm) : 0.0f;
+      const float ws1 = (sl[1] > 0.0f) ? exp(sm[1] - gm) : 0.0f;
+      const float ws2 = (sl[2] > 0.0f) ? exp(sm[2] - gm) : 0.0f;
+      const float ws3 = (sl[3] > 0.0f) ? exp(sm[3] - gm) : 0.0f;
+      const float gl = sl[0] * ws0 + sl[1] * ws1 + sl[2] * ws2 + sl[3] * ws3;
+      const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+      device float* dst = attn_out + ulong(s) * ulong(q_dim) + ulong(qh * 128);
+      dst[d0] = (so[0][d0] * ws0 + so[1][d0] * ws1 + so[2][d0] * ws2 + so[3][d0] * ws3) * inv_l;
+      dst[d1] = (so[0][d1] * ws0 + so[1][d1] * ws1 + so[2][d1] * ws2 + so[3][d1] * ws3) * inv_l;
+      dst[d2] = (so[0][d2] * ws0 + so[1][d2] * ws1 + so[2][d2] * ws2 + so[3][d2] * ws3) * inv_l;
+      dst[d3] = (so[0][d3] * ws0 + so[1][d3] * ws1 + so[2][d3] * ws2 + so[3][d3] * ws3) * inv_l;
+    }
+    return;
+  }
+
+  if (d >= p.head_dim) return;
+  const float q_val = q_base[d];
   float m = -1e30f;
   float l = 0.0f;
   float o_acc = 0.0f;
@@ -403,7 +645,80 @@ kernel void mark_pen_flags(
   if (tok >= 0 && tok < p.V) pen_flags[tok] = 1;
 }
 
-kernel void shortlist_lm_head_q4(
+kernel void shortlist_lm_head_q4_gemv(
+    device const float* hidden [[buffer(0)]],
+    device const uint* lm_q4 [[buffer(1)]],
+    device const float* lm_scales [[buffer(2)]],
+    device const int* shortlist_ids [[buffer(3)]],
+    device const uchar* pen_flags [[buffer(4)]],
+    device const int* step_inputs [[buffer(5)]],
+    constant StepParams& p [[buffer(6)]],
+    device float* logits [[buffer(7)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int k = int(tg_id) * 8 + int(simd_id);
+  threadgroup float sx[2112];
+
+  const bool valid_k = (k < p.count);
+  const int v = valid_k ? (p.has_shortlist ? shortlist_ids[k] : k) : 0;
+  const int nb = p.H >> 6;
+  const int total_words = nb << 3;
+  device const uint* row_q = valid_k ? (lm_q4 + ulong(v) * ulong(total_words)) : nullptr;
+  device const float* row_s = valid_k ? (lm_scales + ulong(v) * ulong(nb)) : nullptr;
+
+  float acc = 0.0f;
+  for (int k0 = 0; k0 < p.H; k0 += 2048) {
+    const int chunk = min(2048, p.H - k0);
+    const int chunk_f4 = chunk >> 2;
+    device const float4* xf4 = reinterpret_cast<device const float4*>(hidden + k0);
+    for (int i = int(tid); i < chunk_f4; i += int(tg_size)) {
+      const float4 fv = xf4[i];
+      const int kk = i << 2;
+      const int sidx = kk + (kk >> 5);
+      sx[sidx] = fv.x;
+      sx[sidx + 1] = fv.y;
+      sx[sidx + 2] = fv.z;
+      sx[sidx + 3] = fv.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_k) {
+      const int u4_base = k0 >> 5;
+      const int blk_base = k0 >> 6;
+      const int chunk_u4 = chunk >> 5;
+      for (int idx = int(lane); idx < chunk_u4; idx += 32) {
+        const int uoff = (u4_base + idx) << 2;
+        const uint4 packed = uint4(row_q[uoff], row_q[uoff + 1], row_q[uoff + 2], row_q[uoff + 3]);
+        const float sc = row_s[blk_base + (idx >> 1)];
+        acc += dot_u4_shared_x_bf(packed, sx + (idx << 5) + idx) * sc;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (valid_k) {
+    float val = simd_sum(acc);
+    if (lane == 0) {
+      if (p.rep_penalty != 1.0f) {
+        bool pen = (pen_flags[v] != 0);
+        if (!pen) {
+          for (int j = 0; j < p.S; ++j) {
+            if (step_inputs[j] == v) { pen = true; break; }
+          }
+        }
+        if (pen) {
+          val = (val > 0.0f) ? (val / p.rep_penalty) : (val * p.rep_penalty);
+        }
+      }
+      logits[k] = val;
+    }
+  }
+}
+
+kernel void shortlist_lm_head_q4_tiled(
     device const float* hidden [[buffer(0)]],
     device const uint* lm_q4 [[buffer(1)]],
     device const float* lm_scales [[buffer(2)]],
@@ -413,71 +728,102 @@ kernel void shortlist_lm_head_q4(
     constant StepParams& p [[buffer(6)]],
     device float* logits [[buffer(7)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const int k = int(tg_id.x) * 4 + int(simd_id);
-  const int s0 = int(tg_id.y) * 4;
-  if (k >= p.count || s0 >= p.S) return;
-  const int s_count = min(4, p.S - s0);
-  const int v = p.has_shortlist ? shortlist_ids[k] : k;
+  const int k = int(tg_id.x) * 8 + int(simd_id);
+  const int s0 = int(tg_id.y) * 8;
+  const int tile_s = min(8, p.S - s0);
+  if (tile_s <= 0) return;
 
+  threadgroup float sx[8][264];
+
+  const bool valid_k = (k < p.count);
+  const int v = valid_k ? (p.has_shortlist ? shortlist_ids[k] : k) : 0;
   const int nb = p.H >> 6;
   const int total_words = nb << 3;
-  device const uint* row_q = lm_q4 + ulong(v) * ulong(total_words);
-  device const float* row_s = lm_scales + ulong(v) * ulong(nb);
+  device const uint* row_q = valid_k ? (lm_q4 + ulong(v) * ulong(total_words)) : nullptr;
+  device const float* row_s = valid_k ? (lm_scales + ulong(v) * ulong(nb)) : nullptr;
 
-  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (int w = int(lane); w < total_words; w += 32) {
-    const uint packed = row_q[w];
-    const int blk = w >> 3;
-    const int col = (blk << 6) + ((w & 7) << 3);
-    const float sc = row_s[blk];
-    float qf[8];
-    for (int j = 0; j < 8; ++j) {
-      qf[j] = float(int((packed >> (4 * j)) & 0x0Fu) - 8) * sc;
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k0 = 0; k0 < p.H; k0 += 256) {
+    const int chunk = min(256, p.H - k0);
+    const int chunk_f4 = chunk >> 2;
+    const int total_f4 = tile_s * chunk_f4;
+    for (int idx = int(tid); idx < total_f4; idx += 256) {
+      const int ts = (chunk_f4 == 64) ? (idx >> 6) : (idx / chunk_f4);
+      const int k4 = (chunk_f4 == 64) ? (idx & 63) : (idx % chunk_f4);
+      const float4 fv = *reinterpret_cast<device const float4*>(hidden + ulong(s0 + ts) * ulong(p.H) + ulong(k0 + (k4 << 2)));
+      const int kk = k4 << 2;
+      const int sidx = kk + (kk >> 5);
+      sx[ts][sidx] = fv.x;
+      sx[ts][sidx + 1] = fv.y;
+      sx[ts][sidx + 2] = fv.z;
+      sx[ts][sidx + 3] = fv.w;
     }
-    for (int t = 0; t < s_count; ++t) {
-      device const float* xk = hidden + ulong(s0 + t) * ulong(p.H) + ulong(col);
-      float ps = 0.0f;
-      for (int j = 0; j < 8; ++j) ps += qf[j] * xk[j];
-      acc[t] += ps;
-    }
-  }
-  for (int t = 0; t < s_count; ++t) {
-    float val = simd_sum(acc[t]);
-    if (lane == 0) {
-      if (p.rep_penalty != 1.0f) {
-        bool pen = (pen_flags[v] != 0);
-        if (!pen) {
-          const int s_cur = s0 + t;
-          for (int j = 0; j <= s_cur; ++j) {
-            if (step_inputs[j] == v) { pen = true; break; }
-          }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_k) {
+      const int chunk_w = chunk >> 3;
+      const int w_base = k0 >> 3;
+      const int blk_base = k0 >> 6;
+      for (int w = int(lane); w < chunk_w; w += 32) {
+        const uint packed = row_q[w_base + w];
+        const float sc = row_s[blk_base + (w >> 3)];
+        const int kk = w << 3;
+        const int sidx = kk + (kk >> 5);
+        float qf[8];
+        for (int j = 0; j < 8; ++j) {
+          qf[j] = float(int((packed >> (4 * j)) & 0x0Fu) - 8) * sc;
         }
-        if (pen) val = (val > 0.0f) ? (val / p.rep_penalty) : (val * p.rep_penalty);
+        for (int ts = 0; ts < tile_s; ++ts) {
+          threadgroup const float* rsx = sx[ts] + sidx;
+          float ps = 0.0f;
+          for (int j = 0; j < 8; ++j) ps += qf[j] * rsx[j];
+          acc[ts] += ps;
+        }
       }
-      logits[ulong(s0 + t) * ulong(p.count) + ulong(k)] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (valid_k) {
+    const bool pen_base = (p.rep_penalty != 1.0f) && (pen_flags[v] != 0);
+    for (int ts = 0; ts < tile_s; ++ts) {
+      float val = simd_sum(acc[ts]);
+      if (lane == 0) {
+        if (p.rep_penalty != 1.0f) {
+          bool pen = pen_base;
+          if (!pen) {
+            const int s_cur = s0 + ts;
+            for (int j = 0; j <= s_cur; ++j) {
+              if (step_inputs[j] == v) { pen = true; break; }
+            }
+          }
+          if (pen) val = (val > 0.0f) ? (val / p.rep_penalty) : (val * p.rep_penalty);
+        }
+        logits[ulong(s0 + ts) * ulong(p.count) + ulong(k)] = val;
+      }
     }
   }
 }
 
-kernel void argmax_kernel(
+kernel void argmax_stage1(
     device const float* logits [[buffer(0)]],
-    device const int* shortlist_ids [[buffer(1)]],
-    constant StepParams& p [[buffer(2)]],
-    device int* out_tokens [[buffer(3)]],
-    uint tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  const int s = int(tg_id);
-  if (s >= p.S) return;
+    constant StepParams& p [[buffer(1)]],
+    device float* stage_vals [[buffer(2)]],
+    device int* stage_keys [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  const int chunk_id = int(tg_id.x);
+  const int s = int(tg_id.y);
+  if (s >= p.S || chunk_id >= p.argmax_chunks) return;
   device const float* ls = logits + ulong(s) * ulong(p.count);
 
   float best_v = -INFINITY;
   int best_k = INT_MAX;
-  for (int k = int(tid); k < p.count; k += int(tg_size)) {
+  const int stride = p.argmax_chunks * 256;
+  for (int k = chunk_id * 256 + int(tid); k < p.count; k += stride) {
     const float val = ls[k];
     if (val > best_v || (val == best_v && k < best_k)) {
       best_v = val;
@@ -490,10 +836,58 @@ kernel void argmax_kernel(
   s_keys[tid] = best_k;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      const float ov = s_vals[tid + stride];
-      const int ok = s_keys[tid + stride];
+  for (uint st = 128u; st > 0u; st >>= 1) {
+    if (tid < st) {
+      const float ov = s_vals[tid + st];
+      const int ok = s_keys[tid + st];
+      if (ov > s_vals[tid] || (ov == s_vals[tid] && ok < s_keys[tid])) {
+        s_vals[tid] = ov;
+        s_keys[tid] = ok;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0) {
+    const ulong out_off = ulong(s) * ulong(p.argmax_chunks) + ulong(chunk_id);
+    stage_vals[out_off] = s_vals[0];
+    stage_keys[out_off] = s_keys[0];
+  }
+}
+
+kernel void argmax_stage2(
+    device const float* stage_vals [[buffer(0)]],
+    device const int* stage_keys [[buffer(1)]],
+    device const int* shortlist_ids [[buffer(2)]],
+    constant StepParams& p [[buffer(3)]],
+    device int* out_tokens [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]) {
+  const int s = int(tg_id);
+  if (s >= p.S) return;
+  device const float* sv = stage_vals + ulong(s) * ulong(p.argmax_chunks);
+  device const int* sk = stage_keys + ulong(s) * ulong(p.argmax_chunks);
+
+  float best_v = (int(tid) < p.argmax_chunks) ? sv[tid] : -INFINITY;
+  int best_k = (int(tid) < p.argmax_chunks) ? sk[tid] : INT_MAX;
+  for (int i = int(tid) + int(tg_size); i < p.argmax_chunks; i += int(tg_size)) {
+    const float val = sv[i];
+    const int key = sk[i];
+    if (val > best_v || (val == best_v && key < best_k)) {
+      best_v = val;
+      best_k = key;
+    }
+  }
+  threadgroup float s_vals[128];
+  threadgroup int s_keys[128];
+  s_vals[tid] = best_v;
+  s_keys[tid] = best_k;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint st = tg_size >> 1; st > 0; st >>= 1) {
+    if (tid < st) {
+      const float ov = s_vals[tid + st];
+      const int ok = s_keys[tid + st];
       if (ov > s_vals[tid] || (ov == s_vals[tid] && ok < s_keys[tid])) {
         s_vals[tid] = ov;
         s_keys[tid] = ok;
@@ -524,6 +918,7 @@ struct StepParamsHost {
   int has_shortlist;
   float eps;
   float rep_penalty;
+  int argmax_chunks;
 };
 
 struct MetalLayerSlices {
@@ -575,14 +970,18 @@ class MetalLlmEngine {
     pso_gather_ = makePso("gather_emb_q4");
     pso_rmsnorm_ = makePso("rmsnorm");
     pso_skip_rmsnorm_ = makePso("skip_rmsnorm");
-    pso_q4_matmul_ = makePso("q4_matmul_tile4");
+    pso_q4_gemv_ = makePso("q4_gemv_shared_x");
+    pso_q4_gemm_ = makePso("q4_gemm_tiled_s8");
+    pso_q4_simd_ = makePso("q4_gemm_simd16x32");
     pso_rope_ = makePso("hunyuan_rope_qk_norm");
     pso_write_kv_ = makePso("write_kv_cache");
     pso_gqa_ = makePso("gqa_attention");
     pso_swiglu_ = makePso("swiglu_kernel");
     pso_mark_pen_ = makePso("mark_pen_flags");
-    pso_lm_head_ = makePso("shortlist_lm_head_q4");
-    pso_argmax_ = makePso("argmax_kernel");
+    pso_lm_head_gemv_ = makePso("shortlist_lm_head_q4_gemv");
+    pso_lm_head_tiled_ = makePso("shortlist_lm_head_q4_tiled");
+    pso_argmax_s1_ = makePso("argmax_stage1");
+    pso_argmax_s2_ = makePso("argmax_stage2");
 
     manifest_ = loadManifest(modelDir);
     cfg_ = manifest_.config;
@@ -732,7 +1131,7 @@ class MetalLlmEngine {
         pos_buf.resize(plen);
         for (int i = 0; i < plen; ++i) pos_buf[i] = i;
         next_buf.resize(plen);
-        forwardStep(eff_prefix.data(), pos_buf.data(), plen, 0, has_shortlist, count, req.repetitionPenalty, next_buf.data());
+        forwardStep(eff_prefix.data(), pos_buf.data(), plen, 0, has_shortlist, count, req.repetitionPenalty, next_buf.data(), 0);
         forward_calls++;
         past_len = plen;
 
@@ -766,7 +1165,7 @@ class MetalLlmEngine {
     pos_buf.resize(slen);
     for (int i = 0; i < slen; ++i) pos_buf[i] = past_len + i;
     next_buf.resize(slen);
-    forwardStep(eff_suffix.data(), pos_buf.data(), slen, past_len, has_shortlist, count, req.repetitionPenalty, next_buf.data());
+    forwardStep(eff_suffix.data(), pos_buf.data(), slen, past_len, has_shortlist, count, req.repetitionPenalty, next_buf.data(), 1);
     forward_calls++;
     past_len += slen;
     for (std::int32_t tok : eff_suffix) {
@@ -886,6 +1285,8 @@ class MetalLlmEngine {
       branch_buf_ = mk(new_s * H * sizeof(float));
       gu_buf_ = mk(new_s * 2 * inter * sizeof(float));
       act_buf_ = mk(new_s * inter * sizeof(float));
+      argmax_vals_buf_ = mk(new_s * 128 * sizeof(float));
+      argmax_idx_buf_ = mk(new_s * 128 * sizeof(int));
       scratch_s_ = new_s;
       logits_cap_ = 0;
     }
@@ -904,7 +1305,8 @@ class MetalLlmEngine {
       bool has_shortlist,
       int count,
       float rep_penalty,
-      std::int32_t* out_next_tokens) {
+      std::int32_t* out_next_tokens,
+      int lm_mode = 2) {
     const int H = cfg_.hiddenSize;
     const int q_dim = cfg_.numAttentionHeads * cfg_.headDim;
     const int kv_dim = cfg_.numKeyValueHeads * cfg_.headDim;
@@ -950,22 +1352,43 @@ class MetalLlmEngine {
       [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
       id<MTLBuffer> sl_buf = has_shortlist ? shortlist_buf_ : dummy_buf_;
+      auto encodeQ4 = [&](id<MTLBuffer> xbuf, std::uint64_t wq_off, std::uint64_t ws_off,
+                          id<MTLBuffer> bias_buf, std::uint64_t bias_off, int has_bias,
+                          int N, int K, id<MTLBuffer> outbuf) {
+        sp.N = N;
+        sp.K = K;
+        sp.has_bias = has_bias;
+        if (S == 1) {
+          [enc setComputePipelineState:pso_q4_gemv_];
+        } else if (S >= 8) {
+          [enc setComputePipelineState:pso_q4_simd_];
+        } else {
+          [enc setComputePipelineState:pso_q4_gemm_];
+        }
+        [enc setBuffer:xbuf offset:0 atIndex:0];
+        [enc setBuffer:weights_buf_ offset:wq_off atIndex:1];
+        [enc setBuffer:weights_buf_ offset:ws_off atIndex:2];
+        [enc setBuffer:bias_buf offset:bias_off atIndex:3];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+        [enc setBuffer:outbuf offset:0 atIndex:5];
+        if (S == 1) {
+          [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (S >= 8) {
+          [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, (S + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, (S + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+      };
 
       for (int l = 0; l < cfg_.numHiddenLayers; ++l) {
         const auto& ly = layers_[l];
 
         // QKV Q4 matmul
-        sp.N = qkv_dim;
-        sp.K = H;
-        sp.has_bias = ly.has_qkv_bias ? 1 : 0;
-        [enc setComputePipelineState:pso_q4_matmul_];
-        [enc setBuffer:normed_buf_ offset:0 atIndex:0];
-        [enc setBuffer:weights_buf_ offset:ly.qkv_q4 atIndex:1];
-        [enc setBuffer:weights_buf_ offset:ly.qkv_s atIndex:2];
-        [enc setBuffer:(ly.has_qkv_bias ? weights_buf_ : dummy_buf_) offset:(ly.has_qkv_bias ? ly.qkv_bias : 0) atIndex:3];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-        [enc setBuffer:qkv_buf_ offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((qkv_dim + 3) / 4, (S + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        encodeQ4(normed_buf_, ly.qkv_q4, ly.qkv_s,
+                 (ly.has_qkv_bias ? weights_buf_ : dummy_buf_),
+                 (ly.has_qkv_bias ? ly.qkv_bias : 0),
+                 (ly.has_qkv_bias ? 1 : 0),
+                 qkv_dim, H, qkv_buf_);
 
         // RoPE + QK Norm
         const int total_heads = cfg_.numAttentionHeads + 2 * cfg_.numKeyValueHeads;
@@ -1002,17 +1425,7 @@ class MetalLlmEngine {
         [enc dispatchThreadgroups:MTLSizeMake(cfg_.numAttentionHeads, S, 1) threadsPerThreadgroup:MTLSizeMake(cfg_.headDim, 1, 1)];
 
         // O proj
-        sp.N = H;
-        sp.K = q_dim;
-        sp.has_bias = 0;
-        [enc setComputePipelineState:pso_q4_matmul_];
-        [enc setBuffer:attn_buf_ offset:0 atIndex:0];
-        [enc setBuffer:weights_buf_ offset:ly.o_q4 atIndex:1];
-        [enc setBuffer:weights_buf_ offset:ly.o_s atIndex:2];
-        [enc setBuffer:dummy_buf_ offset:0 atIndex:3];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-        [enc setBuffer:branch_buf_ offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((H + 3) / 4, (S + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        encodeQ4(attn_buf_, ly.o_q4, ly.o_s, dummy_buf_, 0, 0, H, q_dim, branch_buf_);
 
         // SkipRMSNorm -> ln2
         [enc setComputePipelineState:pso_skip_rmsnorm_];
@@ -1024,16 +1437,7 @@ class MetalLlmEngine {
         [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         // Gate+Up proj
-        sp.N = 2 * inter;
-        sp.K = H;
-        [enc setComputePipelineState:pso_q4_matmul_];
-        [enc setBuffer:normed_buf_ offset:0 atIndex:0];
-        [enc setBuffer:weights_buf_ offset:ly.gu_q4 atIndex:1];
-        [enc setBuffer:weights_buf_ offset:ly.gu_s atIndex:2];
-        [enc setBuffer:dummy_buf_ offset:0 atIndex:3];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-        [enc setBuffer:gu_buf_ offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((2 * inter + 3) / 4, (S + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        encodeQ4(normed_buf_, ly.gu_q4, ly.gu_s, dummy_buf_, 0, 0, 2 * inter, H, gu_buf_);
 
         // SwiGLU
         sp.N = inter;
@@ -1044,16 +1448,7 @@ class MetalLlmEngine {
         [enc dispatchThreads:MTLSizeMake(S * inter, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256, S * inter), 1, 1)];
 
         // Down proj
-        sp.N = H;
-        sp.K = inter;
-        [enc setComputePipelineState:pso_q4_matmul_];
-        [enc setBuffer:act_buf_ offset:0 atIndex:0];
-        [enc setBuffer:weights_buf_ offset:ly.d_q4 atIndex:1];
-        [enc setBuffer:weights_buf_ offset:ly.d_s atIndex:2];
-        [enc setBuffer:dummy_buf_ offset:0 atIndex:3];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-        [enc setBuffer:branch_buf_ offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((H + 3) / 4, (S + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        encodeQ4(act_buf_, ly.d_q4, ly.d_s, dummy_buf_, 0, 0, H, inter, branch_buf_);
 
         // SkipRMSNorm -> next layer ln1 or final_ln
         const std::uint64_t next_ln_off = (l + 1 < cfg_.numHiddenLayers) ? layers_[l + 1].ln1 : off_final_ln_;
@@ -1066,24 +1461,74 @@ class MetalLlmEngine {
         [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
 
-      // Shortlist LM head Q4 + Argmax
-      [enc setComputePipelineState:pso_lm_head_];
-      [enc setBuffer:normed_buf_ offset:0 atIndex:0];
-      [enc setBuffer:weights_buf_ offset:off_lm_q4_ atIndex:1];
-      [enc setBuffer:weights_buf_ offset:off_lm_s_ atIndex:2];
-      [enc setBuffer:sl_buf offset:0 atIndex:3];
-      [enc setBuffer:pen_flags_buf_ offset:0 atIndex:4];
-      [enc setBuffer:in_ids_buf_ offset:0 atIndex:5];
-      [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-      [enc setBuffer:logits_buf_ offset:0 atIndex:7];
-      [enc dispatchThreadgroups:MTLSizeMake((count + 3) / 4, (S + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      // Shortlist LM head Q4 + 2-stage Argmax
+      if (lm_mode != 0) {
+        const int argmax_chunks = std::min(128, std::max(1, (count + 255) / 256));
+        sp.argmax_chunks = argmax_chunks;
+        if (lm_mode == 1) {
+          const std::size_t last_off = static_cast<std::size_t>(S - 1) * H * sizeof(float);
+          [enc setComputePipelineState:pso_lm_head_gemv_];
+          [enc setBuffer:normed_buf_ offset:last_off atIndex:0];
+          [enc setBuffer:weights_buf_ offset:off_lm_q4_ atIndex:1];
+          [enc setBuffer:weights_buf_ offset:off_lm_s_ atIndex:2];
+          [enc setBuffer:sl_buf offset:0 atIndex:3];
+          [enc setBuffer:pen_flags_buf_ offset:0 atIndex:4];
+          [enc setBuffer:in_ids_buf_ offset:0 atIndex:5];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+          [enc setBuffer:logits_buf_ offset:0 atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake((count + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-      [enc setComputePipelineState:pso_argmax_];
-      [enc setBuffer:logits_buf_ offset:0 atIndex:0];
-      [enc setBuffer:sl_buf offset:0 atIndex:1];
-      [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-      [enc setBuffer:next_tokens_buf_ offset:0 atIndex:3];
-      [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          sp.S = 1;
+          [enc setComputePipelineState:pso_argmax_s1_];
+          [enc setBuffer:logits_buf_ offset:0 atIndex:0];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:1];
+          [enc setBuffer:argmax_vals_buf_ offset:0 atIndex:2];
+          [enc setBuffer:argmax_idx_buf_ offset:0 atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(argmax_chunks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+          [enc setComputePipelineState:pso_argmax_s2_];
+          [enc setBuffer:argmax_vals_buf_ offset:0 atIndex:0];
+          [enc setBuffer:argmax_idx_buf_ offset:0 atIndex:1];
+          [enc setBuffer:sl_buf offset:0 atIndex:2];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+          [enc setBuffer:next_tokens_buf_ offset:0 atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          if (S == 1) {
+            [enc setComputePipelineState:pso_lm_head_gemv_];
+          } else {
+            [enc setComputePipelineState:pso_lm_head_tiled_];
+          }
+          [enc setBuffer:normed_buf_ offset:0 atIndex:0];
+          [enc setBuffer:weights_buf_ offset:off_lm_q4_ atIndex:1];
+          [enc setBuffer:weights_buf_ offset:off_lm_s_ atIndex:2];
+          [enc setBuffer:sl_buf offset:0 atIndex:3];
+          [enc setBuffer:pen_flags_buf_ offset:0 atIndex:4];
+          [enc setBuffer:in_ids_buf_ offset:0 atIndex:5];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+          [enc setBuffer:logits_buf_ offset:0 atIndex:7];
+          if (S == 1) {
+            [enc dispatchThreadgroups:MTLSizeMake((count + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          } else {
+            [enc dispatchThreadgroups:MTLSizeMake((count + 7) / 8, (S + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }
+
+          [enc setComputePipelineState:pso_argmax_s1_];
+          [enc setBuffer:logits_buf_ offset:0 atIndex:0];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:1];
+          [enc setBuffer:argmax_vals_buf_ offset:0 atIndex:2];
+          [enc setBuffer:argmax_idx_buf_ offset:0 atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(argmax_chunks, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+          [enc setComputePipelineState:pso_argmax_s2_];
+          [enc setBuffer:argmax_vals_buf_ offset:0 atIndex:0];
+          [enc setBuffer:argmax_idx_buf_ offset:0 atIndex:1];
+          [enc setBuffer:sl_buf offset:0 atIndex:2];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+          [enc setBuffer:next_tokens_buf_ offset:0 atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+      }
 
       [enc endEncoding];
       [cmd commit];
@@ -1095,7 +1540,11 @@ class MetalLlmEngine {
       }
     }
 
-    std::memcpy(out_next_tokens, [next_tokens_buf_ contents], S * sizeof(std::int32_t));
+    if (lm_mode == 1) {
+      out_next_tokens[S - 1] = static_cast<const std::int32_t*>([next_tokens_buf_ contents])[0];
+    } else if (lm_mode == 2) {
+      std::memcpy(out_next_tokens, [next_tokens_buf_ contents], S * sizeof(std::int32_t));
+    }
   }
 
   std::string device_name_;
@@ -1105,14 +1554,18 @@ class MetalLlmEngine {
   id<MTLComputePipelineState> pso_gather_ = nil;
   id<MTLComputePipelineState> pso_rmsnorm_ = nil;
   id<MTLComputePipelineState> pso_skip_rmsnorm_ = nil;
-  id<MTLComputePipelineState> pso_q4_matmul_ = nil;
+  id<MTLComputePipelineState> pso_q4_gemv_ = nil;
+  id<MTLComputePipelineState> pso_q4_gemm_ = nil;
+  id<MTLComputePipelineState> pso_q4_simd_ = nil;
   id<MTLComputePipelineState> pso_rope_ = nil;
   id<MTLComputePipelineState> pso_write_kv_ = nil;
   id<MTLComputePipelineState> pso_gqa_ = nil;
   id<MTLComputePipelineState> pso_swiglu_ = nil;
   id<MTLComputePipelineState> pso_mark_pen_ = nil;
-  id<MTLComputePipelineState> pso_lm_head_ = nil;
-  id<MTLComputePipelineState> pso_argmax_ = nil;
+  id<MTLComputePipelineState> pso_lm_head_gemv_ = nil;
+  id<MTLComputePipelineState> pso_lm_head_tiled_ = nil;
+  id<MTLComputePipelineState> pso_argmax_s1_ = nil;
+  id<MTLComputePipelineState> pso_argmax_s2_ = nil;
 
   Manifest manifest_;
   ArchConfig cfg_;
@@ -1147,6 +1600,8 @@ class MetalLlmEngine {
   id<MTLBuffer> gu_buf_ = nil;
   id<MTLBuffer> act_buf_ = nil;
   id<MTLBuffer> logits_buf_ = nil;
+  id<MTLBuffer> argmax_vals_buf_ = nil;
+  id<MTLBuffer> argmax_idx_buf_ = nil;
 
   std::list<MetalPrefixEntry> prefix_lru_;
 };

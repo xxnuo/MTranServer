@@ -65,7 +65,8 @@ export async function createNativeLlmSession(
   if (!binding || binding.llmVersion !== 1 || !binding.llmInit || !binding.llmTranslate || !binding.llmClose) return;
   try {
     const library = resolveOrtLibraryPath();
-    const handle = await binding.llmInit(model, library, options);
+    const resolvedOptions: LlmInitOptions = { ...options, useLutGemm: options.useLutGemm ?? false };
+    const handle = await binding.llmInit(model, library, resolvedOptions);
     let closed: Promise<void> | undefined;
     return {
       backend: binding.llmBackend ?? 'scalar',

@@ -20,7 +20,7 @@ struct LlmSessionOptions {
   int maxSeqLen = 2048;            // initial KV cache length (auto-grows when symbolic)
   int intraOpThreads = 0;          // 0 = auto heuristic
   int interOpThreads = 1;
-  bool useLutGemm = true;          // mlas.use_lut_gemm = "1" when true
+  bool useLutGemm = false;         // mlas.use_lut_gemm = "1" when true
   std::size_t prefixCacheCapacity = 16;
   std::size_t memLimitMb = 0;
   std::string provider = "cpu";    // "cpu" | "webgpu" | "cuda" | "dml" | "coreml"
