@@ -2,7 +2,7 @@
 
 [中文](../README.md) | [English](README_en.md) | [日本語](README_ja.md) | [Français](README_fr.md) | [Deutsch](README_de.md)
 
-A free offline translation service that runs on your own computer. It is very fast ⚡, does not require a GPU, and can also use one for acceleration. It supports multiple languages and works with browser and editor plugins. Speed and memory use depend on the computer, the languages, and the text length.
+Ultra-fast, lightweight, self-hosted offline translation server supporting NMT & LLM architectures (tailored for Firefox NMT & Hy-MT3 models), driven by a blazing-fast C++ engine and native cross-platform, multi-hardware ONNX acceleration.
 
 Suitable for everyday reading and getting the gist. Translations may be wrong; check important content against the original. It works best with software that shows the translation beside the source.
 

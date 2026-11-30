@@ -2,7 +2,7 @@
 
 [中文](../README.md) | [English](README_en.md) | [日本語](README_ja.md) | [Français](README_fr.md) | [Deutsch](README_de.md)
 
-Ein kostenloser Offline-Übersetzungsdienst, der auf dem eigenen Computer läuft. Er ist sehr schnell ⚡, braucht keine Grafikkarte und kann sie zur Beschleunigung trotzdem nutzen. Er unterstützt mehrere Sprachen und lässt sich mit Browser- und Editor-Erweiterungen verwenden. Geschwindigkeit und Speicherbedarf hängen vom Computer, von den Sprachen und von der Textlänge ab.
+Ein ultraschneller, ressourcenschonender Offline-Übersetzungsserver zum Selbsthosten. Er unterstützt neuronale maschinelle Übersetzung (NMT) und große Sprachmodelle (LLM) und ist derzeit auf die NMT-Modelle von Firefox und die Hy-MT3-Modelle zugeschnitten. Eine ultraschnelle C++-Engine treibt ihn an, und ONNX ermöglicht native Beschleunigung auf verschiedenen Plattformen und Hardwaretypen.
 
 Geeignet für alltägliches Lesen und das Erfassen des Sinns. Übersetzungen können falsch sein; wichtige Inhalte mit dem Original abgleichen. Am besten zusammen mit Software verwenden, die Original und Übersetzung nebeneinander zeigt.
 

@@ -2,7 +2,7 @@
 
 [中文](../README.md) | [English](README_en.md) | [日本語](README_ja.md) | [Français](README_fr.md) | [Deutsch](README_de.md)
 
-Service de traduction hors ligne gratuit, exécuté sur votre propre ordinateur. Il est très rapide ⚡, ne nécessite pas de carte graphique et peut aussi l'utiliser pour accélérer. Il prend en charge plusieurs langues et s'utilise avec des extensions de navigateur et d'éditeur. La vitesse et la mémoire dépendent de l'ordinateur, des langues et de la longueur du texte.
+Serveur de traduction hors ligne ultra-rapide, léger et auto-hébergé. Il prend en charge la traduction automatique neuronale (NMT) et les grands modèles de langage (LLM), avec une prise en charge actuellement dédiée aux modèles NMT de Firefox et aux modèles Hy-MT3. Il repose sur un moteur C++ ultra-rapide et bénéficie de l’accélération native d’ONNX sur plusieurs plateformes et types de matériel.
 
 Adapté à la lecture quotidienne et à la compréhension du sens général. La traduction peut contenir des erreurs ; vérifiez les contenus importants avec le texte original. Il est recommandé de l'utiliser avec un logiciel qui affiche la traduction en regard de l'original.
 
