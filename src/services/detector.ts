@@ -179,12 +179,53 @@ function bcp47Normalize(code: string): string {
   }
 }
 
+function isKanaCode(code: number): boolean {
+  return code >= 0x3040 && code <= 0x30ff;
+}
+
+function isHangulCode(code: number): boolean {
+  return code >= 0xac00 && code <= 0xd7af;
+}
+
+function hasKana(text: string, startIndex: number = 0, limit: number = text.length): boolean {
+  const end = Math.min(text.length, limit);
+  for (let i = startIndex; i < end; i++) {
+    if (isKanaCode(text.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
+function hasHangul(text: string, startIndex: number = 0, limit: number = text.length): boolean {
+  const end = Math.min(text.length, limit);
+  for (let i = startIndex; i < end; i++) {
+    if (isHangulCode(text.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
+function detectDistinctCjkScript(text: string, startIndex: number = 0): 'ja' | 'ko' | null {
+  const limit = Math.min(text.length, startIndex + 2000);
+  const kana = hasKana(text, startIndex, limit);
+  const hangul = hasHangul(text, startIndex, limit);
+  if (!kana && !hangul) return null;
+  if (kana && !hangul) return 'ja';
+  if (hangul && !kana) return 'ko';
+  let kanaCount = 0;
+  let hangulCount = 0;
+  for (let i = startIndex; i < limit; i++) {
+    const code = text.charCodeAt(i);
+    if (isKanaCode(code)) kanaCount++;
+    else if (isHangulCode(code)) hangulCount++;
+  }
+  return kanaCount >= hangulCount ? 'ja' : 'ko';
+}
+
 function detectPureCjkLanguage(text: string, startIndex: number = 0): string | null {
   const limit = Math.min(text.length, startIndex + 2000);
 
   let hasHan = false;
-  let hasKana = false;
-  let hasHangul = false;
+  let hasKanaChar = false;
+  let hasHangulChar = false;
 
   for (let i = startIndex; i < limit; i++) {
     const code = text.charCodeAt(i);
@@ -193,13 +234,13 @@ function detectPureCjkLanguage(text: string, startIndex: number = 0): string | n
       return null;
     }
 
-    if (code >= 0x3040 && code <= 0x30ff) {
-      hasKana = true;
+    if (isKanaCode(code)) {
+      hasKanaChar = true;
       continue;
     }
 
-    if (code >= 0xac00 && code <= 0xd7af) {
-      hasHangul = true;
+    if (isHangulCode(code)) {
+      hasHangulChar = true;
       continue;
     }
 
@@ -209,8 +250,8 @@ function detectPureCjkLanguage(text: string, startIndex: number = 0): string | n
     }
   }
 
-  if (hasKana) return 'ja';
-  if (hasHangul) return 'ko';
+  if (hasKanaChar) return 'ja';
+  if (hasHangulChar) return 'ko';
   if (hasHan) return 'zh-Hans';
   return null;
 }
@@ -239,11 +280,19 @@ export async function detectLanguage(text: string, maxBytes: number = MAX_DETECT
 
   try {
     const result = detectLanguageWithCLD(cleanText, false, maxBytes);
-    return bcp47Normalize(result.language);
+    const normalized = bcp47Normalize(result.language);
+    const confidence = result.percentScore / 100;
+    if (confidence < DEFAULT_CONFIDENCE_THRESHOLD || normalized === 'un') {
+      const distinctCjk = detectDistinctCjkScript(cleanText);
+      if (distinctCjk) {
+        return distinctCjk;
+      }
+    }
+    return normalized;
   } catch (error) {
     logger.warn(`Language detection failed: ${error}`);
     handleCldError(error, { text: cleanText, operation: 'detectLanguage' });
-    return 'en';
+    return detectDistinctCjkScript(cleanText) ?? 'en';
   }
 }
 
@@ -413,6 +462,7 @@ export async function detectMultipleLanguagesWithThreshold(
         finalLang = detectedLang;
         usedLogic = 'confidence';
       } else {
+        const distinctCjk = detectDistinctCjkScript(segment);
         if (scriptType === 'Latin' && isCJKCode(effectiveFallback)) {
           if (detectedLang && detectedLang !== 'un') {
             finalLang = detectedLang;
@@ -421,28 +471,36 @@ export async function detectMultipleLanguagesWithThreshold(
             finalLang = 'en';
             usedLogic = 'script-override-en';
           }
-        } else if (scriptType === 'CJK' && !isCJKCode(effectiveFallback)) {
-          if (detectedLang && detectedLang !== 'un') {
+        } else if (scriptType === 'CJK') {
+          if (distinctCjk) {
+            finalLang = distinctCjk;
+            usedLogic = 'script-override-cjk-distinct';
+          } else if (!isCJKCode(effectiveFallback) && detectedLang && detectedLang !== 'un') {
             finalLang = detectedLang;
             usedLogic = 'script-override-cjk';
           }
         } else if (scriptType === 'Mixed') {
-          const dominant = getDominantScript(segment);
-          if (dominant === 'CJK') {
-            if (detectedLang && isCJKCode(detectedLang)) {
-              finalLang = detectedLang;
-              usedLogic = 'mixed-dominant-cjk-detected';
-            } else {
-              finalLang = 'zh-Hans';
-              usedLogic = 'mixed-dominant-cjk-default';
-            }
-          } else if (dominant === 'Latin') {
-            if (detectedLang && detectedLang !== 'un' && !isCJKCode(detectedLang)) {
-              finalLang = detectedLang;
-              usedLogic = 'mixed-dominant-latin-detected';
-            } else {
-              finalLang = 'en';
-              usedLogic = 'mixed-dominant-latin-default';
+          if (distinctCjk) {
+            finalLang = distinctCjk;
+            usedLogic = 'mixed-distinct-cjk-script';
+          } else {
+            const dominant = getDominantScript(segment);
+            if (dominant === 'CJK') {
+              if (detectedLang && isCJKCode(detectedLang)) {
+                finalLang = detectedLang;
+                usedLogic = 'mixed-dominant-cjk-detected';
+              } else {
+                finalLang = 'zh-Hans';
+                usedLogic = 'mixed-dominant-cjk-default';
+              }
+            } else if (dominant === 'Latin') {
+              if (detectedLang && detectedLang !== 'un' && !isCJKCode(detectedLang)) {
+                finalLang = detectedLang;
+                usedLogic = 'mixed-dominant-latin-detected';
+              } else {
+                finalLang = 'en';
+                usedLogic = 'mixed-dominant-latin-default';
+              }
             }
           }
         }
