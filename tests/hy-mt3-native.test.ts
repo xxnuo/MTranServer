@@ -738,3 +738,280 @@ test.skipIf(!supported)('llmInit / llmTranslate / llmClose validate handles and 
     await gpuFallback.close();
   }
 });
+
+function buildDirectFixture(
+  dir: string,
+  opts: { moeFlags3?: boolean; repPenalty?: number } = {},
+) {
+  mkdirSync(dir, { recursive: true });
+  const V = 32;
+  const H = 128;
+  const nb = H / 64;
+  const maxPos = 64;
+  const isMoe = Boolean(opts.moeFlags3);
+  const numLayers = isMoe ? 2 : 1;
+  const l0Inter = isMoe ? 128 : 64;
+  const l1Inter = 64;
+
+  const emb = packQ4Block64(V, H, (v, d) => (d === v ? 7 : 0), 1.0);
+  const qkv = packQ4Block64(3 * H, H, (r, c) => {
+    if (r === 0 && c < 32) return 7;
+    if (r === 1 && c < 32) return 7;
+    if (r === H + 0 && c === 3) return 7;
+    if (r === H + 1 && c === 4) return 7;
+    if (r === 2 * H + 64 && c === 3) return 7;
+    if (r === 2 * H + 65 && c === 4) return 7;
+    return 0;
+  }, 1.0);
+  const wo = packQ4Block64(H, H, (r, c) => {
+    if (r === 19 && c === 64) return 7;
+    if (r === 20 && c === 65) return 7;
+    return 0;
+  }, 0.002);
+
+  const transitions: Record<number, number> = {
+    5: 10, 6: 10, 10: 11, 11: 12, 12: 13, 13: 14, 14: 15, 15: 2,
+    19: 20, 20: 21, 21: 22, 22: 2,
+    24: 25, 25: 25, 26: 2,
+  };
+
+  const cosCache = new Float32Array(maxPos * 64);
+  const sinCache = new Float32Array(maxPos * 64);
+  for (let p = 0; p < maxPos; p++) {
+    for (let i = 0; i < 64; i++) {
+      const ang = p * Math.pow(10000.0, (-2 * i) / 128);
+      cosCache[p * 64 + i] = Math.cos(ang);
+      sinCache[p * 64 + i] = Math.sin(ang);
+    }
+  }
+  const onesH = new Float32Array(H).fill(1.0);
+  const onesHead = new Float32Array(128).fill(1.0);
+
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  const tensors: Record<string, { offset: number; length: number; dims: number[]; dtype: string }> = {};
+  const addBuf = (name: string, dims: number[], dtype: string, data: ArrayBufferView) => {
+    const raw = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    const pad = (64 - (raw.byteLength % 64)) % 64;
+    tensors[name] = { offset, length: raw.byteLength, dims, dtype };
+    chunks.push(raw);
+    if (pad > 0) chunks.push(Buffer.alloc(pad));
+    offset += raw.byteLength + pad;
+  };
+
+  addBuf('emb_q4', [V, H / 2], 'uint8', emb.qdata);
+  addBuf('emb_scales', [V, nb], 'float32', emb.scales);
+  tensors.lm_head_q4 = { ...tensors.emb_q4 };
+  tensors.lm_head_scales = { ...tensors.emb_scales };
+  addBuf('cos_cache', [maxPos, 64], 'float32', cosCache);
+  addBuf('sin_cache', [maxPos, 64], 'float32', sinCache);
+  addBuf('final_ln', [H], 'float32', onesH);
+
+  for (let l = 0; l < numLayers; l++) {
+    const p = `l${l}_`;
+    const inter = l === 0 ? l0Inter : l1Inter;
+    const gateUp = packQ4Block64(2 * inter, H, (r, c) => {
+      const ch = r < inter ? r : r - inter;
+      if (ch in transitions && c === ch) return 7;
+      return 0;
+    }, l === 0 && isMoe ? 0.5 : 1.0);
+    const down = packQ4Block64(H, inter, (r, c) => {
+      if (c === 25 && r === 26) return 6;
+      if (c in transitions && r === transitions[c]) return 7;
+      return 0;
+    }, l === 0 && isMoe ? 6.0 : 12.0);
+    const zeroQkv = packQ4Block64(3 * H, H, () => 0, 1.0);
+    const zeroWo = packQ4Block64(H, H, () => 0, 1.0);
+    addBuf(p + 'ln1', [H], 'float32', onesH);
+    addBuf(p + 'ln2', [H], 'float32', onesH);
+    addBuf(p + 'qn', [128], 'float32', onesHead);
+    addBuf(p + 'kn', [128], 'float32', onesHead);
+    addBuf(p + 'qkv_q4', [3 * H, H / 2], 'uint8', l === 0 ? qkv.qdata : zeroQkv.qdata);
+    addBuf(p + 'qkv_scales', [3 * H, nb], 'float32', l === 0 ? qkv.scales : zeroQkv.scales);
+    addBuf(p + 'o_q4', [H, H / 2], 'uint8', l === 0 ? wo.qdata : zeroWo.qdata);
+    addBuf(p + 'o_scales', [H, nb], 'float32', l === 0 ? wo.scales : zeroWo.scales);
+    addBuf(p + 'gu_q4', [2 * inter, H / 2], 'uint8', gateUp.qdata);
+    addBuf(p + 'gu_scales', [2 * inter, nb], 'float32', gateUp.scales);
+    addBuf(p + 'd_q4', [H, inter / 2], 'uint8', down.qdata);
+    addBuf(p + 'd_scales', [H, inter / 64], 'float32', down.scales);
+    if (isMoe && l === 1) {
+      const routerW = new Float32Array(4 * H);
+      routerW[2 * H + 5] = 4.0;
+      routerW[3 * H + 5] = 3.0;
+      const routerB = new Float32Array([0, 0, 0.25, 0.1]);
+      addBuf(p + 'router_w', [4, H], 'float32', routerW);
+      addBuf(p + 'router_bias', [4], 'float32', routerB);
+    }
+  }
+
+  writeFileSync(path.join(dir, 'model.onnx.data'), Buffer.concat(chunks));
+  writeFileSync(path.join(dir, 'model.onnx'), Buffer.from('placeholder'));
+
+  if (isMoe) {
+    // MTMOE001 flags=3 (bit0: fp16 scales = 0x3C00 = 1.0f, bit1: concatenated gate_up)
+    const numExperts = 4;
+    const topK = 2;
+    const I = 64;
+    const nbH = H / 64;
+    const nbI = I / 64;
+    const guQBytes = 2 * I * nbH * 32;
+    const guBytes = guQBytes + 2 * I * nbH * 2;
+    const downQBytes = H * nbI * 32;
+    const downBytes = downQBytes + H * nbI * 2;
+    const stride = (guBytes + downBytes + 63) & ~63;
+    const hdr = Buffer.alloc(4096);
+    hdr.write('MTMOE001', 0, 'ascii');
+    hdr.writeUInt32LE(1, 8);
+    hdr.writeUInt32LE(2, 12);
+    hdr.writeUInt32LE(1, 16);
+    hdr.writeUInt32LE(numExperts, 20);
+    hdr.writeUInt32LE(topK, 24);
+    hdr.writeUInt32LE(H, 28);
+    hdr.writeUInt32LE(I, 32);
+    hdr.writeUInt32LE(4, 36);
+    hdr.writeUInt32LE(64, 40);
+    hdr.writeFloatLE(2.0, 44);
+    hdr.writeUInt32LE(3, 48); // flags = 3
+    hdr.writeBigUInt64LE(4096n, 64 + 1 * 8);
+    const lbuf = Buffer.alloc(numExperts * stride);
+    for (let e = 0; e < numExperts; e++) {
+      const base = e * stride;
+      lbuf.fill(0x88, base, base + guQBytes);
+      for (let b = 0; b < 2 * I * nbH; b++) lbuf.writeUInt16LE(0x3c00, base + guQBytes + b * 2);
+      const dBase = base + guBytes;
+      lbuf.fill(0x88, dBase, dBase + downQBytes);
+      for (let b = 0; b < H * nbI; b++) lbuf.writeUInt16LE(0x3c00, dBase + downQBytes + b * 2);
+      lbuf[base + 2] = 0xf8;
+      lbuf[base + I * nbH * 32 + 2] = 0xf8;
+      lbuf[dBase + (10 + e) * nbI * 32] = 0x8f;
+    }
+    writeFileSync(path.join(dir, 'experts.mtran.bin'), Buffer.concat([hdr, lbuf]));
+  }
+
+  writeFileSync(
+    path.join(dir, 'manifest.json'),
+    JSON.stringify({
+      schema: 1,
+      arch: isMoe ? 'hunyuan-moe' : 'hunyuan-dense',
+      config: {
+        arch: isMoe ? 'hunyuan-moe' : 'hunyuan-dense',
+        modelType: isMoe ? 'hy_v3' : 'hunyuan_v1_dense',
+        vocabSize: V,
+        hiddenSize: H,
+        intermediateSize: l0Inter,
+        numHiddenLayers: numLayers,
+        numAttentionHeads: 1,
+        numKeyValueHeads: 1,
+        headDim: 128,
+        rmsNormEps: 1e-5,
+        maxPositionEmbeddings: maxPos,
+        eosTokenId: 2,
+        numExperts: isMoe ? 4 : 0,
+        numExpertsPerTok: isMoe ? 2 : 0,
+        moeIntermediateSize: isMoe ? 64 : 0,
+        sharedExpertIntermediateSize: isMoe ? 64 : 0,
+        firstMoeLayer: isMoe ? 1 : 0,
+        routerScalingFactor: isMoe ? 2.0 : 1.0,
+        recommendedRepetitionPenalty: opts.repPenalty ?? 1.3,
+      },
+      tensors,
+    }),
+  );
+  return path.join(dir, 'model.onnx');
+}
+
+test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft resync + hy_v3 MTMOE001 flags=3', async () => {
+  ensureFixtures();
+
+  // 1. Batched ORT equivalence via translateBatch.
+  const ortSess = await createNativeLlmSession(modelPath, { provider: 'cpu', intraOpThreads: 1 });
+  try {
+    const r0 = await ortSess.translate({ prefixIds: Int32Array.of(3), suffixIds: Int32Array.of(5), eosTokenId: 2, maxNewTokens: 16, ngramSpeculative: false });
+    const r1 = await ortSess.translate({ prefixIds: Int32Array.of(3), suffixIds: Int32Array.of(24), eosTokenId: 2, maxNewTokens: 16, ngramSpeculative: false });
+    const batchOrt = await ortSess.translateBatch({
+      sharedPrefixIds: Int32Array.of(3),
+      items: [
+        { suffixIds: Int32Array.of(5), maxNewTokens: 16 },
+        { suffixIds: Int32Array.of(24), draftIds: Int32Array.of(25, 26), maxNewTokens: 16 },
+      ],
+      eosTokenId: 2,
+      ngramSpeculative: false,
+    });
+    assert.deepEqual(Array.from(batchOrt.tokens[0]), Array.from(r0.tokens));
+    assert.deepEqual(Array.from(batchOrt.tokens[1]), Array.from(r1.tokens));
+    assert(batchOrt.stats.acceptedDraftTokens >= 1);
+  } finally {
+    await ortSess.close();
+  }
+
+  // 2. DirectCpuLlmEngine dense + subsequence matcher (>8 token jump) + translateBatch bit-exactness.
+  const directDenseDir = path.join(tempDir, 'direct-dense');
+  const directDenseModel = buildDirectFixture(directDenseDir, { moeFlags3: false, repPenalty: 1.3 });
+  const denseSess = await createNativeLlmSession(directDenseModel, { provider: 'cpu', intraOpThreads: 2 });
+  try {
+    const p3_5 = await denseSess.translate({ prefixIds: Int32Array.of(3), suffixIds: Int32Array.of(5), eosTokenId: 2, maxNewTokens: 16, ngramSpeculative: false });
+    const p3_24 = await denseSess.translate({ prefixIds: Int32Array.of(3), suffixIds: Int32Array.of(24), eosTokenId: 2, maxNewTokens: 16, ngramSpeculative: false });
+    assert.deepEqual(Array.from(p3_5.tokens), [10, 11, 12, 13, 14, 15]);
+    assert.deepEqual(Array.from(p3_24.tokens), [25, 26]);
+
+    // Insert 10 distractor tokens between 11 and 12 (> naive +8 window) -> DraftSubsequenceMatcher must resync!
+    const jumpDraft = await denseSess.translate({
+      prefixIds: Int32Array.of(3),
+      suffixIds: Int32Array.of(5),
+      draftIds: Int32Array.of(10, 11, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 12, 13, 14, 15),
+      eosTokenId: 2,
+      maxNewTokens: 16,
+      specDraftLen: 8,
+      ngramSpeculative: false,
+    });
+    assert.deepEqual(Array.from(jumpDraft.tokens), Array.from(p3_5.tokens));
+    assert(jumpDraft.stats.acceptedDraftTokens >= 3, `expected >= 3 accepted after jump, got ${jumpDraft.stats.acceptedDraftTokens}`);
+
+    const batchDirect = await denseSess.translateBatch({
+      sharedPrefixIds: Int32Array.of(3),
+      items: [
+        { suffixIds: Int32Array.of(5), draftIds: Int32Array.of(10, 11, 12, 13, 14, 15), maxNewTokens: 16 },
+        { suffixIds: Int32Array.of(24), maxNewTokens: 16 },
+        { suffixIds: Int32Array.of(5), maxNewTokens: 3 },
+      ],
+      eosTokenId: 2,
+      specDraftLen: 8,
+      ngramSpeculative: false,
+    });
+    assert.deepEqual(Array.from(batchDirect.tokens[0]), Array.from(p3_5.tokens));
+    assert.deepEqual(Array.from(batchDirect.tokens[1]), Array.from(p3_24.tokens));
+    assert.deepEqual(Array.from(batchDirect.tokens[2]), [10, 11, 12]);
+  } finally {
+    await denseSess.close();
+  }
+
+  // 3. DirectCpuLlmEngine hy_v3 hunyuan-moe with MTMOE001 flags=3 (fp16 scales + concatenated gate_up).
+  const directMoeDir = path.join(tempDir, 'direct-moe-flags3');
+  const directMoeModel = buildDirectFixture(directMoeDir, { moeFlags3: true, repPenalty: 1.0 });
+  const moeSess = await createNativeLlmSession(directMoeModel, { provider: 'cpu', intraOpThreads: 2 });
+  try {
+    const s0 = await moeSess.translate({ suffixIds: Int32Array.of(5), eosTokenId: 2, maxNewTokens: 8, ngramSpeculative: false });
+    const s1 = await moeSess.translate({ prefixIds: Int32Array.of(3), suffixIds: Int32Array.of(5), eosTokenId: 2, maxNewTokens: 8, ngramSpeculative: false });
+    assert(s0.tokens.length > 0);
+    const bMoe = await moeSess.translateBatch({
+      sharedPrefixIds: Int32Array.of(3),
+      items: [{ suffixIds: Int32Array.of(5), maxNewTokens: 8 }, { suffixIds: Int32Array.of(5), maxNewTokens: 4 }],
+      eosTokenId: 2,
+      ngramSpeculative: false,
+    });
+    assert.deepEqual(Array.from(bMoe.tokens[0]), Array.from(s1.tokens));
+    assert.deepEqual(Array.from(bMoe.tokens[1]), Array.from(s1.tokens).slice(0, 4));
+  } finally {
+    await moeSess.close();
+  }
+
+  // 4. N-API llmTranslateBatch handle/validation check.
+  const require = createRequire(import.meta.url);
+  const addon = require(path.join(root, 'dist', `onnx-async-${process.platform}-${process.arch}.node`));
+  const libName = process.platform === 'win32' ? 'onnxruntime.dll' : process.platform === 'darwin' ? 'libonnxruntime.1.dylib' : 'libonnxruntime.so.1';
+  const libPath = path.resolve(path.dirname(require.resolve('onnxruntime-node')), '../bin/napi-v6', process.platform, process.arch, libName);
+  const h = await addon.llmInit(directDenseModel, libPath);
+  await assert.rejects(addon.llmTranslateBatch(h, { items: [], eosTokenId: 2 }));
+  await addon.llmClose(h);
+  await assert.rejects(addon.llmTranslateBatch(h, { items: [{ suffixIds: Int32Array.of(5) }], eosTokenId: 2 }), /closing|closed/);
+});

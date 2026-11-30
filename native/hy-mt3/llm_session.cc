@@ -1,4 +1,6 @@
 #include "llm_session.h"
+#include "cpu_llm.h"
+#include "gpu_protocol.h"
 #include "llm_ops.h"
 
 #include <algorithm>
@@ -128,6 +130,8 @@ void findNgramDraft(
 
 }  // namespace
 
+LlmSession::LlmSession() = default;
+
 LlmSession::~LlmSession() noexcept {
   close();
 }
@@ -144,6 +148,10 @@ void LlmSession::close() noexcept {
 }
 
 void LlmSession::closeLocked() noexcept {
+  if (direct_engine_) {
+    direct_engine_->close();
+    direct_engine_.reset();
+  }
   if (api_) {
     if (io_binding_) {
       api_->ClearBoundInputs(io_binding_);
@@ -210,6 +218,19 @@ void LlmSession::init(
   closeLocked();
 
   try {
+    const std::string model_utf8 = ortPathToUtf8(modelPath);
+    if (DirectCpuLlmEngine::canUseDirect(model_utf8, options.provider)) {
+      auto eng = std::make_unique<DirectCpuLlmEngine>();
+      eng->init(model_utf8, options);
+      num_layers_ = eng->numLayers();
+      num_kv_heads_ = eng->numKvHeads();
+      head_dim_ = eng->headDim();
+      kv_capacity_ = eng->kvCapacity();
+      intra_op_threads_ = eng->intraOpThreads();
+      active_provider_ = eng->activeProvider();
+      direct_engine_ = std::move(eng);
+      return;
+    }
 #ifdef _WIN32
     HMODULE mod = LoadLibraryW(ortLibraryPath.c_str());
     if (!mod) {
@@ -653,6 +674,45 @@ void LlmSession::runStep(
 
 LlmTranslateResult LlmSession::translate(const LlmTranslateRequest& req) {
   std::lock_guard lock(exec_mutex_);
+  if (direct_engine_) return direct_engine_->translate(req);
+  if (!session_) throw std::runtime_error("LLM session is closed");
+  return translateOrtLocked(req);
+}
+
+LlmBatchTranslateResult LlmSession::translateBatch(const LlmBatchTranslateRequest& req) {
+  std::lock_guard lock(exec_mutex_);
+  if (direct_engine_) return direct_engine_->translateBatch(req);
+  if (!session_) throw std::runtime_error("LLM session is closed");
+  if (req.items.empty()) throw std::invalid_argument("LlmSession::translateBatch requires non-empty items");
+
+  const auto t_start = std::chrono::steady_clock::now();
+  LlmBatchTranslateResult bres;
+  bres.tokens.reserve(req.items.size());
+  for (std::size_t i = 0; i < req.items.size(); ++i) {
+    LlmTranslateRequest single;
+    single.prefixIds = req.sharedPrefixIds;
+    single.suffixIds = req.items[i].suffixIds;
+    single.shortlistIds = req.shortlistIds;
+    single.eosTokenId = req.eosTokenId;
+    single.stopTokenIds = req.stopTokenIds;
+    single.maxNewTokens = req.items[i].maxNewTokens;
+    single.repetitionPenalty = req.repetitionPenalty;
+    single.draftIds = req.items[i].draftIds;
+    single.ngramSpeculative = req.ngramSpeculative;
+    single.specDraftLen = req.specDraftLen;
+    auto r = translateOrtLocked(single);
+    if (i == 0) bres.stats.prefixHit = r.stats.prefixHit;
+    bres.stats.forwardCalls += r.stats.forwardCalls;
+    bres.stats.promptTokens += r.stats.promptTokens;
+    bres.stats.generatedTokens += r.stats.generatedTokens;
+    bres.stats.acceptedDraftTokens += r.stats.acceptedDraftTokens;
+    bres.tokens.push_back(std::move(r.tokens));
+  }
+  bres.stats.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  return bres;
+}
+
+LlmTranslateResult LlmSession::translateOrtLocked(const LlmTranslateRequest& req) {
   if (!session_) throw std::runtime_error("LLM session is closed");
   if (req.prefixIds.empty() && req.suffixIds.empty()) {
     throw std::invalid_argument("LlmSession::translate requires non-empty prefixIds or suffixIds");
@@ -751,7 +811,8 @@ LlmTranslateResult LlmSession::translate(const LlmTranslateRequest& req) {
   res.stats.ttftMs = std::chrono::duration<double, std::milli>(t_first - t_start).count();
 
   std::int64_t current_tok = next_tokens_buf_[slen - 1];
-  std::size_t draft_cursor = 0;
+  gpu::DraftSubsequenceMatcher matcher;
+  matcher.reset(req.draftIds);
   const std::size_t spec_k_max = std::clamp<std::size_t>(req.specDraftLen, 0, 16);
 
   std::vector<std::int64_t> step_inputs;
@@ -763,6 +824,8 @@ LlmTranslateResult LlmSession::translate(const LlmTranslateRequest& req) {
 
   // 3) Autoregressive / Lossless Speculative Decode loop.
   while (!is_stop(current_tok) && res.tokens.size() < req.maxNewTokens) {
+    const std::int32_t prev_tok = res.tokens.empty() ? 0 : res.tokens.back();
+    const bool has_prev = !res.tokens.empty();
     res.tokens.push_back(static_cast<std::int32_t>(current_tok));
     if (res.tokens.size() >= req.maxNewTokens) break;
 
@@ -771,22 +834,10 @@ LlmTranslateResult LlmSession::translate(const LlmTranslateRequest& req) {
     draft_tokens.clear();
     bool drafted_from_bergamot = false;
 
-    // Priority 1: Bergamot draftIds cursor with resync window [draft_cursor .. draft_cursor + 8).
-    if (k_budget > 0 && draft_cursor < req.draftIds.size()) {
-      const std::size_t search_end = std::min(req.draftIds.size(), draft_cursor + 8);
-      for (std::size_t j = draft_cursor; j < search_end; ++j) {
-        if (req.draftIds[j] == current_tok) {
-          draft_cursor = j + 1;
-          const std::size_t avail = std::min(k_budget, req.draftIds.size() - draft_cursor);
-          for (std::size_t d = 0; d < avail; ++d) {
-            const std::int64_t dt = req.draftIds[draft_cursor + d];
-            if (is_stop(dt)) break;
-            draft_tokens.push_back(dt);
-          }
-          drafted_from_bergamot = !draft_tokens.empty();
-          break;
-        }
-      }
+    // Priority 1: Bergamot draftIds 2-gram + 1-gram subsequence matcher.
+    if (k_budget > 0 && !matcher.empty()) {
+      drafted_from_bergamot = matcher.propose(
+          prev_tok, has_prev, static_cast<std::int32_t>(current_tok), k_budget, is_stop, draft_tokens);
     }
 
     // Priority 2: 2/3-gram source prompt lookup from suffixIds.
@@ -843,7 +894,7 @@ LlmTranslateResult LlmSession::translate(const LlmTranslateRequest& req) {
       res.stats.acceptedDraftTokens += accepted;
     }
     if (drafted_from_bergamot) {
-      draft_cursor += accepted;
+      matcher.advance(accepted);
     }
 
     if (res.tokens.size() >= req.maxNewTokens) break;

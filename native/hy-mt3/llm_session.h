@@ -13,6 +13,8 @@
 
 namespace mtran::hy_mt3 {
 
+class DirectCpuLlmEngine;
+
 struct LlmSessionOptions {
   int numLayers = 0;               // 0 = auto-detect from past_key_* inputs
   int numKvHeads = 0;              // 0 = auto-detect from past_key_0 shape (fallback 4)
@@ -34,9 +36,41 @@ struct LlmTranslateRequest {
   std::int64_t eosTokenId = 0;
   std::vector<std::int64_t> stopTokenIds;
   std::size_t maxNewTokens = 1024;
+  float repetitionPenalty = -1.0f;  // < 0 uses manifest recommendedRepetitionPenalty or 1.0
   std::vector<std::int64_t> draftIds;
   bool ngramSpeculative = true;
-  std::size_t specDraftLen = 4;
+  std::size_t specDraftLen = 8;
+};
+
+struct LlmBatchTranslateItem {
+  std::vector<std::int64_t> suffixIds;
+  std::vector<std::int64_t> draftIds;
+  std::size_t maxNewTokens = 1024;
+};
+
+struct LlmBatchTranslateRequest {
+  std::vector<std::int64_t> sharedPrefixIds;
+  std::vector<LlmBatchTranslateItem> items;
+  std::vector<std::int32_t> shortlistIds;
+  std::int64_t eosTokenId = 0;
+  std::vector<std::int64_t> stopTokenIds;
+  float repetitionPenalty = -1.0f;  // < 0 uses manifest recommendedRepetitionPenalty or 1.0
+  bool ngramSpeculative = true;
+  std::size_t specDraftLen = 8;
+};
+
+struct LlmBatchTranslateStats {
+  bool prefixHit = false;
+  std::size_t forwardCalls = 0;
+  std::size_t promptTokens = 0;
+  std::size_t generatedTokens = 0;
+  std::size_t acceptedDraftTokens = 0;
+  double totalMs = 0.0;
+};
+
+struct LlmBatchTranslateResult {
+  std::vector<std::vector<std::int32_t>> tokens;
+  LlmBatchTranslateStats stats;
 };
 
 struct LlmTranslateStats {
@@ -57,7 +91,7 @@ struct LlmTranslateResult {
 
 class LlmSession {
  public:
-  LlmSession() = default;
+  LlmSession();
   ~LlmSession() noexcept;
   LlmSession(const LlmSession&) = delete;
   LlmSession& operator=(const LlmSession&) = delete;
@@ -68,6 +102,7 @@ class LlmSession {
       const LlmSessionOptions& options = {});
 
   LlmTranslateResult translate(const LlmTranslateRequest& req);
+  LlmBatchTranslateResult translateBatch(const LlmBatchTranslateRequest& req);
   void close() noexcept;
 
   std::size_t numLayers() const noexcept { return num_layers_; }
@@ -91,6 +126,7 @@ class LlmSession {
 
   void check(OrtStatus* status);
   void closeLocked() noexcept;
+  LlmTranslateResult translateOrtLocked(const LlmTranslateRequest& req);
   void ensureKvCapacity(std::size_t needed_seq_len);
   void bindStaticKv();
   void runStep(
@@ -157,6 +193,7 @@ class LlmSession {
   std::size_t prefix_cache_capacity_ = 16;
   std::list<PrefixEntry> prefix_lru_;
 
+  std::unique_ptr<DirectCpuLlmEngine> direct_engine_;
   std::mutex exec_mutex_;
 };
 

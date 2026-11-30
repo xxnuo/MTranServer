@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #ifdef _MSC_VER
 #pragma fp_contract(off)
@@ -450,6 +451,617 @@ float dotF32Avx2(const float* a, const float* b, std::size_t n) noexcept {
     res += a[i] * b[i];
   }
   return res;
+}
+
+namespace {
+
+inline __m128i hsum4x256Epi32Avx2(__m256i d0, __m256i d1, __m256i d2, __m256i d3) noexcept {
+  const __m256i t01 = _mm256_hadd_epi32(d0, d1);
+  const __m256i t23 = _mm256_hadd_epi32(d2, d3);
+  const __m256i t = _mm256_hadd_epi32(t01, t23);
+  return _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+}
+
+inline float fp16ToFp32Avx2Scalar(std::uint16_t h) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1Fu;
+  const std::uint32_t mant = h & 0x03FFu;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      std::uint32_t m = mant;
+      std::uint32_t e = 113;
+      while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+      bits = sign | (e << 23) | ((m & 0x03FFu) << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+template <bool Fp16Scales>
+inline float readScaleAvx2(const void* scales, std::size_t idx) noexcept {
+  if constexpr (Fp16Scales) {
+    return fp16ToFp32Avx2Scalar(static_cast<const std::uint16_t*>(scales)[idx]);
+  } else {
+    return static_cast<const float*>(scales)[idx];
+  }
+}
+
+inline __m256 cvtF16x8ToF32x8Avx2(const std::uint16_t* ptr) noexcept {
+  const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+  const __m256i u = _mm256_cvtepu16_epi32(h);
+  const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(u, _mm256_set1_epi32(0x8000)), 16);
+  const __m256i em = _mm256_and_si256(u, _mm256_set1_epi32(0x7FFF));
+  const __m256i is_sub = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x0400), em);
+  const __m256i f_norm = _mm256_add_epi32(_mm256_slli_epi32(em, 13), _mm256_set1_epi32(0x38000000));
+  const __m256i magic_i = _mm256_set1_epi32(0x3F000000);
+  const __m256 sub_f = _mm256_sub_ps(_mm256_castsi256_ps(_mm256_or_si256(magic_i, em)), _mm256_castsi256_ps(magic_i));
+  const __m256i mag_bits = _mm256_blendv_epi8(f_norm, _mm256_castps_si256(sub_f), is_sub);
+  return _mm256_castsi256_ps(_mm256_or_si256(sign, mag_bits));
+}
+
+template <bool Fp16Scales>
+void matmulQ4Block64RangeAvx2Impl(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 32;
+  const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+  const __m256i ones16 = _mm256_set1_epi16(1);
+
+  auto dotQ4 = [&](__m256i we, __m256i wo, __m256i xe, __m256i xo) noexcept {
+    const __m256i d16 = _mm256_add_epi16(_mm256_maddubs_epi16(we, xe), _mm256_maddubs_epi16(wo, xo));
+    return _mm256_madd_epi16(d16, ones16);
+  };
+
+  auto writeOut = [&](std::size_t m, std::size_t r, float v) noexcept {
+    if (bias) v += bias[r];
+    float& dst = out[m * out_stride + r];
+    if (accum) dst += accum_weight * v;
+    else dst = v;
+  };
+
+  if (M == 1) {
+    std::size_t r = row_begin;
+    for (; r + 4 <= row_end; r += 4) {
+      const std::uint8_t* wq0 = w_q4 + (r + 0) * row_qbytes;
+      const std::uint8_t* wq1 = w_q4 + (r + 1) * row_qbytes;
+      const std::uint8_t* wq2 = w_q4 + (r + 2) * row_qbytes;
+      const std::uint8_t* wq3 = w_q4 + (r + 3) * row_qbytes;
+      const std::size_t sb0 = (r + 0) * nb;
+      const std::size_t sb1 = (r + 1) * nb;
+      const std::size_t sb2 = (r + 2) * nb;
+      const std::size_t sb3 = (r + 3) * nb;
+      __m128 acc4 = _mm_setzero_ps();
+      for (std::size_t b = 0; b < nb; ++b) {
+        const __m256i xe = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q_eo + b * 64));
+        const __m256i xo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q_eo + b * 64 + 32));
+        const __m256i p0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq0 + b * 32));
+        const __m256i p1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq1 + b * 32));
+        const __m256i p2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq2 + b * 32));
+        const __m256i p3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq3 + b * 32));
+        const __m256i d0 = dotQ4(_mm256_and_si256(p0, mask_lo), _mm256_and_si256(_mm256_srli_epi16(p0, 4), mask_lo), xe, xo);
+        const __m256i d1 = dotQ4(_mm256_and_si256(p1, mask_lo), _mm256_and_si256(_mm256_srli_epi16(p1, 4), mask_lo), xe, xo);
+        const __m256i d2 = dotQ4(_mm256_and_si256(p2, mask_lo), _mm256_and_si256(_mm256_srli_epi16(p2, 4), mask_lo), xe, xo);
+        const __m256i d3 = dotQ4(_mm256_and_si256(p3, mask_lo), _mm256_and_si256(_mm256_srli_epi16(p3, 4), mask_lo), xe, xo);
+        const __m128i sum4 = _mm_sub_epi32(hsum4x256Epi32Avx2(d0, d1, d2, d3), _mm_set1_epi32(x_sums8[b]));
+        const __m128 ws4 = _mm_setr_ps(
+            readScaleAvx2<Fp16Scales>(w_scales, sb0 + b),
+            readScaleAvx2<Fp16Scales>(w_scales, sb1 + b),
+            readScaleAvx2<Fp16Scales>(w_scales, sb2 + b),
+            readScaleAvx2<Fp16Scales>(w_scales, sb3 + b));
+        acc4 = _mm_fmadd_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(ws4, _mm_set1_ps(x_scales[b])), acc4);
+      }
+      alignas(16) float res[4];
+      _mm_store_ps(res, acc4);
+      writeOut(0, r + 0, res[0]);
+      writeOut(0, r + 1, res[1]);
+      writeOut(0, r + 2, res[2]);
+      writeOut(0, r + 3, res[3]);
+    }
+    for (; r < row_end; ++r) {
+      const std::uint8_t* wq = w_q4 + r * row_qbytes;
+      const std::size_t sb = r * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const __m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq + b * 32));
+        const __m256i xe = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q_eo + b * 64));
+        const __m256i xo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q_eo + b * 64 + 32));
+        const __m256i d = dotQ4(_mm256_and_si256(p, mask_lo), _mm256_and_si256(_mm256_srli_epi16(p, 4), mask_lo), xe, xo);
+        const std::int32_t dot = hsum256Epi32(d) - x_sums8[b];
+        acc += static_cast<float>(dot) * (x_scales[b] * readScaleAvx2<Fp16Scales>(w_scales, sb + b));
+      }
+      writeOut(0, r, acc);
+    }
+    return;
+  }
+
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q4 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    for (std::size_t m0 = 0; m0 < M; m0 += 4) {
+      const std::size_t tile = std::min<std::size_t>(4, M - m0);
+      if (tile == 4) {
+        __m128 acc = _mm_setzero_ps();
+        for (std::size_t b = 0; b < nb; ++b) {
+          const __m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq + b * 32));
+          const __m256i we = _mm256_and_si256(p, mask_lo);
+          const __m256i wo = _mm256_and_si256(_mm256_srli_epi16(p, 4), mask_lo);
+          __m256i d[4];
+          for (std::size_t k = 0; k < 4; ++k) {
+            const std::int8_t* xq = x_q_eo + (m0 + k) * K + b * 64;
+            d[k] = dotQ4(we, wo, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq)),
+                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32)));
+          }
+          const __m128i xsum4 = _mm_setr_epi32(
+              x_sums8[(m0 + 0) * nb + b], x_sums8[(m0 + 1) * nb + b],
+              x_sums8[(m0 + 2) * nb + b], x_sums8[(m0 + 3) * nb + b]);
+          const __m128 xs4 = _mm_setr_ps(
+              x_scales[(m0 + 0) * nb + b], x_scales[(m0 + 1) * nb + b],
+              x_scales[(m0 + 2) * nb + b], x_scales[(m0 + 3) * nb + b]);
+          const __m128i sum = _mm_sub_epi32(hsum4x256Epi32Avx2(d[0], d[1], d[2], d[3]), xsum4);
+          acc = _mm_fmadd_ps(_mm_cvtepi32_ps(sum), _mm_mul_ps(xs4, _mm_set1_ps(readScaleAvx2<Fp16Scales>(w_scales, sb + b))), acc);
+        }
+        alignas(16) float res[4];
+        _mm_store_ps(res, acc);
+        for (std::size_t k = 0; k < 4; ++k) writeOut(m0 + k, r, res[k]);
+      } else {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (std::size_t b = 0; b < nb; ++b) {
+          const __m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq + b * 32));
+          const __m256i we = _mm256_and_si256(p, mask_lo);
+          const __m256i wo = _mm256_and_si256(_mm256_srli_epi16(p, 4), mask_lo);
+          const float ws = readScaleAvx2<Fp16Scales>(w_scales, sb + b);
+          for (std::size_t k = 0; k < tile; ++k) {
+            const std::int8_t* xq = x_q_eo + (m0 + k) * K + b * 64;
+            const __m256i d = dotQ4(we, wo, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32)));
+            const std::int32_t dot = hsum256Epi32(d) - x_sums8[(m0 + k) * nb + b];
+            acc[k] += static_cast<float>(dot) * (x_scales[(m0 + k) * nb + b] * ws);
+          }
+        }
+        for (std::size_t k = 0; k < tile; ++k) writeOut(m0 + k, r, acc[k]);
+      }
+    }
+  }
+}
+
+template <bool Fp16Scales>
+void matmulQ2Block64RangeAvx2Impl(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 16;
+  const __m128i mask2 = _mm_set1_epi8(0x03);
+  const __m256i ones16 = _mm256_set1_epi16(1);
+
+  auto unpackQ2 = [&](const std::uint8_t* ptr, __m256i& w01, __m256i& w23) noexcept {
+    const __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+    w01 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(p, mask2)),
+                                  _mm_and_si128(_mm_srli_epi16(p, 2), mask2), 1);
+    w23 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(_mm_srli_epi16(p, 4), mask2)),
+                                  _mm_and_si128(_mm_srli_epi16(p, 6), mask2), 1);
+  };
+
+  auto dotQ2 = [&](__m256i w01, __m256i w23, __m256i x01, __m256i x23) noexcept {
+    const __m256i d16 = _mm256_add_epi16(_mm256_maddubs_epi16(w01, x01), _mm256_maddubs_epi16(w23, x23));
+    return _mm256_madd_epi16(d16, ones16);
+  };
+
+  auto writeOut = [&](std::size_t m, std::size_t r, float v) noexcept {
+    if (bias) v += bias[r];
+    float& dst = out[m * out_stride + r];
+    if (accum) dst += accum_weight * v;
+    else dst = v;
+  };
+
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q2 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    for (std::size_t m0 = 0; m0 < M; m0 += 4) {
+      const std::size_t tile = std::min<std::size_t>(4, M - m0);
+      if (tile == 4) {
+        __m128 acc = _mm_setzero_ps();
+        for (std::size_t b = 0; b < nb; ++b) {
+          __m256i w01, w23;
+          unpackQ2(wq + b * 16, w01, w23);
+          __m256i d[4];
+          for (std::size_t k = 0; k < 4; ++k) {
+            const std::int8_t* xq = x_q_m4 + (m0 + k) * K + b * 64;
+            d[k] = dotQ2(w01, w23, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq)),
+                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32)));
+          }
+          const __m128i xsum4 = _mm_setr_epi32(
+              x_sums2[(m0 + 0) * nb + b], x_sums2[(m0 + 1) * nb + b],
+              x_sums2[(m0 + 2) * nb + b], x_sums2[(m0 + 3) * nb + b]);
+          const __m128 xs4 = _mm_setr_ps(
+              x_scales[(m0 + 0) * nb + b], x_scales[(m0 + 1) * nb + b],
+              x_scales[(m0 + 2) * nb + b], x_scales[(m0 + 3) * nb + b]);
+          const __m128i sum = _mm_sub_epi32(hsum4x256Epi32Avx2(d[0], d[1], d[2], d[3]), xsum4);
+          acc = _mm_fmadd_ps(_mm_cvtepi32_ps(sum), _mm_mul_ps(xs4, _mm_set1_ps(readScaleAvx2<Fp16Scales>(w_scales, sb + b))), acc);
+        }
+        alignas(16) float res[4];
+        _mm_store_ps(res, acc);
+        for (std::size_t k = 0; k < 4; ++k) writeOut(m0 + k, r, res[k]);
+      } else {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (std::size_t b = 0; b < nb; ++b) {
+          __m256i w01, w23;
+          unpackQ2(wq + b * 16, w01, w23);
+          const float ws = readScaleAvx2<Fp16Scales>(w_scales, sb + b);
+          for (std::size_t k = 0; k < tile; ++k) {
+            const std::int8_t* xq = x_q_m4 + (m0 + k) * K + b * 64;
+            const __m256i d = dotQ2(w01, w23, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32)));
+            const std::int32_t dot = hsum256Epi32(d) - x_sums2[(m0 + k) * nb + b];
+            acc[k] += static_cast<float>(dot) * (x_scales[(m0 + k) * nb + b] * ws);
+          }
+        }
+        for (std::size_t k = 0; k < tile; ++k) writeOut(m0 + k, r, acc[k]);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void quantizeRowBlock64Mod4Avx2(
+    const float* x,
+    std::size_t H,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept {
+  const std::size_t nb = H / 64;
+  const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i two8 = _mm256_set1_epi8(2);
+  const __m256i shuf_m4 = _mm256_setr_epi8(
+      0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+      0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+  const __m256i perm_contig = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float* xb = x + b * 64;
+    __m256 vmax = _mm256_setzero_ps();
+    for (std::size_t j = 0; j < 64; j += 8) {
+      vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(xb + j), abs_mask));
+    }
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float mx = _mm_cvtss_f32(m4);
+    const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+    const float inv_scale = mx > 0.0f ? 127.0f / mx : 0.0f;
+    x_scales[b] = scale;
+
+    const __m256 vinv = _mm256_set1_ps(inv_scale);
+    const __m256 vmin = _mm256_set1_ps(-127.0f);
+    const __m256 vmax_q = _mm256_set1_ps(127.0f);
+    __m256i q_vecs[2];
+    for (std::size_t half = 0; half < 2; ++half) {
+      const float* xh = xb + half * 32;
+      __m256i qi[4];
+      for (int g = 0; g < 4; ++g) {
+        __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xh + g * 8), vinv);
+        v = _mm256_max_ps(vmin, _mm256_min_ps(vmax_q, v));
+        v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        qi[g] = _mm256_cvtps_epi32(v);
+      }
+      const __m256i p01 = _mm256_packs_epi32(qi[0], qi[1]);
+      const __m256i p23 = _mm256_packs_epi32(qi[2], qi[3]);
+      q_vecs[half] = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm_contig);
+    }
+
+    const __m256i sum16 = _mm256_add_epi16(
+        _mm256_maddubs_epi16(two8, q_vecs[0]),
+        _mm256_maddubs_epi16(two8, q_vecs[1]));
+    x_sums2[b] = hsum256Epi32(_mm256_madd_epi16(sum16, ones16));
+
+    const __m256i s0 = _mm256_shuffle_epi8(q_vecs[0], shuf_m4);
+    const __m256i s1 = _mm256_shuffle_epi8(q_vecs[1], shuf_m4);
+    const __m256i m01 = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi32(s0, s1), perm_contig);
+    const __m256i m23 = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi32(s0, s1), perm_contig);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(x_q_m4 + b * 64 + 0), m01);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(x_q_m4 + b * 64 + 32), m23);
+  }
+}
+
+void matmulQ4Block64RangeAvx2(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (fp16_scales) {
+    matmulQ4Block64RangeAvx2Impl<true>(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+  } else {
+    matmulQ4Block64RangeAvx2Impl<false>(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+  }
+}
+
+void matmulQ2Block64RangeAvx2(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (fp16_scales) {
+    matmulQ2Block64RangeAvx2Impl<true>(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+  } else {
+    matmulQ2Block64RangeAvx2Impl<false>(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+  }
+}
+
+void rmsNormRowAvx2(
+    const float* x,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* out) noexcept {
+  __m256 sq0 = _mm256_setzero_ps();
+  __m256 sq1 = _mm256_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 16 <= H; i += 16) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+    sq0 = _mm256_fmadd_ps(v0, v0, sq0);
+    sq1 = _mm256_fmadd_ps(v1, v1, sq1);
+  }
+  __m256 sq = _mm256_add_ps(sq0, sq1);
+  for (; i + 8 <= H; i += 8) {
+    const __m256 v = _mm256_loadu_ps(x + i);
+    sq = _mm256_fmadd_ps(v, v, sq);
+  }
+  float sum_sq = hsum256Ps(sq);
+  for (; i < H; ++i) sum_sq += x[i] * x[i];
+  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+  const __m256 vinv = _mm256_set1_ps(inv);
+  i = 0;
+  for (; i + 16 <= H; i += 16) {
+    _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i), vinv), _mm256_loadu_ps(w + i)));
+    _mm256_storeu_ps(out + i + 8, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vinv), _mm256_loadu_ps(w + i + 8)));
+  }
+  for (; i + 8 <= H; i += 8) {
+    _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i), vinv), _mm256_loadu_ps(w + i)));
+  }
+  for (; i < H; ++i) out[i] = x[i] * inv * w[i];
+}
+
+void skipRmsNormRowAvx2(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out) noexcept {
+  __m256 sq0 = _mm256_setzero_ps();
+  __m256 sq1 = _mm256_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 16 <= H; i += 16) {
+    const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(residual + i), _mm256_loadu_ps(branch_out + i));
+    const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(residual + i + 8), _mm256_loadu_ps(branch_out + i + 8));
+    _mm256_storeu_ps(residual + i, s0);
+    _mm256_storeu_ps(residual + i + 8, s1);
+    sq0 = _mm256_fmadd_ps(s0, s0, sq0);
+    sq1 = _mm256_fmadd_ps(s1, s1, sq1);
+  }
+  __m256 sq = _mm256_add_ps(sq0, sq1);
+  for (; i + 8 <= H; i += 8) {
+    const __m256 s = _mm256_add_ps(_mm256_loadu_ps(residual + i), _mm256_loadu_ps(branch_out + i));
+    _mm256_storeu_ps(residual + i, s);
+    sq = _mm256_fmadd_ps(s, s, sq);
+  }
+  float sum_sq = hsum256Ps(sq);
+  for (; i < H; ++i) {
+    const float s = residual[i] + branch_out[i];
+    residual[i] = s;
+    sum_sq += s * s;
+  }
+  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+  const __m256 vinv = _mm256_set1_ps(inv);
+  i = 0;
+  for (; i + 16 <= H; i += 16) {
+    _mm256_storeu_ps(normed_out + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(residual + i), vinv), _mm256_loadu_ps(w + i)));
+    _mm256_storeu_ps(normed_out + i + 8, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(residual + i + 8), vinv), _mm256_loadu_ps(w + i + 8)));
+  }
+  for (; i + 8 <= H; i += 8) {
+    _mm256_storeu_ps(normed_out + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(residual + i), vinv), _mm256_loadu_ps(w + i)));
+  }
+  for (; i < H; ++i) normed_out[i] = residual[i] * inv * w[i];
+}
+
+void f32ToF16VecAvx2(const float* src, std::uint16_t* dst, std::size_t n) noexcept {
+  for (std::size_t i = 0; i < n; ++i) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &src[i], sizeof(bits));
+    const std::uint32_t sign = (bits >> 16) & 0x8000u;
+    const std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xFFu) - 112;
+    const std::uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+      if (exp < -10) dst[i] = static_cast<std::uint16_t>(sign);
+      else {
+        const std::uint32_t m = (mant | 0x00800000u) >> static_cast<std::uint32_t>(1 - exp);
+        dst[i] = static_cast<std::uint16_t>(sign | ((m + 0x00001000u) >> 13));
+      }
+    } else if (exp >= 31) {
+      dst[i] = static_cast<std::uint16_t>(sign | (((bits & 0x7FFFFFFFu) > 0x7F800000u) ? 0x7E00u : 0x7C00u));
+    } else {
+      const std::uint32_t rounded = ((static_cast<std::uint32_t>(exp) << 23) | mant) + 0x00001000u;
+      const std::uint32_t r_exp = (rounded >> 23) & 0xFFu;
+      dst[i] = (r_exp >= 31)
+          ? static_cast<std::uint16_t>(sign | 0x7C00u)
+          : static_cast<std::uint16_t>(sign | (r_exp << 10) | ((rounded >> 13) & 0x03FFu));
+    }
+  }
+}
+
+void gqaAttentionGroupF16Avx2(
+    const float* q_token,
+    const std::uint16_t* k_head_base,
+    const std::uint16_t* v_head_base,
+    std::size_t valid_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept {
+  if (head_dim == 128 && num_q_in_group <= 8) {
+    alignas(32) float q_buf[8][128];
+    alignas(32) float o_buf[8][128];
+    float m_arr[8];
+    float l_arr[8];
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      std::memcpy(q_buf[g], q_token + (qh_start + g) * 128, 128 * sizeof(float));
+      std::memset(o_buf[g], 0, 128 * sizeof(float));
+      m_arr[g] = -1e30f;
+      l_arr[g] = 0.0f;
+    }
+
+    for (std::size_t t = 0; t < valid_len; ++t) {
+      const std::uint16_t* kt = k_head_base + t * 128;
+      alignas(32) float kf[128];
+      for (std::size_t d = 0; d < 128; d += 8) {
+        _mm256_store_ps(kf + d, cvtF16x8ToF32x8Avx2(kt + d));
+      }
+
+      float alphas[8], betas[8];
+      for (std::size_t g = 0; g < num_q_in_group; ++g) {
+        __m256 s0 = _mm256_setzero_ps();
+        __m256 s1 = _mm256_setzero_ps();
+        for (std::size_t d = 0; d < 128; d += 16) {
+          s0 = _mm256_fmadd_ps(_mm256_load_ps(q_buf[g] + d), _mm256_load_ps(kf + d), s0);
+          s1 = _mm256_fmadd_ps(_mm256_load_ps(q_buf[g] + d + 8), _mm256_load_ps(kf + d + 8), s1);
+        }
+        const float score = hsum256Ps(_mm256_add_ps(s0, s1)) * scale;
+        const float m_new = std::max(m_arr[g], score);
+        const float alpha = std::exp(m_arr[g] - m_new);
+        const float beta = std::exp(score - m_new);
+        l_arr[g] = l_arr[g] * alpha + beta;
+        m_arr[g] = m_new;
+        alphas[g] = alpha;
+        betas[g] = beta;
+      }
+
+      const std::uint16_t* vt = v_head_base + t * 128;
+      for (std::size_t d = 0; d < 128; d += 8) {
+        const __m256 vv = cvtF16x8ToF32x8Avx2(vt + d);
+        for (std::size_t g = 0; g < num_q_in_group; ++g) {
+          const __m256 va = _mm256_set1_ps(alphas[g]);
+          const __m256 vb = _mm256_set1_ps(betas[g]);
+          const __m256 vo = _mm256_load_ps(o_buf[g] + d);
+          _mm256_store_ps(o_buf[g] + d, _mm256_fmadd_ps(vb, vv, _mm256_mul_ps(vo, va)));
+        }
+      }
+    }
+
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      const float inv_l = l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f;
+      const __m256 vinv = _mm256_set1_ps(inv_l);
+      float* dst = attn_token + (qh_start + g) * 128;
+      for (std::size_t d = 0; d < 128; d += 8) {
+        _mm256_storeu_ps(dst + d, _mm256_mul_ps(_mm256_load_ps(o_buf[g] + d), vinv));
+      }
+    }
+    return;
+  }
+
+  // Generic head_dim / group fallback.
+  std::vector<float> o_buf(num_q_in_group * head_dim, 0.0f);
+  std::vector<float> m_arr(num_q_in_group, -1e30f);
+  std::vector<float> l_arr(num_q_in_group, 0.0f);
+  std::vector<float> kf(head_dim), vf(head_dim);
+  for (std::size_t t = 0; t < valid_len; ++t) {
+    const std::uint16_t* kt = k_head_base + t * head_dim;
+    const std::uint16_t* vt = v_head_base + t * head_dim;
+    for (std::size_t d = 0; d < head_dim; d += 8) {
+      if (d + 8 <= head_dim) {
+        _mm256_storeu_ps(kf.data() + d, cvtF16x8ToF32x8Avx2(kt + d));
+        _mm256_storeu_ps(vf.data() + d, cvtF16x8ToF32x8Avx2(vt + d));
+      } else {
+        for (std::size_t j = d; j < head_dim; ++j) {
+          kf[j] = fp16ToFp32Avx2Scalar(kt[j]);
+          vf[j] = fp16ToFp32Avx2Scalar(vt[j]);
+        }
+      }
+    }
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      const float* qg = q_token + (qh_start + g) * head_dim;
+      const float score = dotF32Avx2(qg, kf.data(), head_dim) * scale;
+      const float m_new = std::max(m_arr[g], score);
+      const float alpha = std::exp(m_arr[g] - m_new);
+      const float beta = std::exp(score - m_new);
+      l_arr[g] = l_arr[g] * alpha + beta;
+      m_arr[g] = m_new;
+      float* og = o_buf.data() + g * head_dim;
+      for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+    }
+  }
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    const float inv_l = l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f;
+    float* dst = attn_token + (qh_start + g) * head_dim;
+    const float* og = o_buf.data() + g * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) dst[d] = og[d] * inv_l;
+  }
 }
 
 }  // namespace mtran::hy_mt3::ops::detail

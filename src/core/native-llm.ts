@@ -22,9 +22,41 @@ export type LlmTranslateRequest = {
   eosTokenId: number;
   stopTokenIds?: Int32Array | number[];
   maxNewTokens?: number;
+  repetitionPenalty?: number;
   draftIds?: Int32Array | BigInt64Array | number[] | null;
   ngramSpeculative?: boolean;
   specDraftLen?: number;
+};
+
+export type LlmBatchTranslateItem = {
+  suffixIds: Int32Array | BigInt64Array | number[];
+  draftIds?: Int32Array | BigInt64Array | number[] | null;
+  maxNewTokens?: number;
+};
+
+export type LlmBatchTranslateRequest = {
+  sharedPrefixIds?: Int32Array | BigInt64Array | number[];
+  items: LlmBatchTranslateItem[];
+  shortlistIds?: Int32Array | null;
+  eosTokenId: number;
+  stopTokenIds?: Int32Array | number[];
+  repetitionPenalty?: number;
+  ngramSpeculative?: boolean;
+  specDraftLen?: number;
+};
+
+export type LlmBatchTranslateStats = {
+  prefixHit: boolean;
+  forwardCalls: number;
+  promptTokens: number;
+  generatedTokens: number;
+  acceptedDraftTokens: number;
+  totalMs: number;
+};
+
+export type LlmBatchTranslateResult = {
+  tokens: Int32Array[];
+  stats: LlmBatchTranslateStats;
 };
 
 export type LlmTranslateStats = {
@@ -46,6 +78,7 @@ export type LlmTranslateResult = {
 export type NativeLlmSession = {
   backend: string;
   translate(request: LlmTranslateRequest): Promise<LlmTranslateResult>;
+  translateBatch?(request: LlmBatchTranslateRequest): Promise<LlmBatchTranslateResult>;
   close(): Promise<void>;
 };
 
@@ -61,7 +94,9 @@ export async function createNativeLlmSession(
   model: string,
   options: LlmInitOptions = {},
 ): Promise<NativeLlmSession | undefined> {
-  const binding = loadNativeBinding();
+  const binding = loadNativeBinding() as (ReturnType<typeof loadNativeBinding> & {
+    llmTranslateBatch?: (handle: object, request: LlmBatchTranslateRequest) => Promise<LlmBatchTranslateResult>;
+  }) | undefined;
   if (!binding || binding.llmVersion !== 1 || !binding.llmInit || !binding.llmTranslate || !binding.llmClose) return;
   try {
     const library = resolveOrtLibraryPath();
@@ -78,6 +113,18 @@ export async function createNativeLlmSession(
           throw new NativeRunError(String(error));
         }
       },
+      ...(binding.llmTranslateBatch
+        ? {
+            translateBatch: async (request: LlmBatchTranslateRequest) => {
+              if (closed) throw new Error('LLM session is closing');
+              try {
+                return await binding.llmTranslateBatch!(handle, request);
+              } catch (error) {
+                throw new NativeRunError(String(error));
+              }
+            },
+          }
+        : {}),
       close: () => (closed ??= binding.llmClose!(handle)),
     };
   } catch (error) {

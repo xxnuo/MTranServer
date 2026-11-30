@@ -11,7 +11,7 @@ export function nativeInputHashes(root = process.cwd()): Record<string, string> 
   const sources = new Set([
     'addon.cc', 'ssru_op.cc', 'ssru.cc', 'encoder.cc', 'ops.cc', 'pcore_pool.cc',
     'packed.cc', 'packed_vnni.cc', 'packed_avx512vnni.cc',
-    'llm_ops.cc', 'llm_ops_avx2.cc', 'llm_ops_vnni.cc', 'llm_session.cc',
+    'llm_ops.cc', 'llm_ops_avx2.cc', 'llm_ops_vnni.cc', 'cpu_llm.cc', 'llm_session.cc',
     'cuda_llm.cu', 'metal_llm.mm',
   ]);
   function visit(directory: string) {

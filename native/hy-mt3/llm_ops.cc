@@ -319,19 +319,64 @@ inline float applyRepPenalty(float logit, float rep_penalty) noexcept {
   return logit > 0.0f ? logit / rep_penalty : logit * rep_penalty;
 }
 
-void moeExpertMatvecQ4Scalar(
+inline float fp16ToFp32Ops(std::uint16_t h) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1Fu;
+  const std::uint32_t mant = h & 0x03FFu;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) bits = sign;
+    else {
+      std::uint32_t m = mant;
+      std::uint32_t e = 113;
+      while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+      bits = sign | (e << 23) | ((m & 0x03FFu) << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+inline std::uint16_t fp32ToFp16Ops(float f) noexcept {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const std::uint32_t sign = (bits >> 16) & 0x8000u;
+  const std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xFFu) - 112;
+  const std::uint32_t mant = bits & 0x007FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<std::uint16_t>(sign);
+    const std::uint32_t m = (mant | 0x00800000u) >> static_cast<std::uint32_t>(1 - exp);
+    return static_cast<std::uint16_t>(sign | ((m + 0x00001000u) >> 13));
+  }
+  if (exp >= 31) {
+    return static_cast<std::uint16_t>(sign | (((bits & 0x7FFFFFFFu) > 0x7F800000u) ? 0x7E00u : 0x7C00u));
+  }
+  const std::uint32_t rounded = ((static_cast<std::uint32_t>(exp) << 23) | mant) + 0x00001000u;
+  const std::uint32_t r_exp = (rounded >> 23) & 0xFFu;
+  return (r_exp >= 31)
+      ? static_cast<std::uint16_t>(sign | 0x7C00u)
+      : static_cast<std::uint16_t>(sign | (r_exp << 10) | ((rounded >> 13) & 0x03FFu));
+}
+
+void moeExpertMatvecQ4Fp32OrFp16Scalar(
     const float* x,
     const std::uint8_t* qdata,
-    const float* scales,
+    const void* scales,
+    bool fp16_scales,
     std::size_t rows,
     std::size_t cols,
-    float weight,
-    bool accum,
     float* out) noexcept {
   const std::size_t nb = cols / 64;
+  const auto* s16 = static_cast<const std::uint16_t*>(scales);
+  const auto* s32 = static_cast<const float*>(scales);
   for (std::size_t r = 0; r < rows; ++r) {
     const std::uint8_t* rq = qdata + r * nb * 32;
-    const float* rs = scales + r * nb;
+    const std::size_t sb = r * nb;
     float sum = 0.0f;
     for (std::size_t b = 0; b < nb; ++b) {
       const std::uint8_t* qp = rq + b * 32;
@@ -342,26 +387,27 @@ void moeExpertMatvecQ4Scalar(
         bsum += static_cast<float>(static_cast<int>(p & 0x0Fu) - 8) * xb[2 * j] +
                 static_cast<float>(static_cast<int>(p >> 4) - 8) * xb[2 * j + 1];
       }
-      sum += bsum * rs[b];
+      const float sc = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
+      sum += bsum * sc;
     }
-    if (accum) out[r] += weight * sum;
-    else out[r] = sum;
+    out[r] = sum;
   }
 }
 
-void moeExpertMatvecQ2Scalar(
+void moeExpertMatvecQ2Fp32OrFp16Scalar(
     const float* x,
     const std::uint8_t* qdata,
-    const float* scales,
+    const void* scales,
+    bool fp16_scales,
     std::size_t rows,
     std::size_t cols,
-    float weight,
-    bool accum,
     float* out) noexcept {
   const std::size_t nb = cols / 64;
+  const auto* s16 = static_cast<const std::uint16_t*>(scales);
+  const auto* s32 = static_cast<const float*>(scales);
   for (std::size_t r = 0; r < rows; ++r) {
     const std::uint8_t* rq = qdata + r * nb * 16;
-    const float* rs = scales + r * nb;
+    const std::size_t sb = r * nb;
     float sum = 0.0f;
     for (std::size_t b = 0; b < nb; ++b) {
       const std::uint8_t* qp = rq + b * 16;
@@ -374,10 +420,311 @@ void moeExpertMatvecQ2Scalar(
                 static_cast<float>(static_cast<int>((p >> 4) & 0x03u) - 2) * xb[4 * j + 2] +
                 static_cast<float>(static_cast<int>((p >> 6) & 0x03u) - 2) * xb[4 * j + 3];
       }
-      sum += bsum * rs[b];
+      const float sc = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
+      sum += bsum * sc;
     }
-    if (accum) out[r] += weight * sum;
-    else out[r] = sum;
+    out[r] = sum;
+  }
+}
+
+void quantizeRowBlock64Mod4Scalar(
+    const float* x,
+    std::size_t H,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept {
+  const std::size_t nb = H / 64;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float* xb = x + b * 64;
+    float mx = 0.0f;
+    for (std::size_t j = 0; j < 64; ++j) mx = std::max(mx, std::abs(xb[j]));
+    const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+    const float inv_scale = mx > 0.0f ? 127.0f / mx : 0.0f;
+    x_scales[b] = scale;
+    std::int32_t sum_q = 0;
+    for (std::size_t j = 0; j < 16; ++j) {
+      for (std::size_t lane = 0; lane < 4; ++lane) {
+        const float v = std::clamp(std::nearbyint(xb[4 * j + lane] * inv_scale), -127.0f, 127.0f);
+        const auto q = static_cast<std::int8_t>(v);
+        x_q_m4[b * 64 + lane * 16 + j] = q;
+        sum_q += static_cast<std::int32_t>(q);
+      }
+    }
+    x_sums2[b] = 2 * sum_q;
+  }
+}
+
+void matmulQ4Block64RangeScalar(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 32;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+#endif
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q4 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_eo + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = x_sums8 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* qp = wq + b * 32;
+        const std::int8_t* xe = xq + b * 64;
+        const std::int8_t* xo = xe + 32;
+        std::int32_t dot = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        int32x4_t vacc = vdupq_n_s32(0);
+        for (std::size_t j = 0; j < 32; j += 16) {
+          const uint8x16_t p = vld1q_u8(qp + j);
+          const int8x16_t we = vreinterpretq_s8_u8(vandq_u8(p, mask_lo));
+          const int8x16_t wo = vreinterpretq_s8_u8(vshrq_n_u8(p, 4));
+          const int8x16_t ve = vld1q_s8(xe + j);
+          const int8x16_t vo = vld1q_s8(xo + j);
+#ifdef __ARM_FEATURE_DOTPROD
+          vacc = vdotq_s32(vacc, we, ve);
+          vacc = vdotq_s32(vacc, wo, vo);
+#else
+          int16x8_t m16 = vmull_s8(vget_low_s8(we), vget_low_s8(ve));
+          m16 = vmlal_s8(m16, vget_high_s8(we), vget_high_s8(ve));
+          m16 = vmlal_s8(m16, vget_low_s8(wo), vget_low_s8(vo));
+          m16 = vmlal_s8(m16, vget_high_s8(wo), vget_high_s8(vo));
+          vacc = vpadalq_s16(vacc, m16);
+#endif
+        }
+        dot = vaddvq_s32(vacc) - xsum[b];
+#else
+        for (std::size_t j = 0; j < 32; ++j) {
+          const std::uint8_t p = qp[j];
+          dot += static_cast<std::int32_t>(p & 0x0Fu) * static_cast<std::int32_t>(xe[j]) +
+                 static_cast<std::int32_t>(p >> 4) * static_cast<std::int32_t>(xo[j]);
+        }
+        dot -= xsum[b];
+#endif
+        const float ws = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+void matmulQ2Block64RangeScalar(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 16;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const uint8x16_t mask2 = vdupq_n_u8(0x03);
+#endif
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q2 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = x_sums2 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* qp = wq + b * 16;
+        const std::int8_t* xb = xq + b * 64;
+        std::int32_t dot = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const uint8x16_t p = vld1q_u8(qp);
+        const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(p, mask2));
+        const int8x16_t w1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p, 2), mask2));
+        const int8x16_t w2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p, 4), mask2));
+        const int8x16_t w3 = vreinterpretq_s8_u8(vshrq_n_u8(p, 6));
+        const int8x16_t x0 = vld1q_s8(xb + 0);
+        const int8x16_t x1 = vld1q_s8(xb + 16);
+        const int8x16_t x2 = vld1q_s8(xb + 32);
+        const int8x16_t x3 = vld1q_s8(xb + 48);
+#ifdef __ARM_FEATURE_DOTPROD
+        int32x4_t vacc = vdupq_n_s32(0);
+        vacc = vdotq_s32(vacc, w0, x0);
+        vacc = vdotq_s32(vacc, w1, x1);
+        vacc = vdotq_s32(vacc, w2, x2);
+        vacc = vdotq_s32(vacc, w3, x3);
+        dot = vaddvq_s32(vacc) - xsum[b];
+#else
+        int16x8_t m0 = vmull_s8(vget_low_s8(w0), vget_low_s8(x0));
+        m0 = vmlal_s8(m0, vget_high_s8(w0), vget_high_s8(x0));
+        m0 = vmlal_s8(m0, vget_low_s8(w1), vget_low_s8(x1));
+        m0 = vmlal_s8(m0, vget_high_s8(w1), vget_high_s8(x1));
+        int16x8_t m1 = vmull_s8(vget_low_s8(w2), vget_low_s8(x2));
+        m1 = vmlal_s8(m1, vget_high_s8(w2), vget_high_s8(x2));
+        m1 = vmlal_s8(m1, vget_low_s8(w3), vget_low_s8(x3));
+        m1 = vmlal_s8(m1, vget_high_s8(w3), vget_high_s8(x3));
+        dot = vaddvq_s32(vaddq_s32(vpaddlq_s16(m0), vpaddlq_s16(m1))) - xsum[b];
+#endif
+#else
+        for (std::size_t j = 0; j < 16; ++j) {
+          const std::uint8_t p = qp[j];
+          dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
+                 static_cast<std::int32_t>((p >> 2) & 0x03u) * static_cast<std::int32_t>(xb[16 + j]) +
+                 static_cast<std::int32_t>((p >> 4) & 0x03u) * static_cast<std::int32_t>(xb[32 + j]) +
+                 static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
+        }
+        dot -= xsum[b];
+#endif
+        const float ws = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+void rmsNormRowScalar(const float* x, const float* w, std::size_t H, float eps, float* out) noexcept {
+  float sum_sq = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
+  std::size_t i = 0;
+  for (; i + 8 <= H; i += 8) {
+    const float32x4_t a = vld1q_f32(x + i);
+    const float32x4_t b = vld1q_f32(x + i + 4);
+    v0 = vfmaq_f32(v0, a, a);
+    v1 = vfmaq_f32(v1, b, b);
+  }
+  sum_sq = vaddvq_f32(vaddq_f32(v0, v1));
+  for (; i < H; ++i) sum_sq += x[i] * x[i];
+  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+  const float32x4_t vinv = vdupq_n_f32(inv);
+  for (i = 0; i + 4 <= H; i += 4) {
+    vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i)));
+  }
+  for (; i < H; ++i) out[i] = x[i] * inv * w[i];
+#else
+  for (std::size_t i = 0; i < H; ++i) sum_sq += x[i] * x[i];
+  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+  for (std::size_t i = 0; i < H; ++i) out[i] = x[i] * inv * w[i];
+#endif
+}
+
+void skipRmsNormRowScalar(float* residual, const float* branch_out, const float* w, std::size_t H, float eps, float* normed_out) noexcept {
+  float sum_sq = 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
+  std::size_t i = 0;
+  for (; i + 8 <= H; i += 8) {
+    const float32x4_t s0 = vaddq_f32(vld1q_f32(residual + i), vld1q_f32(branch_out + i));
+    const float32x4_t s1 = vaddq_f32(vld1q_f32(residual + i + 4), vld1q_f32(branch_out + i + 4));
+    vst1q_f32(residual + i, s0);
+    vst1q_f32(residual + i + 4, s1);
+    v0 = vfmaq_f32(v0, s0, s0);
+    v1 = vfmaq_f32(v1, s1, s1);
+  }
+  sum_sq = vaddvq_f32(vaddq_f32(v0, v1));
+  for (; i < H; ++i) {
+    const float s = residual[i] + branch_out[i];
+    residual[i] = s;
+    sum_sq += s * s;
+  }
+  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+  const float32x4_t vinv = vdupq_n_f32(inv);
+  for (i = 0; i + 4 <= H; i += 4) {
+    vst1q_f32(normed_out + i, vmulq_f32(vmulq_f32(vld1q_f32(residual + i), vinv), vld1q_f32(w + i)));
+  }
+  for (; i < H; ++i) normed_out[i] = residual[i] * inv * w[i];
+#else
+  for (std::size_t i = 0; i < H; ++i) {
+    const float s = residual[i] + branch_out[i];
+    residual[i] = s;
+    sum_sq += s * s;
+  }
+  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+  for (std::size_t i = 0; i < H; ++i) normed_out[i] = residual[i] * inv * w[i];
+#endif
+}
+
+void gqaAttentionGroupF16Scalar(
+    const float* q_token,
+    const std::uint16_t* k_head_base,
+    const std::uint16_t* v_head_base,
+    std::size_t valid_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept {
+  std::vector<float> o_buf(num_q_in_group * head_dim, 0.0f);
+  std::vector<float> m_arr(num_q_in_group, -1e30f);
+  std::vector<float> l_arr(num_q_in_group, 0.0f);
+  std::vector<float> kf(head_dim), vf(head_dim);
+  for (std::size_t t = 0; t < valid_len; ++t) {
+    const std::uint16_t* kt = k_head_base + t * head_dim;
+    const std::uint16_t* vt = v_head_base + t * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      kf[d] = fp16ToFp32Ops(kt[d]);
+      vf[d] = fp16ToFp32Ops(vt[d]);
+    }
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      const float* qg = q_token + (qh_start + g) * head_dim;
+      const float score = dotF32Scalar(qg, kf.data(), head_dim) * scale;
+      const float m_new = std::max(m_arr[g], score);
+      const float alpha = std::exp(m_arr[g] - m_new);
+      const float beta = std::exp(score - m_new);
+      l_arr[g] = l_arr[g] * alpha + beta;
+      m_arr[g] = m_new;
+      float* og = o_buf.data() + g * head_dim;
+#if defined(__aarch64__) || defined(_M_ARM64)
+      const float32x4_t va = vdupq_n_f32(alpha);
+      const float32x4_t vb = vdupq_n_f32(beta);
+      std::size_t d = 0;
+      for (; d + 4 <= head_dim; d += 4) {
+        vst1q_f32(og + d, vfmaq_f32(vmulq_f32(vld1q_f32(og + d), va), vb, vld1q_f32(vf.data() + d)));
+      }
+      for (; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+#else
+      for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+#endif
+    }
+  }
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    const float inv_l = l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f;
+    float* dst = attn_token + (qh_start + g) * head_dim;
+    const float* og = o_buf.data() + g * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) dst[d] = og[d] * inv_l;
   }
 }
 
@@ -480,14 +827,23 @@ std::shared_ptr<MmapMoeArchive> MmapMoeArchive::open(const std::string& path) {
   }
 
   const std::size_t bytes_per_block = h.bits == 4 ? 32 : 16;
+  const std::size_t scale_bytes = (h.flags & 1u) ? sizeof(std::uint16_t) : sizeof(float);
+  const bool fused_gu = (h.flags & 2u) != 0;
   const std::size_t nb_h = h.hiddenSize / 64;
   const std::size_t nb_i = h.moeInterSize / 64;
-  archive->gate_q_bytes_ = static_cast<std::size_t>(h.moeInterSize) * nb_h * bytes_per_block;
-  archive->gate_bytes_ = archive->gate_q_bytes_ + static_cast<std::size_t>(h.moeInterSize) * nb_h * sizeof(float);
-  archive->up_q_bytes_ = archive->gate_q_bytes_;
-  archive->up_bytes_ = archive->gate_bytes_;
+  if (fused_gu) {
+    archive->gate_q_bytes_ = 2 * static_cast<std::size_t>(h.moeInterSize) * nb_h * bytes_per_block;
+    archive->gate_bytes_ = archive->gate_q_bytes_ + 2 * static_cast<std::size_t>(h.moeInterSize) * nb_h * scale_bytes;
+    archive->up_q_bytes_ = 0;
+    archive->up_bytes_ = 0;
+  } else {
+    archive->gate_q_bytes_ = static_cast<std::size_t>(h.moeInterSize) * nb_h * bytes_per_block;
+    archive->gate_bytes_ = archive->gate_q_bytes_ + static_cast<std::size_t>(h.moeInterSize) * nb_h * scale_bytes;
+    archive->up_q_bytes_ = archive->gate_q_bytes_;
+    archive->up_bytes_ = archive->gate_bytes_;
+  }
   archive->down_q_bytes_ = static_cast<std::size_t>(h.hiddenSize) * nb_i * bytes_per_block;
-  archive->down_bytes_ = archive->down_q_bytes_ + static_cast<std::size_t>(h.hiddenSize) * nb_i * sizeof(float);
+  archive->down_bytes_ = archive->down_q_bytes_ + static_cast<std::size_t>(h.hiddenSize) * nb_i * scale_bytes;
   archive->expert_stride_ = alignUp(archive->gate_bytes_ + archive->up_bytes_ + archive->down_bytes_, 64);
   archive->layer_bytes_ = static_cast<std::size_t>(h.numExperts) * archive->expert_stride_;
 
@@ -872,6 +1228,371 @@ void shortlistLmHeadQ4(
   }
 }
 
+void quantizeRowBlock64EvenOdd(
+    const float* x,
+    std::size_t H,
+    std::int8_t* x_q_eo,
+    float* x_scales,
+    std::int32_t* x_sums8) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::quantizeRowBlock64EvenOddAvx2(x, H, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
+  quantizeRowBlock64EvenOddScalar(x, H, x_q_eo, x_scales, x_sums8);
+}
+
+void quantizeRowBlock64Mod4(
+    const float* x,
+    std::size_t H,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::quantizeRowBlock64Mod4Avx2(x, H, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
+  quantizeRowBlock64Mod4Scalar(x, H, x_q_m4, x_scales, x_sums2);
+}
+
+void matmulQ4Block64Range(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::matmulQ4Block64RangeVnni(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::matmulQ4Block64RangeAvx2(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  matmulQ4Block64RangeScalar(
+      x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
+      row_begin, row_end, out, out_stride, accum_weight, accum);
+}
+
+void matmulQ2Block64Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::matmulQ2Block64RangeVnni(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::matmulQ2Block64RangeAvx2(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  matmulQ2Block64RangeScalar(
+      x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
+      row_begin, row_end, out, out_stride, accum_weight, accum);
+}
+
+void rmsNormRow(
+    const float* x,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* out) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::rmsNormRowAvx2(x, w, H, eps, out);
+    return;
+#endif
+  }
+  rmsNormRowScalar(x, w, H, eps, out);
+}
+
+void skipRmsNormRow(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::skipRmsNormRowAvx2(residual, branch_out, w, H, eps, normed_out);
+    return;
+#endif
+  }
+  skipRmsNormRowScalar(residual, branch_out, w, H, eps, normed_out);
+}
+
+void f32ToF16Vec(const float* src, std::uint16_t* dst, std::size_t n) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::f32ToF16VecAvx2(src, dst, n);
+    return;
+#endif
+  }
+  for (std::size_t i = 0; i < n; ++i) dst[i] = fp32ToFp16Ops(src[i]);
+}
+
+void gqaAttentionGroupF16(
+    const float* q_token,
+    const std::uint16_t* k_head_base,
+    const std::uint16_t* v_head_base,
+    std::size_t valid_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::gqaAttentionGroupF16Avx2(
+        q_token, k_head_base, v_head_base, valid_len, num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  gqaAttentionGroupF16Scalar(
+      q_token, k_head_base, v_head_base, valid_len, num_q_in_group, qh_start, head_dim, scale, attn_token);
+}
+
+void lmHeadExactScoreTopK(
+    const float* x_fp32,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    std::size_t H,
+    const std::int32_t* shortlist_ids,
+    const std::size_t* cand_indices,
+    std::size_t keep,
+    const std::uint64_t* pen_bits,
+    bool do_rep,
+    float rep_penalty,
+    std::int64_t& out_best_vocab) noexcept {
+  const std::size_t nb = H / 64;
+  const std::size_t row_qbytes = nb * 32;
+  float best_score = -std::numeric_limits<float>::infinity();
+  std::size_t best_idx = 0;
+  std::int64_t best_vocab = 0;
+  for (std::size_t t = 0; t < keep; ++t) {
+    const std::size_t idx = cand_indices[t];
+    const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+    float s_exact = lmHeadExactRowF32(x_fp32, lm_q4 + v * row_qbytes, lm_scales + v * nb, H);
+    if (do_rep && ((pen_bits[v >> 6] >> (v & 63)) & 1ULL) != 0) {
+      s_exact = applyRepPenalty(s_exact, rep_penalty);
+    }
+    if (t == 0 || s_exact > best_score || (s_exact == best_score && idx < best_idx)) {
+      best_score = s_exact;
+      best_idx = idx;
+      best_vocab = static_cast<std::int64_t>(v);
+    }
+  }
+  out_best_vocab = best_vocab;
+}
+
+void shortlistLmHeadQ4Quantized(
+    const float* const* row_fp32,
+    const std::int8_t* const* row_q_eo,
+    const float* const* row_scales,
+    const std::int32_t* const* row_sums8,
+    const std::uint64_t* const* row_pen_bits,
+    const std::int32_t* const* row_extra_pen,
+    const std::size_t* row_extra_pen_count,
+    std::size_t num_rows,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    std::size_t H,
+    std::size_t V,
+    const std::int32_t* shortlist_ids,
+    std::size_t N_short,
+    float repetition_penalty,
+    std::int32_t* out_next_tokens,
+    const ParallelInvoker& par) {
+  if (num_rows == 0 || H == 0 || (H % 64) != 0 || V == 0) return;
+  const std::size_t count = N_short > 0 ? N_short : V;
+  const std::size_t nb = H / 64;
+  const std::size_t row_qbytes = nb * 32;
+  const bool vnni = useAvxVnni();
+  const bool avx2 = useAvx2();
+  const bool do_rep = (repetition_penalty != 1.0f);
+
+  struct TopCand {
+    float score = -std::numeric_limits<float>::infinity();
+    std::size_t idx = std::numeric_limits<std::size_t>::max();
+  };
+  constexpr std::size_t kTopRefine = 64;
+  constexpr std::size_t kVocabChunk = 256;
+  const std::size_t num_chunks = (count + kVocabChunk - 1) / kVocabChunk;
+
+  for (std::size_t r0 = 0; r0 < num_rows; r0 += 4) {
+    const std::size_t K_tile = std::min<std::size_t>(4, num_rows - r0);
+    std::vector<TopCand> chunk_top(num_chunks * K_tile * kTopRefine);
+
+    par.parallelFor(num_chunks, [&](std::size_t c) {
+      const std::size_t begin = c * kVocabChunk;
+      const std::size_t end = std::min(count, begin + kVocabChunk);
+      const std::size_t len = end - begin;
+      alignas(32) float logits[4 * kVocabChunk];
+
+      if (vnni) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+        detail::lmHeadQ4ScoreTileVnni(
+            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, H,
+            lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
+#endif
+      } else if (avx2) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+        detail::lmHeadQ4ScoreTileAvx2(
+            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, H,
+            lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
+#endif
+      } else {
+        lmHeadQ4ScoreTileScalar(
+            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, H,
+            lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
+      }
+
+      for (std::size_t k = 0; k < K_tile; ++k) {
+        TopCand* local = chunk_top.data() + (c * K_tile + k) * kTopRefine;
+        std::size_t local_n = 0;
+        float min_top = -std::numeric_limits<float>::infinity();
+        std::size_t min_pos = 0;
+        const float* kl = logits + k * kVocabChunk;
+        const std::uint64_t* pen_bits = row_pen_bits ? row_pen_bits[r0 + k] : nullptr;
+        const std::size_t extra_cnt = (row_extra_pen_count && row_extra_pen) ? row_extra_pen_count[r0 + k] : 0;
+        const std::int32_t* extra_ptr = (row_extra_pen && extra_cnt > 0) ? row_extra_pen[r0 + k] : nullptr;
+
+        for (std::size_t off = 0; off < len; ++off) {
+          const std::size_t idx = begin + off;
+          const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+          float score = kl[off];
+          if (do_rep) {
+            bool penalized = pen_bits && (((pen_bits[v >> 6] >> (v & 63)) & 1ULL) != 0);
+            if (!penalized && extra_cnt > 0) {
+              for (std::size_t j = 0; j < extra_cnt; ++j) {
+                if (extra_ptr[j] == static_cast<std::int32_t>(v)) {
+                  penalized = true;
+                  break;
+                }
+              }
+            }
+            if (penalized) score = applyRepPenalty(score, repetition_penalty);
+          }
+          if (local_n < kTopRefine) {
+            local[local_n++] = {score, idx};
+            if (local_n == kTopRefine) {
+              min_pos = 0;
+              min_top = local[0].score;
+              for (std::size_t t = 1; t < kTopRefine; ++t) {
+                if (local[t].score < min_top) {
+                  min_top = local[t].score;
+                  min_pos = t;
+                }
+              }
+            }
+          } else if (score > min_top) {
+            local[min_pos] = {score, idx};
+            min_pos = 0;
+            min_top = local[0].score;
+            for (std::size_t t = 1; t < kTopRefine; ++t) {
+              if (local[t].score < min_top) {
+                min_top = local[t].score;
+                min_pos = t;
+              }
+            }
+          }
+        }
+      }
+    });
+
+    for (std::size_t k = 0; k < K_tile; ++k) {
+      std::vector<TopCand> merged;
+      merged.reserve(num_chunks * kTopRefine);
+      for (std::size_t c = 0; c < num_chunks; ++c) {
+        const TopCand* local = chunk_top.data() + (c * K_tile + k) * kTopRefine;
+        for (std::size_t t = 0; t < kTopRefine; ++t) {
+          if (local[t].idx != std::numeric_limits<std::size_t>::max()) merged.push_back(local[t]);
+        }
+      }
+      const std::size_t keep = std::min(kTopRefine, merged.size());
+      std::partial_sort(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(keep), merged.end(),
+                        [](const TopCand& a, const TopCand& b) {
+                          if (a.score != b.score) return a.score > b.score;
+                          return a.idx < b.idx;
+                        });
+      const float* x_fp32 = row_fp32[r0 + k];
+      const std::uint64_t* pen_bits = row_pen_bits ? row_pen_bits[r0 + k] : nullptr;
+      const std::size_t extra_cnt = (row_extra_pen_count && row_extra_pen) ? row_extra_pen_count[r0 + k] : 0;
+      const std::int32_t* extra_ptr = (row_extra_pen && extra_cnt > 0) ? row_extra_pen[r0 + k] : nullptr;
+      float best_score = -std::numeric_limits<float>::infinity();
+      std::size_t best_idx = 0;
+      std::int32_t best_vocab = 0;
+      for (std::size_t t = 0; t < keep; ++t) {
+        const std::size_t idx = merged[t].idx;
+        const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+        float s_exact = lmHeadExactRowF32(x_fp32, lm_q4 + v * row_qbytes, lm_scales + v * nb, H);
+        if (do_rep) {
+          bool penalized = pen_bits && (((pen_bits[v >> 6] >> (v & 63)) & 1ULL) != 0);
+          if (!penalized && extra_cnt > 0) {
+            for (std::size_t j = 0; j < extra_cnt; ++j) {
+              if (extra_ptr[j] == static_cast<std::int32_t>(v)) {
+                penalized = true;
+                break;
+              }
+            }
+          }
+          if (penalized) s_exact = applyRepPenalty(s_exact, repetition_penalty);
+        }
+        if (t == 0 || s_exact > best_score || (s_exact == best_score && idx < best_idx)) {
+          best_score = s_exact;
+          best_idx = idx;
+          best_vocab = static_cast<std::int32_t>(v);
+        }
+      }
+      out_next_tokens[r0 + k] = best_vocab;
+    }
+  }
+}
+
 void mmapMoeForward(
     const MmapMoeArchive& archive,
     std::size_t layer_idx,
@@ -909,6 +1630,8 @@ void mmapMoeForward(
   const std::size_t up_bytes = archive.upBytes();
   const std::size_t down_q_bytes = archive.downQBytes();
   const bool is_q4 = (hdr.bits == 4);
+  const bool fp16_scales = archive.isFp16Scales();
+  const bool fused_gu = archive.isFusedGateUp();
 
   struct RouteEntry {
     std::size_t token;
@@ -961,53 +1684,62 @@ void mmapMoeForward(
     if (!expert_tokens[e].empty()) active_experts.push_back(e);
   }
 
-  auto run_expert_for_token = [&](const std::uint8_t* e_base, const float* x, float* gate_buf,
-                                  float* up_buf, float* act_buf, float* down_buf) {
-    const std::uint8_t* gate_q = e_base;
-    const float* gate_s = reinterpret_cast<const float*>(gate_q + gate_q_bytes);
-    const std::uint8_t* up_q = e_base + gate_bytes;
-    const float* up_s = reinterpret_cast<const float*>(up_q + up_q_bytes);
-    const std::uint8_t* down_q = up_q + up_bytes;
-    const float* down_s = reinterpret_cast<const float*>(down_q + down_q_bytes);
+  // Exact FP32-input path for MmapMoE ORT CustomOp supporting flags & 3 (fp16 scales + fused gate_up).
+  auto run_expert_for_token = [&](const std::uint8_t* e_base, const float* x, float* gate_up_buf,
+                                  float* act_buf, float* down_buf) {
+    auto runMatvec = [&](const float* vec, const std::uint8_t* qd, const void* sc_raw,
+                         std::size_t rows, std::size_t cols, float* dst, std::vector<float>& sc_tmp) {
+      if (avx2) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+        const float* sc_f32 = static_cast<const float*>(sc_raw);
+        if (fp16_scales) {
+          const std::size_t n_sc = rows * (cols / 64);
+          sc_tmp.resize(n_sc);
+          const auto* s16 = static_cast<const std::uint16_t*>(sc_raw);
+          for (std::size_t k = 0; k < n_sc; ++k) sc_tmp[k] = fp16ToFp32Ops(s16[k]);
+          sc_f32 = sc_tmp.data();
+        }
+        if (is_q4) detail::moeExpertMatvecQ4Avx2(vec, qd, sc_f32, rows, cols, dst);
+        else detail::moeExpertMatvecQ2Avx2(vec, qd, sc_f32, rows, cols, dst);
+        return;
+#endif
+      }
+      (void)sc_tmp;
+      if (is_q4) moeExpertMatvecQ4Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+      else moeExpertMatvecQ2Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+    };
+
+    std::vector<float> sc_tmp;
+    if (fused_gu) {
+      const std::uint8_t* gu_q = e_base;
+      const void* gu_s = gu_q + gate_q_bytes;
+      runMatvec(x, gu_q, gu_s, 2 * I, H, gate_up_buf, sc_tmp);
+    } else {
+      const std::uint8_t* gate_q = e_base;
+      const void* gate_s = gate_q + gate_q_bytes;
+      const std::uint8_t* up_q = e_base + gate_bytes;
+      const void* up_s = up_q + up_q_bytes;
+      runMatvec(x, gate_q, gate_s, I, H, gate_up_buf, sc_tmp);
+      runMatvec(x, up_q, up_s, I, H, gate_up_buf + I, sc_tmp);
+    }
 
     if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
-      if (is_q4) {
-        detail::moeExpertMatvecQ4Avx2(x, gate_q, gate_s, I, H, gate_buf);
-        detail::moeExpertMatvecQ4Avx2(x, up_q, up_s, I, H, up_buf);
-      } else {
-        detail::moeExpertMatvecQ2Avx2(x, gate_q, gate_s, I, H, gate_buf);
-        detail::moeExpertMatvecQ2Avx2(x, up_q, up_s, I, H, up_buf);
-      }
-      detail::swigluRowAvx2(gate_buf, up_buf, I, act_buf);
-      if (is_q4) {
-        detail::moeExpertMatvecQ4Avx2(act_buf, down_q, down_s, H, I, down_buf);
-      } else {
-        detail::moeExpertMatvecQ2Avx2(act_buf, down_q, down_s, H, I, down_buf);
-      }
-      return;
+      detail::swigluRowAvx2(gate_up_buf, gate_up_buf + I, I, act_buf);
 #endif
-    }
-    if (is_q4) {
-      moeExpertMatvecQ4Scalar(x, gate_q, gate_s, I, H, 1.0f, false, gate_buf);
-      moeExpertMatvecQ4Scalar(x, up_q, up_s, I, H, 1.0f, false, up_buf);
     } else {
-      moeExpertMatvecQ2Scalar(x, gate_q, gate_s, I, H, 1.0f, false, gate_buf);
-      moeExpertMatvecQ2Scalar(x, up_q, up_s, I, H, 1.0f, false, up_buf);
+      for (std::size_t i = 0; i < I; ++i) {
+        const float g = gate_up_buf[i];
+        act_buf[i] = (g / (1.0f + std::exp(-g))) * gate_up_buf[I + i];
+      }
     }
-    for (std::size_t i = 0; i < I; ++i) {
-      const float g = gate_buf[i];
-      act_buf[i] = (g / (1.0f + std::exp(-g))) * up_buf[i];
-    }
-    if (is_q4) {
-      moeExpertMatvecQ4Scalar(act_buf, down_q, down_s, H, I, 1.0f, false, down_buf);
-    } else {
-      moeExpertMatvecQ2Scalar(act_buf, down_q, down_s, H, I, 1.0f, false, down_buf);
-    }
+
+    const std::uint8_t* down_q = e_base + gate_bytes + up_bytes;
+    const void* down_s = down_q + down_q_bytes;
+    runMatvec(act_buf, down_q, down_s, H, I, down_buf, sc_tmp);
   };
 
   if (active_experts.size() > 1 && par.run) {
-    // Parallelize across active experts; each expert handles all tokens routed to it into a disjoint slice.
     const std::size_t kActive = active_experts.size();
     std::vector<std::size_t> expert_out_offsets(kActive + 1, 0);
     for (std::size_t idx = 0; idx < kActive; ++idx) {
@@ -1023,7 +1755,7 @@ void mmapMoeForward(
       for (std::size_t j = 0; j < entries.size(); ++j) {
         const float* x = hidden + entries[j].token * H;
         run_expert_for_token(
-            e_base, x, scratch.data(), scratch.data() + I, scratch.data() + 2 * I,
+            e_base, x, scratch.data(), scratch.data() + 2 * I,
             partials.data() + (base_off + j) * H);
       }
     });
@@ -1038,13 +1770,12 @@ void mmapMoeForward(
       }
     }
   } else {
-    // Prefill or small-thread path: group tokens by active expert so each expert's weights are read once.
-    std::vector<float> gate_buf(I), up_buf(I), act_buf(I), down_buf(H);
+    std::vector<float> gate_up_buf(2 * I), act_buf(I), down_buf(H);
     for (std::size_t e : active_experts) {
       const std::uint8_t* e_base = layer_base + e * expert_stride;
       for (const auto& entry : expert_tokens[e]) {
         const float* x = hidden + entry.token * H;
-        run_expert_for_token(e_base, x, gate_buf.data(), up_buf.data(), act_buf.data(), down_buf.data());
+        run_expert_for_token(e_base, x, gate_up_buf.data(), act_buf.data(), down_buf.data());
         float* dst = out + entry.token * H;
         const float w = entry.weight;
         for (std::size_t h = 0; h < H; ++h) dst[h] += w * down_buf[h];

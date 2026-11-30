@@ -75,8 +75,9 @@ if [[ $arch == x64 ]]; then
   fi
 fi
 c++ "${common[@]}" "${llm_defs[@]}" -I native/onnx-async -c native/hy-mt3/llm_ops.cc -o "$build/llm-ops.o"
+c++ "${common[@]}" "${llm_defs[@]}" -I native/onnx-async -c native/hy-mt3/cpu_llm.cc -o "$build/cpu-llm.o"
 c++ "${common[@]}" "${llm_defs[@]}" -I native/onnx-async -c native/hy-mt3/llm_session.cc -o "$build/llm-session.o"
-llm_objs+=("$build/llm-ops.o" "$build/llm-session.o")
+llm_objs+=("$build/llm-ops.o" "$build/cpu-llm.o" "$build/llm-session.o")
 artifact="$build/onnx-async-linux-$arch.node"
 c++ "${common[@]}" -shared \
   -I /node-headers -I native/onnx-async -DMTRAN_NATIVE_SSRU \

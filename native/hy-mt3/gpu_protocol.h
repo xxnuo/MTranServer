@@ -58,7 +58,61 @@ struct ArchConfig {
   int firstMoeLayer = 0;
   float routerScalingFactor = 1.0f;
   int numSharedExperts = 0;
+  float recommendedRepetitionPenalty = 1.0f;
 };
+
+inline float fp16ToFp32(std::uint16_t h) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1Fu;
+  const std::uint32_t mant = h & 0x03FFu;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      std::uint32_t m = mant;
+      std::uint32_t e = 127 - 15 + 1;
+      while ((m & 0x0400u) == 0) {
+        m <<= 1;
+        --e;
+      }
+      m &= 0x03FFu;
+      bits = sign | (e << 23) | (m << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+inline std::uint16_t fp32ToFp16(float f) noexcept {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const std::uint32_t sign = (bits >> 16) & 0x8000u;
+  const std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+  const std::uint32_t mant = bits & 0x007FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<std::uint16_t>(sign);
+    const std::uint32_t m = (mant | 0x00800000u) >> static_cast<std::uint32_t>(1 - exp);
+    return static_cast<std::uint16_t>(sign | ((m + 0x00001000u) >> 13));
+  }
+  if (exp >= 31) {
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<std::uint16_t>(sign | 0x7E00u);
+    return static_cast<std::uint16_t>(sign | 0x7C00u);
+  }
+  const std::uint32_t rounded = ((static_cast<std::uint32_t>(exp) << 23) | mant) + 0x00001000u;
+  const std::uint32_t r_exp = (rounded >> 23) & 0xFFu;
+  if (r_exp >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
+  return static_cast<std::uint16_t>(sign | (r_exp << 10) | ((rounded >> 13) & 0x03FFu));
+}
+
+inline bool isMoeArch(const std::string& arch) noexcept {
+  return arch == "hunyuan-moe" || arch == "hy_v3";
+}
 
 struct TensorSlice {
   std::uint64_t offset = 0;
@@ -248,6 +302,7 @@ struct Parser {
       else if (k == "firstMoeLayer") cfg.firstMoeLayer = static_cast<int>(parseNumber());
       else if (k == "routerScalingFactor") cfg.routerScalingFactor = static_cast<float>(parseNumber());
       else if (k == "numSharedExperts") cfg.numSharedExperts = static_cast<int>(parseNumber());
+      else if (k == "recommendedRepetitionPenalty") cfg.recommendedRepetitionPenalty = static_cast<float>(parseNumber());
       else skipValue();
       if (peek() == ',') { ++pos; continue; }
       expect('}');
@@ -290,10 +345,28 @@ struct Parser {
 
 }  // namespace json_detail
 
+inline std::string resolveModelDir(const std::string& modelPath) {
+  if (modelPath.empty()) return ".";
+  std::string norm = modelPath;
+  while (norm.size() > 1 && (norm.back() == '/' || norm.back() == '\\')) norm.pop_back();
+  auto endsWith = [&](const std::string& suf) {
+    return norm.size() >= suf.size() &&
+           norm.compare(norm.size() - suf.size(), suf.size(), suf) == 0;
+  };
+  if (endsWith(".onnx") || endsWith("manifest.json")) {
+    const std::size_t slash = norm.find_last_of("/\\");
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    return norm.substr(0, slash);
+  }
+  return norm;
+}
+
 inline Manifest loadManifest(const std::string& dir) {
-  const std::string path = dir + "/manifest.json";
+  const std::string resolved = resolveModelDir(dir);
+  const std::string path = resolved + "/manifest.json";
   std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.is_open()) throw std::runtime_error("Cannot open manifest.json in " + dir);
+  if (!ifs.is_open()) throw std::runtime_error("Cannot open manifest.json in " + resolved);
   std::ostringstream ss;
   ss << ifs.rdbuf();
   const std::string text = ss.str();
@@ -423,29 +496,42 @@ struct FrameRequest {
   std::uint32_t maxNewTokens = 1024;
   float repetitionPenalty = 1.0f;
   bool ngramSpeculative = true;
-  std::uint32_t specDraftLen = 4;
+  std::uint32_t specDraftLen = 8;
 };
 
-inline bool readFrameRequest(FrameRequest& req) {
-  if (!readExactFd(0, &req.cmd, sizeof(req.cmd))) return false;
-  if (req.cmd == 2) return true;  // shutdown
-  if (req.cmd != 1) throw std::runtime_error("Unknown command id");
+struct BatchFrameItem {
+  std::vector<std::int32_t> suffixIds;
+  std::vector<std::int32_t> draftIds;
+  std::uint32_t maxNewTokens = 1024;
+};
 
-  auto readIntVec = [&](std::vector<std::int32_t>& out) {
-    std::uint32_t len = 0;
-    if (!readExactFd(0, &len, sizeof(len))) throw std::runtime_error("Unexpected EOF reading vector len");
-    if (len > 1000000u) throw std::runtime_error("Vector length exceeds limit");
-    out.resize(len);
-    if (len > 0 && !readExactFd(0, out.data(), static_cast<std::size_t>(len) * sizeof(std::int32_t))) {
-      throw std::runtime_error("Unexpected EOF reading vector payload");
-    }
-  };
+struct BatchFrameRequest {
+  std::vector<std::int32_t> sharedPrefixIds;
+  std::vector<std::int32_t> shortlistIds;
+  std::vector<std::int32_t> stopIds;
+  std::int32_t eosTokenId = 2;
+  float repetitionPenalty = 1.0f;
+  bool ngramSpeculative = true;
+  std::uint32_t specDraftLen = 8;
+  std::vector<BatchFrameItem> items;
+};
 
-  readIntVec(req.prefixIds);
-  readIntVec(req.suffixIds);
-  readIntVec(req.shortlistIds);
-  readIntVec(req.draftIds);
-  readIntVec(req.stopIds);
+inline void readFrameIntVec(std::vector<std::int32_t>& out) {
+  std::uint32_t len = 0;
+  if (!readExactFd(0, &len, sizeof(len))) throw std::runtime_error("Unexpected EOF reading vector len");
+  if (len > 1000000u) throw std::runtime_error("Vector length exceeds limit");
+  out.resize(len);
+  if (len > 0 && !readExactFd(0, out.data(), static_cast<std::size_t>(len) * sizeof(std::int32_t))) {
+    throw std::runtime_error("Unexpected EOF reading vector payload");
+  }
+}
+
+inline void readSingleFrameBody(FrameRequest& req) {
+  readFrameIntVec(req.prefixIds);
+  readFrameIntVec(req.suffixIds);
+  readFrameIntVec(req.shortlistIds);
+  readFrameIntVec(req.draftIds);
+  readFrameIntVec(req.stopIds);
 
   std::uint32_t flags = 0;
   if (!readExactFd(0, &req.eosTokenId, sizeof(req.eosTokenId)) ||
@@ -456,8 +542,62 @@ inline bool readFrameRequest(FrameRequest& req) {
   }
   req.ngramSpeculative = (flags & 1u) != 0;
   const std::uint32_t k = (flags >> 8) & 0xFFu;
-  req.specDraftLen = k > 0 ? k : 4u;
+  req.specDraftLen = k > 0 ? k : 8u;
+}
+
+inline void readBatchFrameBody(BatchFrameRequest& req) {
+  std::uint32_t batchSize = 0;
+  if (!readExactFd(0, &batchSize, sizeof(batchSize))) {
+    throw std::runtime_error("Unexpected EOF reading batchSize");
+  }
+  if (batchSize == 0 || batchSize > 256u) {
+    throw std::runtime_error("Batch size out of range (1..256)");
+  }
+  readFrameIntVec(req.sharedPrefixIds);
+  readFrameIntVec(req.shortlistIds);
+  readFrameIntVec(req.stopIds);
+
+  std::uint32_t flags = 0;
+  if (!readExactFd(0, &req.eosTokenId, sizeof(req.eosTokenId)) ||
+      !readExactFd(0, &req.repetitionPenalty, sizeof(req.repetitionPenalty)) ||
+      !readExactFd(0, &flags, sizeof(flags))) {
+    throw std::runtime_error("Unexpected EOF reading batch request scalars");
+  }
+  req.ngramSpeculative = (flags & 1u) != 0;
+  const std::uint32_t k = (flags >> 8) & 0xFFu;
+  req.specDraftLen = k > 0 ? k : 8u;
+
+  req.items.resize(batchSize);
+  for (std::uint32_t i = 0; i < batchSize; ++i) {
+    readFrameIntVec(req.items[i].suffixIds);
+    readFrameIntVec(req.items[i].draftIds);
+    if (!readExactFd(0, &req.items[i].maxNewTokens, sizeof(req.items[i].maxNewTokens))) {
+      throw std::runtime_error("Unexpected EOF reading batch item maxNewTokens");
+    }
+  }
+}
+
+inline bool readFrameRequest(FrameRequest& req) {
+  if (!readExactFd(0, &req.cmd, sizeof(req.cmd))) return false;
+  if (req.cmd == 2) return true;  // shutdown
+  if (req.cmd != 1) throw std::runtime_error("Unknown command id");
+  readSingleFrameBody(req);
   return true;
+}
+
+inline bool readAnyFrameRequest(std::uint32_t& cmd, FrameRequest& single, BatchFrameRequest& batch) {
+  if (!readExactFd(0, &cmd, sizeof(cmd))) return false;
+  if (cmd == 2) return true;  // shutdown
+  if (cmd == 1) {
+    single.cmd = 1;
+    readSingleFrameBody(single);
+    return true;
+  }
+  if (cmd == 3) {
+    readBatchFrameBody(batch);
+    return true;
+  }
+  throw std::runtime_error("Unknown command id");
 }
 
 inline void sendFrameOk(
@@ -472,6 +612,30 @@ inline void sendFrameOk(
   writeExactFd(1, &status, sizeof(status));
   writeExactFd(1, &outLen, sizeof(outLen));
   if (!tokens.empty()) writeExactFd(1, tokens.data(), tokens.size() * sizeof(std::int32_t));
+  std::uint32_t ph = prefixHit ? 1u : 0u;
+  writeExactFd(1, &ph, sizeof(ph));
+  writeExactFd(1, &forwardCalls, sizeof(forwardCalls));
+  writeExactFd(1, &acceptedDraftTokens, sizeof(acceptedDraftTokens));
+  writeExactFd(1, &prefillMs, sizeof(prefillMs));
+  writeExactFd(1, &decodeMs, sizeof(decodeMs));
+}
+
+inline void sendBatchFrameOk(
+    const std::vector<std::vector<std::int32_t>>& batchTokens,
+    bool prefixHit,
+    std::uint32_t forwardCalls,
+    std::uint32_t acceptedDraftTokens,
+    float prefillMs,
+    float decodeMs) {
+  std::uint32_t status = 0;
+  std::uint32_t batchSize = static_cast<std::uint32_t>(batchTokens.size());
+  writeExactFd(1, &status, sizeof(status));
+  writeExactFd(1, &batchSize, sizeof(batchSize));
+  for (const auto& tokens : batchTokens) {
+    std::uint32_t outLen = static_cast<std::uint32_t>(tokens.size());
+    writeExactFd(1, &outLen, sizeof(outLen));
+    if (!tokens.empty()) writeExactFd(1, tokens.data(), tokens.size() * sizeof(std::int32_t));
+  }
   std::uint32_t ph = prefixHit ? 1u : 0u;
   writeExactFd(1, &ph, sizeof(ph));
   writeExactFd(1, &forwardCalls, sizeof(forwardCalls));
@@ -532,5 +696,120 @@ inline void findNgramDraft32(
     }
   }
 }
+
+class DraftSubsequenceMatcher {
+ public:
+  DraftSubsequenceMatcher() = default;
+
+  explicit DraftSubsequenceMatcher(const std::vector<std::int32_t>& draft_ids) {
+    reset(draft_ids);
+  }
+
+  template <typename T>
+  void reset(const std::vector<T>& draft_ids) {
+    draft_.clear();
+    unigram_.clear();
+    bigram_.clear();
+    visited_.clear();
+    cursor_ = 0;
+    if (draft_ids.empty()) return;
+    draft_.reserve(draft_ids.size());
+    for (const T& v : draft_ids) draft_.push_back(static_cast<std::int32_t>(v));
+    visited_.assign(draft_.size(), 0);
+    for (std::size_t i = 0; i < draft_.size(); ++i) {
+      unigram_[draft_[i]].push_back(i);
+      if (i > 0) {
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i - 1])) << 32) |
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i]));
+        bigram_[key].push_back(i);
+      }
+    }
+  }
+
+  bool empty() const noexcept { return draft_.empty(); }
+
+  void advance(std::size_t accepted) noexcept {
+    if (accepted > 0) {
+      cursor_ = std::min(draft_.size(), cursor_ + accepted);
+    }
+  }
+
+  template <typename StopFn, typename OutVec>
+  bool propose(
+      std::int32_t prev_tok,
+      bool has_prev,
+      std::int32_t cur_tok,
+      std::size_t k_budget,
+      StopFn&& is_stop,
+      OutVec& out_draft) {
+    out_draft.clear();
+    if (k_budget == 0 || draft_.size() < 2) return false;
+
+    auto pickNearest = [&](const std::vector<std::size_t>& positions, bool allow_backward, bool check_visited) -> std::size_t {
+      auto it = std::lower_bound(positions.begin(), positions.end(), cursor_);
+      // Prefer forward positions with at least 1 following token.
+      for (auto fwd = it; fwd != positions.end(); ++fwd) {
+        if (*fwd + 1 < draft_.size()) return *fwd;
+      }
+      if (!allow_backward) return draft_.size();
+      std::size_t best = draft_.size();
+      std::size_t best_dist = draft_.size() + 1;
+      for (auto rev = it; rev != positions.begin();) {
+        --rev;
+        const std::size_t p = *rev;
+        if (p + 1 >= draft_.size()) continue;
+        if (check_visited && visited_[p]) continue;
+        const std::size_t dist = cursor_ - p;
+        if (dist < best_dist) {
+          best_dist = dist;
+          best = p;
+        }
+        break;  // sorted ascending, so first backward valid entry is closest
+      }
+      return best;
+    };
+
+    std::size_t match_pos = draft_.size();
+    // 1. Prefer 2-gram (prev_tok, cur_tok) forward, then backward anywhere.
+    if (has_prev) {
+      const std::uint64_t key =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(prev_tok)) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(cur_tok));
+      auto bit = bigram_.find(key);
+      if (bit != bigram_.end()) {
+        match_pos = pickNearest(bit->second, true, true);
+      }
+    }
+    // 2. Fallback to 1-gram cur_tok: nearest forward anywhere, then unvisited backward.
+    if (match_pos >= draft_.size()) {
+      auto uit = unigram_.find(cur_tok);
+      if (uit != unigram_.end()) {
+        match_pos = pickNearest(uit->second, false, false);
+        if (match_pos >= draft_.size()) {
+          match_pos = pickNearest(uit->second, true, true);
+        }
+      }
+    }
+
+    if (match_pos + 1 >= draft_.size()) return false;
+    visited_[match_pos] = 1;
+    cursor_ = match_pos + 1;
+    const std::size_t avail = std::min(k_budget, draft_.size() - cursor_);
+    for (std::size_t d = 0; d < avail; ++d) {
+      const auto dt = draft_[cursor_ + d];
+      if (is_stop(dt)) break;
+      out_draft.push_back(static_cast<typename OutVec::value_type>(dt));
+    }
+    return !out_draft.empty();
+  }
+
+ private:
+  std::vector<std::int32_t> draft_;
+  std::unordered_map<std::int32_t, std::vector<std::size_t>> unigram_;
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> bigram_;
+  std::vector<std::uint8_t> visited_;
+  std::size_t cursor_ = 0;
+};
 
 }  // namespace mtran::hy_mt3::gpu

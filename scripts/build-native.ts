@@ -157,6 +157,7 @@ export function buildNative(): string | null {
       llm.push(
         ...llmDefines,
         path.join(hyMt3Dir, 'llm_ops.cc'),
+        path.join(hyMt3Dir, 'cpu_llm.cc'),
         path.join(hyMt3Dir, 'llm_session.cc'),
         ...llmAvx2,
         ...llmVnni,

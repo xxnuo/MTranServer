@@ -154,12 +154,15 @@ struct LlmJob {
   napi_deferred deferred = nullptr;
   napi_async_work work = nullptr;
   bool init = false;
+  bool isBatch = false;
   bool accepted = false;
   std::shared_ptr<LlmState> state;
   std::basic_string<ORTCHAR_T> model, library;
   mtran::hy_mt3::LlmSessionOptions options;
   mtran::hy_mt3::LlmTranslateRequest req;
   mtran::hy_mt3::LlmTranslateResult result;
+  mtran::hy_mt3::LlmBatchTranslateRequest batchReq;
+  mtran::hy_mt3::LlmBatchTranslateResult batchResult;
   char error[1024] = {};
   void setError(const char *message) noexcept {
     std::strncpy(error, message, sizeof(error) - 1);
@@ -1504,6 +1507,42 @@ bool buildLlmResultObject(Environment &context, const mtran::hy_mt3::LlmTranslat
   return true;
 }
 
+bool buildLlmBatchResultObject(Environment &context, const mtran::hy_mt3::LlmBatchTranslateResult &res, napi_value *out) {
+  napi_env env = context.env;
+  napi_value obj = nullptr;
+  if (!completionStatus(context, napi_create_object(env, &obj))) return false;
+  napi_value arr = nullptr;
+  checkNapi(napi_create_array_with_length(env, res.tokens.size(), &arr));
+  for (size_t i = 0; i < res.tokens.size(); ++i) {
+    napi_value item = nullptr;
+    if (!buildInt32TypedArray(context, res.tokens[i], &item)) return false;
+    checkNapi(napi_set_element(env, arr, static_cast<uint32_t>(i), item));
+  }
+  checkNapi(napi_set_named_property(env, obj, "tokens", arr));
+
+  napi_value stats = nullptr;
+  checkNapi(napi_create_object(env, &stats));
+  auto setBool = [&](const char *k, bool v) {
+    napi_value b = nullptr;
+    checkNapi(napi_get_boolean(env, v, &b));
+    checkNapi(napi_set_named_property(env, stats, k, b));
+  };
+  auto setNum = [&](const char *k, double v) {
+    napi_value n = nullptr;
+    checkNapi(napi_create_double(env, v, &n));
+    checkNapi(napi_set_named_property(env, stats, k, n));
+  };
+  setBool("prefixHit", res.stats.prefixHit);
+  setNum("forwardCalls", static_cast<double>(res.stats.forwardCalls));
+  setNum("promptTokens", static_cast<double>(res.stats.promptTokens));
+  setNum("generatedTokens", static_cast<double>(res.stats.generatedTokens));
+  setNum("acceptedDraftTokens", static_cast<double>(res.stats.acceptedDraftTokens));
+  setNum("totalMs", res.stats.totalMs);
+  checkNapi(napi_set_named_property(env, obj, "stats", stats));
+  *out = obj;
+  return true;
+}
+
 void executeLlmWork(napi_env, void *data) noexcept {
   auto &job = *static_cast<LlmJob *>(data);
   auto &s = *job.state;
@@ -1511,6 +1550,9 @@ void executeLlmWork(napi_env, void *data) noexcept {
     if (job.init) {
       s.session = std::make_unique<mtran::hy_mt3::LlmSession>();
       s.session->init(job.model, job.library, job.options);
+    } else if (job.isBatch) {
+      if (!s.session) throw std::runtime_error("LLM session is closed");
+      job.batchResult = s.session->translateBatch(job.batchReq);
     } else {
       if (!s.session) throw std::runtime_error("LLM session is closed");
       job.result = s.session->translate(job.req);
@@ -1553,6 +1595,10 @@ void completeLlmWork(napi_env env, napi_status status, void *data) noexcept {
           holder.release();
           completionStatus(*context, napi_resolve_deferred(env, job->deferred, value));
         }
+      } else if (job->isBatch) {
+        napi_value value = nullptr;
+        if (buildLlmBatchResultObject(*context, job->batchResult, &value))
+          completionStatus(*context, napi_resolve_deferred(env, job->deferred, value));
       } else {
         napi_value value = nullptr;
         if (buildLlmResultObject(*context, job->result, &value))
@@ -1595,7 +1641,7 @@ void queueLlmWork(std::unique_ptr<LlmJob> &job) {
   job.release();
 }
 
-enum class LlmOp { Init, Translate, Close };
+enum class LlmOp { Init, Translate, TranslateBatch, Close };
 napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
   napi_deferred deferred = nullptr;
   napi_value promise = nullptr;
@@ -1682,7 +1728,7 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
       std::erase_if(context->llmStates, [](const auto &p) { return p.expired(); });
       context->llmStates.emplace_back(job->state);
       queueLlmWork(job);
-    } else {
+    } else if (op == LlmOp::Translate) {
       if (count != 2) throw std::runtime_error("llmTranslate(handle, request)");
       state = getLlmState(env, args[0]);
       if (state->closing) throw std::runtime_error("LLM session is closing or closed");
@@ -1717,6 +1763,12 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         if (v < 0) throw std::runtime_error("maxNewTokens must be >= 0");
         job->req.maxNewTokens = static_cast<size_t>(v);
       }
+      if (getOptionalProp(env, args[1], "repetitionPenalty", &prop)) {
+        double rp = 1.0;
+        checkNapi(napi_get_value_double(env, prop, &rp));
+        if (!std::isfinite(rp) || rp <= 0.0) throw std::runtime_error("repetitionPenalty must be > 0");
+        job->req.repetitionPenalty = static_cast<float>(rp);
+      }
       if (getOptionalProp(env, args[1], "draftIds", &prop))
         job->req.draftIds = readTokenVector<int64_t>(env, prop, "draftIds");
       if (getOptionalProp(env, args[1], "ngramSpeculative", &prop)) {
@@ -1728,6 +1780,83 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         const int64_t v = readInt64Scalar(env, prop, "specDraftLen");
         if (v < 0) throw std::runtime_error("specDraftLen must be >= 0");
         job->req.specDraftLen = static_cast<size_t>(v);
+      }
+
+      state->inflight++;
+      accepted = true;
+      job->accepted = true;
+      queueLlmWork(job);
+    } else if (op == LlmOp::TranslateBatch) {
+      if (count != 2) throw std::runtime_error("llmTranslateBatch(handle, request)");
+      state = getLlmState(env, args[0]);
+      if (state->closing) throw std::runtime_error("LLM session is closing or closed");
+      napi_valuetype vt = napi_undefined;
+      checkNapi(napi_typeof(env, args[1], &vt));
+      if (vt != napi_object) throw std::runtime_error("llmTranslateBatch request must be an object");
+
+      auto job = std::make_unique<LlmJob>();
+      job->context = context;
+      job->deferred = deferred;
+      job->isBatch = true;
+      job->state = state;
+
+      napi_value prop = nullptr;
+      if (getOptionalProp(env, args[1], "sharedPrefixIds", &prop))
+        job->batchReq.sharedPrefixIds = readTokenVector<int64_t>(env, prop, "sharedPrefixIds");
+      if (getOptionalProp(env, args[1], "shortlistIds", &prop))
+        job->batchReq.shortlistIds = readTokenVector<int32_t>(env, prop, "shortlistIds");
+      if (!getOptionalProp(env, args[1], "eosTokenId", &prop))
+        throw std::runtime_error("llmTranslateBatch requires eosTokenId");
+      job->batchReq.eosTokenId = readInt64Scalar(env, prop, "eosTokenId");
+      if (job->batchReq.eosTokenId < 0) throw std::runtime_error("eosTokenId must be >= 0");
+      if (getOptionalProp(env, args[1], "stopTokenIds", &prop))
+        job->batchReq.stopTokenIds = readTokenVector<int64_t>(env, prop, "stopTokenIds");
+      if (getOptionalProp(env, args[1], "repetitionPenalty", &prop)) {
+        double rp = 1.0;
+        checkNapi(napi_get_value_double(env, prop, &rp));
+        if (!std::isfinite(rp) || rp <= 0.0) throw std::runtime_error("repetitionPenalty must be > 0");
+        job->batchReq.repetitionPenalty = static_cast<float>(rp);
+      }
+      if (getOptionalProp(env, args[1], "ngramSpeculative", &prop)) {
+        bool b = true;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->batchReq.ngramSpeculative = b;
+      }
+      if (getOptionalProp(env, args[1], "specDraftLen", &prop)) {
+        const int64_t v = readInt64Scalar(env, prop, "specDraftLen");
+        if (v < 0) throw std::runtime_error("specDraftLen must be >= 0");
+        job->batchReq.specDraftLen = static_cast<size_t>(v);
+      }
+
+      napi_value items_val = nullptr;
+      if (!getOptionalProp(env, args[1], "items", &items_val))
+        throw std::runtime_error("llmTranslateBatch requires items");
+      bool is_arr = false;
+      checkNapi(napi_is_array(env, items_val, &is_arr));
+      if (!is_arr) throw std::runtime_error("llmTranslateBatch items must be an Array");
+      uint32_t n_items = 0;
+      checkNapi(napi_get_array_length(env, items_val, &n_items));
+      if (n_items == 0) throw std::runtime_error("llmTranslateBatch requires non-empty items");
+      if (n_items > 256) throw std::runtime_error("llmTranslateBatch items exceed max batch size 256");
+      job->batchReq.items.resize(n_items);
+      for (uint32_t i = 0; i < n_items; ++i) {
+        napi_value el = nullptr;
+        checkNapi(napi_get_element(env, items_val, i, &el));
+        napi_valuetype evt = napi_undefined;
+        checkNapi(napi_typeof(env, el, &evt));
+        if (evt != napi_object) throw std::runtime_error("llmTranslateBatch item must be an object");
+        auto &dst = job->batchReq.items[i];
+        if (getOptionalProp(env, el, "suffixIds", &prop))
+          dst.suffixIds = readTokenVector<int64_t>(env, prop, "suffixIds");
+        if (dst.suffixIds.empty() && job->batchReq.sharedPrefixIds.empty())
+          throw std::runtime_error("llmTranslateBatch item requires non-empty suffixIds or sharedPrefixIds");
+        if (getOptionalProp(env, el, "draftIds", &prop))
+          dst.draftIds = readTokenVector<int64_t>(env, prop, "draftIds");
+        if (getOptionalProp(env, el, "maxNewTokens", &prop)) {
+          const int64_t v = readInt64Scalar(env, prop, "maxNewTokens");
+          if (v < 0) throw std::runtime_error("maxNewTokens must be >= 0");
+          dst.maxNewTokens = static_cast<size_t>(v);
+        }
       }
 
       state->inflight++;
@@ -1759,6 +1888,9 @@ napi_value llmInit(napi_env env, napi_callback_info info) noexcept {
 napi_value llmTranslate(napi_env env, napi_callback_info info) noexcept {
   return invokeLlm(env, info, LlmOp::Translate);
 }
+napi_value llmTranslateBatch(napi_env env, napi_callback_info info) noexcept {
+  return invokeLlm(env, info, LlmOp::TranslateBatch);
+}
 napi_value llmClose(napi_env env, napi_callback_info info) noexcept {
   return invokeLlm(env, info, LlmOp::Close);
 }
@@ -1777,6 +1909,7 @@ napi_value registerModule(napi_env env, napi_value exports) noexcept {
 #ifdef MTRAN_NATIVE_LLM
         {"llmInit", nullptr, llmInit, nullptr, nullptr, nullptr, napi_default, owned},
         {"llmTranslate", nullptr, llmTranslate, nullptr, nullptr, nullptr, napi_default, owned},
+        {"llmTranslateBatch", nullptr, llmTranslateBatch, nullptr, nullptr, nullptr, napi_default, owned},
         {"llmClose", nullptr, llmClose, nullptr, nullptr, nullptr, napi_default, owned},
 #endif
 #ifdef ONNX_ASYNC_TEST

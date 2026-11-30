@@ -88,6 +88,8 @@ class MmapMoeArchive {
   std::size_t gateQBytes() const noexcept { return gate_q_bytes_; }
   std::size_t upQBytes() const noexcept { return up_q_bytes_; }
   std::size_t downQBytes() const noexcept { return down_q_bytes_; }
+  bool isFp16Scales() const noexcept { return (header_.flags & 1u) != 0; }
+  bool isFusedGateUp() const noexcept { return (header_.flags & 2u) != 0; }
 
   void adviseLayerDontNeed(std::size_t layer_idx) const noexcept;
   void recordLayerAccess(std::size_t layer_idx, std::size_t mem_limit_mb) const;
@@ -183,6 +185,115 @@ void mmapMoeForward(
     const float* expert_bias,
     float* out,
     std::size_t mem_limit_mb = 0,
+    const ParallelInvoker& par = {});
+
+// Direct CPU engine shared quantized/SIMD kernel primitives.
+void quantizeRowBlock64EvenOdd(
+    const float* x,
+    std::size_t H,
+    std::int8_t* x_q_eo,
+    float* x_scales,
+    std::int32_t* x_sums8) noexcept;
+
+void quantizeRowBlock64Mod4(
+    const float* x,
+    std::size_t H,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept;
+
+void matmulQ4Block64Range(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void matmulQ2Block64Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void rmsNormRow(
+    const float* x,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* out) noexcept;
+
+void skipRmsNormRow(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out) noexcept;
+
+void f32ToF16Vec(const float* src, std::uint16_t* dst, std::size_t n) noexcept;
+
+void gqaAttentionGroupF16(
+    const float* q_token,
+    const std::uint16_t* k_head_base,
+    const std::uint16_t* v_head_base,
+    std::size_t valid_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept;
+
+void lmHeadExactScoreTopK(
+    const float* x_fp32,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    std::size_t H,
+    const std::int32_t* shortlist_ids,
+    const std::size_t* cand_indices,
+    std::size_t keep,
+    const std::uint64_t* pen_bits,
+    bool do_rep,
+    float rep_penalty,
+    std::int64_t& out_best_vocab) noexcept;
+
+void shortlistLmHeadQ4Quantized(
+    const float* const* row_fp32,
+    const std::int8_t* const* row_q_eo,
+    const float* const* row_scales,
+    const std::int32_t* const* row_sums8,
+    const std::uint64_t* const* row_pen_bits,
+    const std::int32_t* const* row_extra_pen,
+    const std::size_t* row_extra_pen_count,
+    std::size_t num_rows,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    std::size_t H,
+    std::size_t V,
+    const std::int32_t* shortlist_ids,
+    std::size_t N_short,
+    float repetition_penalty,
+    std::int32_t* out_next_tokens,
     const ParallelInvoker& par = {});
 
 }  // namespace mtran::hy_mt3::ops
