@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import protobuf from 'protobufjs';
 import schema from '../src/converter/schema.json';
-import { downloadStreaming, exportHyMt3Model } from '../src/hy-mt3/exporter.js';
+import { downloadStreaming, exportHyMt3Model, resolveExportSource } from '../src/hy-mt3/exporter.js';
 import {
   GgufReader,
   dequantizeRow,
@@ -487,6 +487,11 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(resolveHyMt3Variant('7b').packageDirName).toBe('hy-mt3-7b');
     expect(resolveHyMt3Variant('30b').packageDirName).toBe('hy-mt3-30b-a3b');
     expect(resolveHyMt3Variant('30b-a3b').packageDirName).toBe('hy-mt3-30b-a3b');
+    expect(resolveHyMt3Variant('30b').defaultExpertBits).toBe(4);
+    expect(resolveHyMt3Variant('30b-a3b').defaultExpertBits).toBe(4);
+    expect(resolveExportSource(undefined, '30b').defaultExpertBits).toBe(4);
+    expect(resolveExportSource(undefined, '30b-a3b').defaultExpertBits).toBe(4);
+    expect(resolveExportSource('/some/Hy-MT3-30B-A3B-IQ2.gguf').defaultExpertBits).toBe(4);
 
     expect(() => resolveHyMt3Variant('/some/dir/model.gguf')).toThrow(/offline/i);
     await expect(
@@ -668,13 +673,36 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(manifest.tensors.emb_scales.offset).toBe(manifest.tensors.lm_head_scales.offset);
 
     // Verify model.onnx uses com.mtran and model.gpu.onnx uses pure ORT + com.microsoft without shortlist_ids/penalized_ids
+    expect(manifest.config.qkNormBeforeRope).toBe(false);
     const cpuProto = ModelProto.decode(await fs.readFile(path.join(exportedDir, 'model.onnx'))) as any;
     const gpuProto = ModelProto.decode(await fs.readFile(path.join(exportedDir, 'model.gpu.onnx'))) as any;
-    expect(cpuProto.graph.node.some((n: any) => n.domain === 'com.mtran' && n.opType === 'HunyuanRoPEQKNorm')).toBe(true);
+    const cpuRopeNodes = cpuProto.graph.node.filter((n: any) => n.domain === 'com.mtran' && n.opType === 'HunyuanRoPEQKNorm');
+    expect(cpuRopeNodes.length).toBe(L);
+    expect(cpuRopeNodes[0].attribute.find((a: any) => a.name === 'qk_norm_before_rope')?.i?.toString()).toBe('0');
     expect(gpuProto.graph.node.some((n: any) => n.domain === 'com.mtran')).toBe(false);
     expect(gpuProto.graph.node.some((n: any) => n.opType === 'RotaryEmbedding' && n.domain === 'com.microsoft')).toBe(true);
+    // For hunyuan-dense (qkNormBeforeRope=false), RotaryEmbedding feeds Reshape -> RMSNormalization
+    const gpuQRot = gpuProto.graph.node.find((n: any) => n.opType === 'RotaryEmbedding' && n.output[0].includes('l0_q_rot'));
+    expect(gpuQRot).toBeDefined();
+    expect(gpuQRot.input[0]).toContain('l0_q_raw');
     expect(gpuProto.graph.input.map((i: any) => i.name)).not.toContain('shortlist_ids');
     expect(gpuProto.graph.input.map((i: any) => i.name)).not.toContain('penalized_ids');
+
+    // Verify qkNormBeforeRope=true standard-op ordering emits Reshape -> RMSNormalization -> Reshape -> RotaryEmbedding
+    const denseReader = await GgufReader.open(ggufPath);
+    const qkFirstRes = await convertGgufToOnnx(denseReader, {
+      onnxPath: path.join(TEST_TMP_ROOT, 'qk-first.onnx'),
+      externalDataPath: path.join(TEST_TMP_ROOT, 'qk-first.onnx.data'),
+      customOps: false,
+      emitGpuOnnx: false,
+      qkNormBeforeRope: true,
+    });
+    await denseReader.close();
+    expect(qkFirstRes.config.qkNormBeforeRope).toBe(true);
+    const qkFirstProto = ModelProto.decode(qkFirstRes.onnxBytes) as any;
+    const qkFirstRot = qkFirstProto.graph.node.find((n: any) => n.opType === 'RotaryEmbedding' && n.output[0].includes('l0_q_rot'));
+    expect(qkFirstRot).toBeDefined();
+    expect(qkFirstRot.input[0]).toContain('l0_q_norm');
 
     // 2. Test mock HTTP server download of pre-exported package via prepareHyMt3Model
     const server = Bun.serve({
@@ -1038,6 +1066,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const cfg = reader.getArchitectureConfig();
     expect(cfg.arch).toBe('hunyuan-moe');
     expect(cfg.modelType).toBe('hy_v3');
+    expect(cfg.qkNormBeforeRope).toBe(true);
     expect(cfg.firstMoeLayer).toBe(1);
     expect(cfg.routerScalingFactor).toBeCloseTo(2.826, 3);
     expect(cfg.ropeTheta).toBeCloseTo(11158840.0, 0);
@@ -1048,11 +1077,19 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const res = await convertGgufToOnnx(reader, {
       onnxPath: hyV3Onnx,
       externalDataPath: hyV3Data,
-      expertsPath: hyV3Experts,
+      expertsPath: `${hyV3Experts}.staging`,
       customOps: true,
       expertBits: 2,
     });
     await reader.close();
+    await fs.rename(`${hyV3Experts}.staging`, hyV3Experts);
+
+    const hyV3Proto = ModelProto.decode(res.onnxBytes) as any;
+    const ropeNode = hyV3Proto.graph.node.find((n: any) => n.opType === 'HunyuanRoPEQKNorm');
+    expect(ropeNode?.attribute?.find((a: any) => a.name === 'qk_norm_before_rope')?.i?.toString()).toBe('1');
+    const moeNode = hyV3Proto.graph.node.find((n: any) => n.opType === 'MmapMoE');
+    const expPathAttr = moeNode?.attribute?.find((a: any) => a.name === 'experts_path')?.s;
+    expect(Buffer.from(expPathAttr).toString('utf8')).toBe('hy-v3-experts.mtran.bin');
 
     expect(res.hasExperts).toBe(true);
     expect(res.tensors.l0_gu_q4.dims[0]).toBe(2 * denseInter);

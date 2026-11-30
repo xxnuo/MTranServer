@@ -385,6 +385,7 @@ export interface ConvertGgufToOnnxOptions {
   maxRopePositions?: number;
   repetitionPenalty?: number;
   expertBits?: 2 | 4;
+  qkNormBeforeRope?: boolean;
 }
 
 export interface ConvertGgufResult {
@@ -438,6 +439,9 @@ export async function convertGgufToOnnx(
   const maxRopePos = Math.min(config.maxPositionEmbeddings, options.maxRopePositions ?? 8192);
   const repPenalty = options.repetitionPenalty ?? (config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
   config.recommendedRepetitionPenalty = repPenalty;
+  if (options.qkNormBeforeRope !== undefined) {
+    config.qkNormBeforeRope = options.qkNormBeforeRope;
+  }
 
   if (!customOps && config.arch === 'hunyuan-moe') {
     throw new Error('MoE model (30B-A3B / hy_v3) requires customOps=true for com.mtran::MmapMoE');
@@ -687,24 +691,46 @@ export async function convertGgufToOnnx(
       addNode('Slice', '', [qkvOut, addConst(nextName('s1'), [1], [qDim]), addConst(nextName('e1'), [1], [qDim + kvDim]), axisNeg1], [kRaw]);
       addNode('Slice', '', [qkvOut, addConst(nextName('s2'), [1], [qDim + kvDim]), addConst(nextName('e2'), [1], [qDim + 2 * kvDim]), axisNeg1], [vRaw]);
 
-      const qRot = nextName(`l${l}_q_rot`);
-      const kRot = nextName(`l${l}_k_rot`);
-      addNode('RotaryEmbedding', 'com.microsoft', [qRaw, 'pos_ids', cosName, sinName], [qRot], ia('interleaved', 0), ia('num_heads', qHeads));
-      addNode('RotaryEmbedding', 'com.microsoft', [kRaw, 'pos_ids', cosName, sinName], [kRot], ia('interleaved', 0), ia('num_heads', kvHeads));
+      let qReady: string;
+      let kReady: string;
+      if (config.qkNormBeforeRope) {
+        const q4d = nextName(`l${l}_q_4d`);
+        const qNorm4d = nextName(`l${l}_q_norm4d`);
+        const qNormed = nextName(`l${l}_q_norm`);
+        qReady = nextName(`l${l}_q_rot`);
+        addNode('Reshape', '', [qRaw, addConst(nextName('sh_q4'), [4], [0, 0, qHeads, headDim])], [q4d]);
+        addNode('RMSNormalization', '', [q4d, qNormW], [qNorm4d], ia('axis', -1), fa('epsilon', eps));
+        addNode('Reshape', '', [qNorm4d, addConst(nextName('sh_q3'), [3], [0, 0, qDim])], [qNormed]);
+        addNode('RotaryEmbedding', 'com.microsoft', [qNormed, 'pos_ids', cosName, sinName], [qReady], ia('interleaved', 0), ia('num_heads', qHeads));
 
-      const q4d = nextName(`l${l}_q_4d`);
-      const qNorm4d = nextName(`l${l}_q_norm4d`);
-      const qReady = nextName(`l${l}_q_norm`);
-      addNode('Reshape', '', [qRot, addConst(nextName('sh_q4'), [4], [0, 0, qHeads, headDim])], [q4d]);
-      addNode('RMSNormalization', '', [q4d, qNormW], [qNorm4d], ia('axis', -1), fa('epsilon', eps));
-      addNode('Reshape', '', [qNorm4d, addConst(nextName('sh_q3'), [3], [0, 0, qDim])], [qReady]);
+        const k4d = nextName(`l${l}_k_4d`);
+        const kNorm4d = nextName(`l${l}_k_norm4d`);
+        const kNormed = nextName(`l${l}_k_norm`);
+        kReady = nextName(`l${l}_k_rot`);
+        addNode('Reshape', '', [kRaw, addConst(nextName('sh_k4'), [4], [0, 0, kvHeads, headDim])], [k4d]);
+        addNode('RMSNormalization', '', [k4d, kNormW], [kNorm4d], ia('axis', -1), fa('epsilon', eps));
+        addNode('Reshape', '', [kNorm4d, addConst(nextName('sh_k3'), [3], [0, 0, kvDim])], [kNormed]);
+        addNode('RotaryEmbedding', 'com.microsoft', [kNormed, 'pos_ids', cosName, sinName], [kReady], ia('interleaved', 0), ia('num_heads', kvHeads));
+      } else {
+        const qRot = nextName(`l${l}_q_rot`);
+        const kRot = nextName(`l${l}_k_rot`);
+        addNode('RotaryEmbedding', 'com.microsoft', [qRaw, 'pos_ids', cosName, sinName], [qRot], ia('interleaved', 0), ia('num_heads', qHeads));
+        addNode('RotaryEmbedding', 'com.microsoft', [kRaw, 'pos_ids', cosName, sinName], [kRot], ia('interleaved', 0), ia('num_heads', kvHeads));
 
-      const k4d = nextName(`l${l}_k_4d`);
-      const kNorm4d = nextName(`l${l}_k_norm4d`);
-      const kReady = nextName(`l${l}_k_norm`);
-      addNode('Reshape', '', [kRot, addConst(nextName('sh_k4'), [4], [0, 0, kvHeads, headDim])], [k4d]);
-      addNode('RMSNormalization', '', [k4d, kNormW], [kNorm4d], ia('axis', -1), fa('epsilon', eps));
-      addNode('Reshape', '', [kNorm4d, addConst(nextName('sh_k3'), [3], [0, 0, kvDim])], [kReady]);
+        const q4d = nextName(`l${l}_q_4d`);
+        const qNorm4d = nextName(`l${l}_q_norm4d`);
+        qReady = nextName(`l${l}_q_norm`);
+        addNode('Reshape', '', [qRot, addConst(nextName('sh_q4'), [4], [0, 0, qHeads, headDim])], [q4d]);
+        addNode('RMSNormalization', '', [q4d, qNormW], [qNorm4d], ia('axis', -1), fa('epsilon', eps));
+        addNode('Reshape', '', [qNorm4d, addConst(nextName('sh_q3'), [3], [0, 0, qDim])], [qReady]);
+
+        const k4d = nextName(`l${l}_k_4d`);
+        const kNorm4d = nextName(`l${l}_k_norm4d`);
+        kReady = nextName(`l${l}_k_norm`);
+        addNode('Reshape', '', [kRot, addConst(nextName('sh_k4'), [4], [0, 0, kvHeads, headDim])], [k4d]);
+        addNode('RMSNormalization', '', [k4d, kNormW], [kNorm4d], ia('axis', -1), fa('epsilon', eps));
+        addNode('Reshape', '', [kNorm4d, addConst(nextName('sh_k3'), [3], [0, 0, kvDim])], [kReady]);
+      }
 
       const attnCtx = nextName(`l${l}_attn_ctx`);
       addNode(
@@ -913,7 +939,8 @@ export async function convertGgufToOnnx(
           ia('num_q_heads', qHeads),
           ia('num_kv_heads', kvHeads),
           ia('head_dim', headDim),
-          fa('eps', eps)
+          fa('eps', eps),
+          ia('qk_norm_before_rope', config.qkNormBeforeRope ? 1 : 0)
         );
         const attnCtx = nextCpuName(`l${l}_attn_ctx`);
         addCpuNode(
@@ -990,6 +1017,9 @@ export async function convertGgufToOnnx(
             : new Float32Array(config.numExperts);
           const routerBias = await addFloatExternal(`l${l}_router_bias`, `l${l}_router_bias`, [config.numExperts], biasData);
           const moeOut = nextCpuName(`l${l}_moe_out`);
+          const expertsFilename = options.expertsPath
+            ? path.basename(options.expertsPath).replace(/\.staging$/, '')
+            : 'experts.mtran.bin';
           addCpuNode(
             'MmapMoE',
             'com.mtran',
@@ -998,7 +1028,7 @@ export async function convertGgufToOnnx(
             ia('layer_idx', l),
             ia('top_k', config.numExpertsPerTok),
             fa('route_scale', config.routerScalingFactor),
-            sa('experts_path', options.expertsPath ? path.basename(options.expertsPath) : 'experts.mtran.bin')
+            sa('experts_path', expertsFilename)
           );
           mlpOut = nextCpuName(`l${l}_mlp_sum`);
           addCpuNode('Add', '', [denseOut, moeOut], [mlpOut]);

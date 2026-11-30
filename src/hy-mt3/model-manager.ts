@@ -45,13 +45,13 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     variant: '30b-a3b',
     packageDirName: 'hy-mt3-30b-a3b',
     recommendedRepetitionPenalty: 1.0,
-    defaultExpertBits: 2,
+    defaultExpertBits: 4,
   },
   '30b-a3b': {
     variant: '30b-a3b',
     packageDirName: 'hy-mt3-30b-a3b',
     recommendedRepetitionPenalty: 1.0,
-    defaultExpertBits: 2,
+    defaultExpertBits: 4,
   },
   '30b-q4': {
     variant: '30b-q4',
@@ -96,7 +96,7 @@ export function resolveHyMt3Variant(spec?: string | false): HyMt3ModelSpec {
       packageDirName: base,
       localDir: resolvedPath,
       recommendedRepetitionPenalty: is30b ? 1.0 : 1.05,
-      defaultExpertBits: lowerBase.includes('iq2') ? 2 : 4,
+      defaultExpertBits: 4,
     };
   }
 
