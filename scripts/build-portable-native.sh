@@ -61,12 +61,28 @@ if [[ $arch == x64 ]]; then
   fi
 fi
 c++ "${common[@]}" "${vnni[@]}" -c native/ssru/packed.cc -o "$build/packed.o"
+llm_defs=(-DMTRAN_NATIVE_LLM)
+llm_objs=()
+if [[ $arch == x64 ]]; then
+  c++ "${common[@]}" -DMTRAN_LLM_HAVE_AVX2 -mavx2 -mfma \
+    -c native/hy-mt3/llm_ops_avx2.cc -o "$build/llm-ops-avx2.o"
+  llm_defs+=(-DMTRAN_LLM_HAVE_AVX2)
+  llm_objs+=("$build/llm-ops-avx2.o")
+  if c++ "${common[@]}" -DMTRAN_LLM_HAVE_VNNI -mavx2 -mavxvnni -mfma \
+    -c native/hy-mt3/llm_ops_vnni.cc -o "$build/llm-ops-vnni.o"; then
+    llm_defs+=(-DMTRAN_LLM_HAVE_VNNI)
+    llm_objs+=("$build/llm-ops-vnni.o")
+  fi
+fi
+c++ "${common[@]}" "${llm_defs[@]}" -I native/onnx-async -c native/hy-mt3/llm_ops.cc -o "$build/llm-ops.o"
+c++ "${common[@]}" "${llm_defs[@]}" -I native/onnx-async -c native/hy-mt3/llm_session.cc -o "$build/llm-session.o"
+llm_objs+=("$build/llm-ops.o" "$build/llm-session.o")
 artifact="$build/onnx-async-linux-$arch.node"
 c++ "${common[@]}" -shared \
   -I /node-headers -I native/onnx-async -DMTRAN_NATIVE_SSRU \
   native/onnx-async/addon.cc native/onnx-async/ssru_op.cc \
   native/ssru/ssru.cc native/ssru/encoder.cc native/ssru/ops.cc native/ssru/pcore_pool.cc \
-  "${packed[@]}" -ldl -o "$artifact"
+  "${packed[@]}" "${llm_defs[@]}" "${llm_objs[@]}" -ldl -o "$artifact"
 
 # Reject an ABI regression before replacing an existing output artifact.
 readelf --version-info --wide "$artifact" > "$build/versions.txt"

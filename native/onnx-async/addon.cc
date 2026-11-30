@@ -1674,6 +1674,9 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
             if (v < 0) throw std::runtime_error("memLimitMb must be >= 0");
             job->options.memLimitMb = static_cast<size_t>(v);
           }
+          if (getOptionalProp(env, args[2], "provider", &prop)) {
+            job->options.provider = readString(env, prop);
+          }
         }
       }
       std::erase_if(context->llmStates, [](const auto &p) { return p.expired(); });

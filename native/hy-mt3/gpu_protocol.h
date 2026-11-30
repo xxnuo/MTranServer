@@ -1,0 +1,536 @@
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <list>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace mtran::hy_mt3::gpu {
+
+struct ArchConfig {
+  std::string arch = "hunyuan-dense";
+  std::string modelType = "hunyuan_v1_dense";
+  int vocabSize = 0;
+  int hiddenSize = 0;
+  int intermediateSize = 0;
+  int numHiddenLayers = 0;
+  int numAttentionHeads = 0;
+  int numKeyValueHeads = 0;
+  int headDim = 128;
+  float rmsNormEps = 1e-5f;
+  float ropeTheta = 10000.0f;
+  int maxPositionEmbeddings = 2048;
+  bool tieWordEmbeddings = true;
+  int bosTokenId = 0;
+  int eosTokenId = 2;
+  int numExperts = 0;
+  int numExpertsPerTok = 0;
+  int moeIntermediateSize = 0;
+  int sharedExpertIntermediateSize = 0;
+  int firstMoeLayer = 0;
+  float routerScalingFactor = 1.0f;
+  int numSharedExperts = 0;
+};
+
+struct TensorSlice {
+  std::uint64_t offset = 0;
+  std::uint64_t length = 0;
+  std::vector<int64_t> dims;
+  std::string dtype;
+};
+
+struct Manifest {
+  int schema = 1;
+  std::string variant;
+  std::string arch = "hunyuan-dense";
+  ArchConfig config;
+  std::unordered_map<std::string, TensorSlice> tensors;
+};
+
+namespace json_detail {
+
+struct Parser {
+  const std::string& s;
+  std::size_t pos = 0;
+
+  void skipWs() {
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+  }
+
+  char peek() {
+    skipWs();
+    if (pos >= s.size()) throw std::runtime_error("Unexpected end of JSON");
+    return s[pos];
+  }
+
+  void expect(char c) {
+    if (peek() != c) throw std::runtime_error(std::string("Expected '") + c + "' in manifest.json");
+    ++pos;
+  }
+
+  std::string parseString() {
+    expect('"');
+    std::string out;
+    while (pos < s.size()) {
+      char c = s[pos++];
+      if (c == '"') return out;
+      if (c == '\\') {
+        if (pos >= s.size()) throw std::runtime_error("Invalid JSON escape");
+        char e = s[pos++];
+        switch (e) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'b': out.push_back('\b'); break;
+          case 'f': out.push_back('\f'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          case 'u': {
+            if (pos + 4 > s.size()) throw std::runtime_error("Invalid unicode escape");
+            unsigned cp = std::stoul(s.substr(pos, 4), nullptr, 16);
+            pos += 4;
+            if (cp < 0x80) out.push_back(static_cast<char>(cp));
+            else if (cp < 0x800) {
+              out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+              out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            break;
+          }
+          default: out.push_back(e); break;
+        }
+      } else {
+        out.push_back(c);
+      }
+    }
+    throw std::runtime_error("Unterminated JSON string");
+  }
+
+  double parseNumber() {
+    skipWs();
+    std::size_t start = pos;
+    if (pos < s.size() && s[pos] == '-') ++pos;
+    while (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) ||
+           s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E' || s[pos] == '+' || s[pos] == '-')) {
+      ++pos;
+    }
+    if (pos == start) throw std::runtime_error("Expected JSON number");
+    return std::stod(s.substr(start, pos - start));
+  }
+
+  bool parseBool() {
+    skipWs();
+    if (s.compare(pos, 4, "true") == 0) { pos += 4; return true; }
+    if (s.compare(pos, 5, "false") == 0) { pos += 5; return false; }
+    throw std::runtime_error("Expected JSON boolean");
+  }
+
+  void skipValue() {
+    char c = peek();
+    if (c == '"') { (void)parseString(); return; }
+    if (c == '{') {
+      ++pos;
+      if (peek() == '}') { ++pos; return; }
+      while (true) {
+        (void)parseString();
+        expect(':');
+        skipValue();
+        if (peek() == ',') { ++pos; continue; }
+        expect('}');
+        return;
+      }
+    }
+    if (c == '[') {
+      ++pos;
+      if (peek() == ']') { ++pos; return; }
+      while (true) {
+        skipValue();
+        if (peek() == ',') { ++pos; continue; }
+        expect(']');
+        return;
+      }
+    }
+    if (c == 't' || c == 'f') { (void)parseBool(); return; }
+    if (c == 'n') {
+      if (s.compare(pos, 4, "null") == 0) { pos += 4; return; }
+      throw std::runtime_error("Invalid JSON literal");
+    }
+    (void)parseNumber();
+  }
+
+  std::vector<int64_t> parseIntArray() {
+    std::vector<int64_t> out;
+    expect('[');
+    if (peek() == ']') { ++pos; return out; }
+    while (true) {
+      out.push_back(static_cast<int64_t>(parseNumber()));
+      if (peek() == ',') { ++pos; continue; }
+      expect(']');
+      return out;
+    }
+  }
+
+  TensorSlice parseTensorSlice() {
+    TensorSlice ts;
+    expect('{');
+    if (peek() == '}') { ++pos; return ts; }
+    while (true) {
+      std::string k = parseString();
+      expect(':');
+      if (k == "offset") ts.offset = static_cast<std::uint64_t>(parseNumber());
+      else if (k == "length") ts.length = static_cast<std::uint64_t>(parseNumber());
+      else if (k == "dims") ts.dims = parseIntArray();
+      else if (k == "dtype") ts.dtype = parseString();
+      else skipValue();
+      if (peek() == ',') { ++pos; continue; }
+      expect('}');
+      return ts;
+    }
+  }
+
+  void parseConfig(ArchConfig& cfg) {
+    expect('{');
+    if (peek() == '}') { ++pos; return; }
+    while (true) {
+      std::string k = parseString();
+      expect(':');
+      if (k == "arch") cfg.arch = parseString();
+      else if (k == "modelType") cfg.modelType = parseString();
+      else if (k == "vocabSize") cfg.vocabSize = static_cast<int>(parseNumber());
+      else if (k == "hiddenSize") cfg.hiddenSize = static_cast<int>(parseNumber());
+      else if (k == "intermediateSize") cfg.intermediateSize = static_cast<int>(parseNumber());
+      else if (k == "numHiddenLayers") cfg.numHiddenLayers = static_cast<int>(parseNumber());
+      else if (k == "numAttentionHeads") cfg.numAttentionHeads = static_cast<int>(parseNumber());
+      else if (k == "numKeyValueHeads") cfg.numKeyValueHeads = static_cast<int>(parseNumber());
+      else if (k == "headDim") cfg.headDim = static_cast<int>(parseNumber());
+      else if (k == "rmsNormEps") cfg.rmsNormEps = static_cast<float>(parseNumber());
+      else if (k == "ropeTheta") cfg.ropeTheta = static_cast<float>(parseNumber());
+      else if (k == "maxPositionEmbeddings") cfg.maxPositionEmbeddings = static_cast<int>(parseNumber());
+      else if (k == "tieWordEmbeddings") cfg.tieWordEmbeddings = parseBool();
+      else if (k == "bosTokenId") cfg.bosTokenId = static_cast<int>(parseNumber());
+      else if (k == "eosTokenId") cfg.eosTokenId = static_cast<int>(parseNumber());
+      else if (k == "numExperts") cfg.numExperts = static_cast<int>(parseNumber());
+      else if (k == "numExpertsPerTok") cfg.numExpertsPerTok = static_cast<int>(parseNumber());
+      else if (k == "moeIntermediateSize") cfg.moeIntermediateSize = static_cast<int>(parseNumber());
+      else if (k == "sharedExpertIntermediateSize") cfg.sharedExpertIntermediateSize = static_cast<int>(parseNumber());
+      else if (k == "firstMoeLayer") cfg.firstMoeLayer = static_cast<int>(parseNumber());
+      else if (k == "routerScalingFactor") cfg.routerScalingFactor = static_cast<float>(parseNumber());
+      else if (k == "numSharedExperts") cfg.numSharedExperts = static_cast<int>(parseNumber());
+      else skipValue();
+      if (peek() == ',') { ++pos; continue; }
+      expect('}');
+      return;
+    }
+  }
+
+  void parseTensors(std::unordered_map<std::string, TensorSlice>& tensors) {
+    expect('{');
+    if (peek() == '}') { ++pos; return; }
+    while (true) {
+      std::string name = parseString();
+      expect(':');
+      tensors[name] = parseTensorSlice();
+      if (peek() == ',') { ++pos; continue; }
+      expect('}');
+      return;
+    }
+  }
+
+  Manifest parseManifest() {
+    Manifest m;
+    expect('{');
+    if (peek() == '}') { ++pos; return m; }
+    while (true) {
+      std::string k = parseString();
+      expect(':');
+      if (k == "schema") m.schema = static_cast<int>(parseNumber());
+      else if (k == "variant") m.variant = parseString();
+      else if (k == "arch") m.arch = parseString();
+      else if (k == "config") parseConfig(m.config);
+      else if (k == "tensors") parseTensors(m.tensors);
+      else skipValue();
+      if (peek() == ',') { ++pos; continue; }
+      expect('}');
+      return m;
+    }
+  }
+};
+
+}  // namespace json_detail
+
+inline Manifest loadManifest(const std::string& dir) {
+  const std::string path = dir + "/manifest.json";
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) throw std::runtime_error("Cannot open manifest.json in " + dir);
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  const std::string text = ss.str();
+  json_detail::Parser p{text, 0};
+  return p.parseManifest();
+}
+
+class MappedDataFile {
+ public:
+  MappedDataFile() = default;
+  ~MappedDataFile() { close(); }
+  MappedDataFile(const MappedDataFile&) = delete;
+  MappedDataFile& operator=(const MappedDataFile&) = delete;
+
+  void open(const std::string& path) {
+    close();
+#ifdef _WIN32
+    HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open " + path);
+    fh_ = fh;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(fh, &sz) || sz.QuadPart <= 0) throw std::runtime_error("Invalid size for " + path);
+    size_ = static_cast<std::size_t>(sz.QuadPart);
+    HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mh) throw std::runtime_error("CreateFileMapping failed for " + path);
+    mh_ = mh;
+    void* view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    if (!view) throw std::runtime_error("MapViewOfFile failed for " + path);
+    data_ = static_cast<const std::uint8_t*>(view);
+#else
+    fd_ = ::open(path.c_str(), O_RDONLY);
+    if (fd_ < 0) throw std::runtime_error("Cannot open " + path);
+    struct stat st{};
+    if (fstat(fd_, &st) != 0 || st.st_size <= 0) throw std::runtime_error("Invalid size for " + path);
+    size_ = static_cast<std::size_t>(st.st_size);
+    void* view = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+    if (view == MAP_FAILED) throw std::runtime_error("mmap failed for " + path);
+    data_ = static_cast<const std::uint8_t*>(view);
+#endif
+  }
+
+  void close() noexcept {
+#ifdef _WIN32
+    if (data_) { UnmapViewOfFile(data_); data_ = nullptr; }
+    if (mh_) { CloseHandle(static_cast<HANDLE>(mh_)); mh_ = nullptr; }
+    if (fh_) { CloseHandle(static_cast<HANDLE>(fh_)); fh_ = nullptr; }
+#else
+    if (data_ && data_ != MAP_FAILED) { munmap(const_cast<std::uint8_t*>(data_), size_); data_ = nullptr; }
+    if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+#endif
+    size_ = 0;
+  }
+
+  const std::uint8_t* data() const noexcept { return data_; }
+  std::size_t size() const noexcept { return size_; }
+
+  const std::uint8_t* slicePtr(const TensorSlice& ts, const std::string& name) const {
+    if (ts.offset > size_ || ts.length > size_ - ts.offset) {
+      throw std::runtime_error("Tensor slice out of bounds in model.onnx.data: " + name);
+    }
+    return data_ + ts.offset;
+  }
+
+ private:
+  const std::uint8_t* data_ = nullptr;
+  std::size_t size_ = 0;
+#ifdef _WIN32
+  void* fh_ = nullptr;
+  void* mh_ = nullptr;
+#else
+  int fd_ = -1;
+#endif
+};
+
+// --- Binary Framing Protocol (matches GpuWorkerClient in src/hy-mt3/engine.ts) ---
+
+inline bool readExactFd(int fd, void* dst, std::size_t n) {
+  auto* p = static_cast<std::uint8_t*>(dst);
+  std::size_t got = 0;
+  while (got < n) {
+#ifdef _WIN32
+    int r = _read(fd, p + got, static_cast<unsigned>(n - got));
+#else
+    ssize_t r = ::read(fd, p + got, n - got);
+#endif
+    if (r <= 0) return false;
+    got += static_cast<std::size_t>(r);
+  }
+  return true;
+}
+
+inline void writeExactFd(int fd, const void* src, std::size_t n) {
+  const auto* p = static_cast<const std::uint8_t*>(src);
+  std::size_t sent = 0;
+  while (sent < n) {
+#ifdef _WIN32
+    int w = _write(fd, p + sent, static_cast<unsigned>(n - sent));
+#else
+    ssize_t w = ::write(fd, p + sent, n - sent);
+#endif
+    if (w <= 0) throw std::runtime_error("Broken stdout pipe");
+    sent += static_cast<std::size_t>(w);
+  }
+}
+
+inline void initBinaryStdio() {
+#ifdef _WIN32
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
+}
+
+inline void sendStartupStatus(std::uint32_t status, const std::string& msg) {
+  std::uint32_t hdr[2] = {status, static_cast<std::uint32_t>(msg.size())};
+  writeExactFd(1, hdr, sizeof(hdr));
+  if (!msg.empty()) writeExactFd(1, msg.data(), msg.size());
+}
+
+struct FrameRequest {
+  std::uint32_t cmd = 0;
+  std::vector<std::int32_t> prefixIds;
+  std::vector<std::int32_t> suffixIds;
+  std::vector<std::int32_t> shortlistIds;
+  std::vector<std::int32_t> draftIds;
+  std::vector<std::int32_t> stopIds;
+  std::int32_t eosTokenId = 2;
+  std::uint32_t maxNewTokens = 1024;
+  float repetitionPenalty = 1.0f;
+  bool ngramSpeculative = true;
+  std::uint32_t specDraftLen = 4;
+};
+
+inline bool readFrameRequest(FrameRequest& req) {
+  if (!readExactFd(0, &req.cmd, sizeof(req.cmd))) return false;
+  if (req.cmd == 2) return true;  // shutdown
+  if (req.cmd != 1) throw std::runtime_error("Unknown command id");
+
+  auto readIntVec = [&](std::vector<std::int32_t>& out) {
+    std::uint32_t len = 0;
+    if (!readExactFd(0, &len, sizeof(len))) throw std::runtime_error("Unexpected EOF reading vector len");
+    if (len > 1000000u) throw std::runtime_error("Vector length exceeds limit");
+    out.resize(len);
+    if (len > 0 && !readExactFd(0, out.data(), static_cast<std::size_t>(len) * sizeof(std::int32_t))) {
+      throw std::runtime_error("Unexpected EOF reading vector payload");
+    }
+  };
+
+  readIntVec(req.prefixIds);
+  readIntVec(req.suffixIds);
+  readIntVec(req.shortlistIds);
+  readIntVec(req.draftIds);
+  readIntVec(req.stopIds);
+
+  std::uint32_t flags = 0;
+  if (!readExactFd(0, &req.eosTokenId, sizeof(req.eosTokenId)) ||
+      !readExactFd(0, &req.maxNewTokens, sizeof(req.maxNewTokens)) ||
+      !readExactFd(0, &req.repetitionPenalty, sizeof(req.repetitionPenalty)) ||
+      !readExactFd(0, &flags, sizeof(flags))) {
+    throw std::runtime_error("Unexpected EOF reading request scalars");
+  }
+  req.ngramSpeculative = (flags & 1u) != 0;
+  const std::uint32_t k = (flags >> 8) & 0xFFu;
+  req.specDraftLen = k > 0 ? k : 4u;
+  return true;
+}
+
+inline void sendFrameOk(
+    const std::vector<std::int32_t>& tokens,
+    bool prefixHit,
+    std::uint32_t forwardCalls,
+    std::uint32_t acceptedDraftTokens,
+    float prefillMs,
+    float decodeMs) {
+  std::uint32_t status = 0;
+  std::uint32_t outLen = static_cast<std::uint32_t>(tokens.size());
+  writeExactFd(1, &status, sizeof(status));
+  writeExactFd(1, &outLen, sizeof(outLen));
+  if (!tokens.empty()) writeExactFd(1, tokens.data(), tokens.size() * sizeof(std::int32_t));
+  std::uint32_t ph = prefixHit ? 1u : 0u;
+  writeExactFd(1, &ph, sizeof(ph));
+  writeExactFd(1, &forwardCalls, sizeof(forwardCalls));
+  writeExactFd(1, &acceptedDraftTokens, sizeof(acceptedDraftTokens));
+  writeExactFd(1, &prefillMs, sizeof(prefillMs));
+  writeExactFd(1, &decodeMs, sizeof(decodeMs));
+}
+
+inline void sendFrameErr(const std::string& msg) {
+  std::uint32_t hdr[2] = {1u, static_cast<std::uint32_t>(msg.size())};
+  writeExactFd(1, hdr, sizeof(hdr));
+  if (!msg.empty()) writeExactFd(1, msg.data(), msg.size());
+}
+
+inline std::uint64_t hashPrefix32(const std::vector<std::int32_t>& ids) noexcept {
+  std::uint64_t h = 14695981039346656037ULL;
+  for (std::int32_t id : ids) {
+    std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(id));
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h ^= x;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+inline void findNgramDraft32(
+    const std::vector<std::int32_t>& prompt,
+    const std::vector<std::int32_t>& generated,
+    std::size_t max_k,
+    std::int32_t eos_id,
+    const std::unordered_set<std::int32_t>& stop_set,
+    std::vector<std::int32_t>& out_draft) {
+  out_draft.clear();
+  if (max_k == 0 || prompt.size() < 3) return;
+  auto is_stop = [&](std::int32_t t) { return t == eos_id || stop_set.count(t) != 0; };
+  const std::size_t total_len = prompt.size() + generated.size();
+  auto at = [&](std::size_t idx) -> std::int32_t {
+    return idx < prompt.size() ? prompt[idx] : generated[idx - prompt.size()];
+  };
+  for (std::size_t n = 3; n >= 2; --n) {
+    if (total_len < n || prompt.size() <= n) continue;
+    std::int32_t key[3] = {};
+    for (std::size_t j = 0; j < n; ++j) key[j] = at(total_len - n + j);
+    for (std::size_t i = prompt.size() - n; i-- > 0;) {
+      bool match = true;
+      for (std::size_t j = 0; j < n; ++j) {
+        if (prompt[i + j] != key[j]) { match = false; break; }
+      }
+      if (match) {
+        const std::size_t avail = std::min(max_k, prompt.size() - (i + n));
+        for (std::size_t j = 0; j < avail; ++j) {
+          const std::int32_t cand = prompt[i + n + j];
+          if (is_stop(cand)) break;
+          out_draft.push_back(cand);
+        }
+        if (!out_draft.empty()) return;
+      }
+    }
+  }
+}
+
+}  // namespace mtran::hy_mt3::gpu

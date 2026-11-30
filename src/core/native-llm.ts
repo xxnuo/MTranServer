@@ -11,6 +11,7 @@ export type LlmInitOptions = {
   useLutGemm?: boolean;
   prefixCacheCapacity?: number;
   memLimitMb?: number;
+  provider?: 'cpu' | 'webgpu' | 'cuda' | 'dml' | 'coreml';
 };
 
 export type LlmTranslateRequest = {

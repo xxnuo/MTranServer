@@ -159,8 +159,20 @@ void LlmSession::closeLocked() noexcept {
       if (v) api_->ReleaseValue(v);
     }
     value_vals_.clear();
+    for (OrtValue* v : present_key_vals_) {
+      if (v) api_->ReleaseValue(v);
+    }
+    present_key_vals_.clear();
+    for (OrtValue* v : present_value_vals_) {
+      if (v) api_->ReleaseValue(v);
+    }
+    present_value_vals_.clear();
     key_caches_.clear();
     value_caches_.clear();
+    present_key_caches_.clear();
+    present_value_caches_.clear();
+    separate_kv_outputs_ = false;
+    active_provider_ = "cpu";
     prefix_lru_.clear();
     if (memory_) {
       api_->ReleaseMemoryInfo(memory_);
@@ -243,7 +255,49 @@ void LlmSession::init(
 
     domain_ = createLlmDomain(api_);
     check(api_->AddCustomOpDomain(raw_opts, domain_));
-    check(api_->CreateSession(env_, modelPath.c_str(), raw_opts, &session_));
+
+    auto tryCreateSessionWithEp = [&](const std::string& prov) -> bool {
+      if (prov.empty() || prov == "cpu") return false;
+      OrtSessionOptions* ep_opts = nullptr;
+      check(api_->CloneSessionOptions(raw_opts, &ep_opts));
+      std::unique_ptr<OrtSessionOptions, decltype(api_->ReleaseSessionOptions)> ep_guard(
+          ep_opts, api_->ReleaseSessionOptions);
+
+      OrtStatus* ep_st = nullptr;
+      if (prov == "webgpu") {
+        (void)api_->DisableMemPattern(ep_opts);
+        ep_st = api_->SessionOptionsAppendExecutionProvider(ep_opts, "WebGPU", nullptr, nullptr, 0);
+      } else if (prov == "dml") {
+        (void)api_->DisableMemPattern(ep_opts);
+        ep_st = api_->SessionOptionsAppendExecutionProvider(ep_opts, "DML", nullptr, nullptr, 0);
+      } else if (prov == "coreml") {
+        ep_st = api_->SessionOptionsAppendExecutionProvider(ep_opts, "CoreML", nullptr, nullptr, 0);
+      } else if (prov == "cuda") {
+        OrtCUDAProviderOptions cuda_opts{};
+        ep_st = api_->SessionOptionsAppendExecutionProvider_CUDA(ep_opts, &cuda_opts);
+      } else {
+        return false;
+      }
+      if (ep_st) {
+        api_->ReleaseStatus(ep_st);
+        return false;
+      }
+      OrtStatus* sess_st = api_->CreateSession(env_, modelPath.c_str(), ep_opts, &session_);
+      if (sess_st) {
+        api_->ReleaseStatus(sess_st);
+        session_ = nullptr;
+        return false;
+      }
+      active_provider_ = prov;
+      separate_kv_outputs_ = true;
+      return true;
+    };
+
+    if (!tryCreateSessionWithEp(options.provider)) {
+      active_provider_ = "cpu";
+      separate_kv_outputs_ = false;
+      check(api_->CreateSession(env_, modelPath.c_str(), raw_opts, &session_));
+    }
     check(api_->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory_));
     check(api_->CreateIoBinding(session_, &io_binding_));
 
@@ -338,9 +392,19 @@ void LlmSession::init(
 
     if (num_layers_ > 0) {
       const std::size_t elems = num_kv_heads_ * kv_capacity_ * head_dim_;
+      if (separate_kv_outputs_) {
+        present_key_caches_.resize(num_layers_);
+        present_value_caches_.resize(num_layers_);
+        present_key_vals_.assign(num_layers_, nullptr);
+        present_value_vals_.assign(num_layers_, nullptr);
+      }
       for (std::size_t l = 0; l < num_layers_; ++l) {
         key_caches_[l].assign(elems, 0.0f);
         value_caches_[l].assign(elems, 0.0f);
+        if (separate_kv_outputs_) {
+          present_key_caches_[l].assign(elems, 0.0f);
+          present_value_caches_[l].assign(elems, 0.0f);
+        }
       }
       bindStaticKv();
     }
@@ -358,8 +422,18 @@ void LlmSession::bindStaticKv() {
   for (OrtValue* v : value_vals_) {
     if (v) api_->ReleaseValue(v);
   }
+  for (OrtValue* v : present_key_vals_) {
+    if (v) api_->ReleaseValue(v);
+  }
+  for (OrtValue* v : present_value_vals_) {
+    if (v) api_->ReleaseValue(v);
+  }
   key_vals_.assign(num_layers_, nullptr);
   value_vals_.assign(num_layers_, nullptr);
+  if (separate_kv_outputs_) {
+    present_key_vals_.assign(num_layers_, nullptr);
+    present_value_vals_.assign(num_layers_, nullptr);
+  }
 
   const std::int64_t kv_dims[4] = {
       1,
@@ -375,6 +449,14 @@ void LlmSession::bindStaticKv() {
     check(api_->CreateTensorWithDataAsOrtValue(
         memory_, value_caches_[l].data(), bytes, kv_dims, 4,
         ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &value_vals_[l]));
+    if (separate_kv_outputs_) {
+      check(api_->CreateTensorWithDataAsOrtValue(
+          memory_, present_key_caches_[l].data(), bytes, kv_dims, 4,
+          ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &present_key_vals_[l]));
+      check(api_->CreateTensorWithDataAsOrtValue(
+          memory_, present_value_caches_[l].data(), bytes, kv_dims, 4,
+          ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &present_value_vals_[l]));
+    }
   }
 }
 
@@ -403,6 +485,10 @@ void LlmSession::ensureKvCapacity(std::size_t needed_seq_len) {
     }
     key_caches_[l] = std::move(new_k);
     value_caches_[l] = std::move(new_v);
+    if (separate_kv_outputs_) {
+      present_key_caches_[l].assign(new_elems, 0.0f);
+      present_value_caches_[l].assign(new_elems, 0.0f);
+    }
   }
   kv_capacity_ = next_cap;
   bindStaticKv();
@@ -547,11 +633,22 @@ void LlmSession::runStep(
       wrap(out_next_tokens, S * sizeof(std::int64_t), bs_dims, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)));
 
   for (std::size_t l = 0; l < num_layers_; ++l) {
-    check(api_->BindOutput(io_binding_, present_key_names_[l].c_str(), key_vals_[l]));
-    check(api_->BindOutput(io_binding_, present_value_names_[l].c_str(), value_vals_[l]));
+    check(api_->BindOutput(io_binding_, present_key_names_[l].c_str(),
+        separate_kv_outputs_ ? present_key_vals_[l] : key_vals_[l]));
+    check(api_->BindOutput(io_binding_, present_value_names_[l].c_str(),
+        separate_kv_outputs_ ? present_value_vals_[l] : value_vals_[l]));
   }
 
   check(api_->RunWithBinding(session_, nullptr, io_binding_));
+
+  if (separate_kv_outputs_) {
+    for (std::size_t l = 0; l < num_layers_; ++l) {
+      std::swap(key_caches_[l], present_key_caches_[l]);
+      std::swap(value_caches_[l], present_value_caches_[l]);
+      std::swap(key_vals_[l], present_key_vals_[l]);
+      std::swap(value_vals_[l], present_value_vals_[l]);
+    }
+  }
 }
 
 LlmTranslateResult LlmSession::translate(const LlmTranslateRequest& req) {

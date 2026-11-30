@@ -35,8 +35,9 @@ COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
 COPY scripts/build-native.ts ./scripts/build-native.ts
 COPY native/onnx-async ./native/onnx-async
 COPY native/ssru ./native/ssru
+COPY native/hy-mt3 ./native/hy-mt3
 RUN bun scripts/build-native.ts && \
-    node -e 'const a=require("./dist/onnx-async-linux-"+process.arch+".node"); if(a.ssruVersion!==1) process.exit(1)'
+    node -e 'const a=require("./dist/onnx-async-linux-"+process.arch+".node"); if(a.ssruVersion!==1||a.llmVersion!==1) process.exit(1)'
 
 FROM node:22-bookworm-slim AS runtime
 ARG DEBIAN_MIRROR

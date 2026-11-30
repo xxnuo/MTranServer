@@ -722,4 +722,19 @@ test.skipIf(!supported)('llmInit / llmTranslate / llmClose validate handles and 
   await assert.rejects(addon.llmTranslate(handle, { suffixIds: Int32Array.of(5), eosTokenId: 2 }), /closing|closed/);
   await addon.llmClose(handle); // idempotent close
   assert(existsSync(path.join(root, 'dist', filename)));
+
+  // Optional GPU EP request ('webgpu') falls back cleanly to CPU when unavailable.
+  const gpuFallback = await createNativeLlmSession(modelPath, { provider: 'webgpu' });
+  assert(gpuFallback);
+  try {
+    const res = await gpuFallback.translate({
+      suffixIds: Int32Array.of(5),
+      eosTokenId: 2,
+      maxNewTokens: 16,
+      ngramSpeculative: false,
+    });
+    assert.deepEqual(Array.from(res.tokens), [10, 11, 12, 13, 14, 15]);
+  } finally {
+    await gpuFallback.close();
+  }
 });

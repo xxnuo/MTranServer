@@ -23,6 +23,7 @@ struct LlmSessionOptions {
   bool useLutGemm = true;          // mlas.use_lut_gemm = "1" when true
   std::size_t prefixCacheCapacity = 16;
   std::size_t memLimitMb = 0;
+  std::string provider = "cpu";    // "cpu" | "webgpu" | "cuda" | "dml" | "coreml"
 };
 
 struct LlmTranslateRequest {
@@ -74,6 +75,7 @@ class LlmSession {
   std::size_t headDim() const noexcept { return head_dim_; }
   std::size_t kvCapacity() const noexcept { return kv_capacity_; }
   int intraOpThreads() const noexcept { return intra_op_threads_; }
+  const std::string& activeProvider() const noexcept { return active_provider_; }
 
  private:
   struct PrefixEntry {
@@ -143,6 +145,12 @@ class LlmSession {
   std::vector<std::vector<float>> value_caches_;
   std::vector<OrtValue*> key_vals_;
   std::vector<OrtValue*> value_vals_;
+  std::vector<std::vector<float>> present_key_caches_;
+  std::vector<std::vector<float>> present_value_caches_;
+  std::vector<OrtValue*> present_key_vals_;
+  std::vector<OrtValue*> present_value_vals_;
+  bool separate_kv_outputs_ = false;
+  std::string active_provider_ = "cpu";
 
   std::vector<std::int64_t> next_tokens_buf_;
 

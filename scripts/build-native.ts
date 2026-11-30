@@ -190,6 +190,15 @@ export function buildNative(): string | null {
     }
     renameSync(temporary, output);
     console.log(`[native] Built ${path.relative(root, output)}`);
+    if (process.platform === 'darwin' && arch === 'arm64') {
+      const metalScript = path.join(root, 'scripts/build-hy-mt3-metal.ts');
+      if (existsSync(metalScript)) {
+        const metalBuild = spawnSync(process.execPath, [metalScript], { encoding: 'utf8', env });
+        if (metalBuild.status !== 0) {
+          console.warn(`[native] Hy-MT3 Metal worker build unavailable; CPU runtime remains available: ${metalBuild.stderr?.trim() || metalBuild.stdout?.trim() || 'skipped'}`);
+        }
+      }
+    }
     return output;
   } finally {
     rmSync(buildDirectory, { recursive: true, force: true });
