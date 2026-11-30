@@ -6,7 +6,7 @@ import path from 'node:path';
 import protobuf from 'protobufjs';
 import schema from '../src/converter/schema.json';
 import { buildNative } from '../scripts/build-native';
-import { createNativeLlmSession, hasNativeLlm } from '../src/core/native';
+import { createNativeLlmSession, hasNativeLlm } from '../src/core/native-llm';
 
 const root = path.resolve(import.meta.dir, '..');
 const supported = ['linux', 'darwin', 'win32'].includes(process.platform) && ['x64', 'arm64'].includes(process.arch);

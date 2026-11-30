@@ -5,59 +5,12 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import * as logger from '../logger/index.js';
 
-export type LlmInitOptions = {
-  numLayers?: number;
-  numKvHeads?: number;
-  headDim?: number;
-  maxSeqLen?: number;
-  intraOpThreads?: number;
-  interOpThreads?: number;
-  useLutGemm?: boolean;
-  prefixCacheCapacity?: number;
-  memLimitMb?: number;
-};
-
-export type LlmTranslateRequest = {
-  prefixIds?: Int32Array | BigInt64Array | number[];
-  suffixIds?: Int32Array | BigInt64Array | number[];
-  shortlistIds?: Int32Array | null;
-  penalizedIds?: Int32Array | null;
-  eosTokenId: number;
-  stopTokenIds?: Int32Array | number[];
-  maxNewTokens?: number;
-  draftIds?: Int32Array | BigInt64Array | number[] | null;
-  ngramSpeculative?: boolean;
-  specDraftLen?: number;
-};
-
-export type LlmTranslateStats = {
-  prefixHit: boolean;
-  forwardCalls: number;
-  promptTokens: number;
-  generatedTokens: number;
-  acceptedDraftTokens: number;
-  speculativeSteps: number;
-  ttftMs: number;
-  totalMs: number;
-};
-
-export type LlmTranslateResult = {
-  tokens: Int32Array;
-  stats: LlmTranslateStats;
-};
-
-export type NativeLlmSession = {
-  backend: string;
-  translate(request: LlmTranslateRequest): Promise<LlmTranslateResult>;
-  close(): Promise<void>;
-};
-
 export type InferenceSession = Pick<ort.InferenceSession, 'inputNames' | 'run' | 'release'> & {
   runRaw?(input: BigInt64Array, candidates: BigInt64Array | null, eos: bigint): Promise<BigInt64Array>;
   runBatch?(inputs: BigInt64Array[], candidates: (BigInt64Array | null)[], eos: bigint): Promise<BigInt64Array[]>;
 };
 export class NativeRunError extends Error {}
-interface NativeBinding {
+export interface NativeBinding {
   ssruVersion?: number;
   llmVersion?: number;
   llmBackend?: string;
@@ -65,13 +18,13 @@ interface NativeBinding {
   run(handle: object, input: BigInt64Array, candidates: BigInt64Array | null, eos: bigint): Promise<BigInt64Array>;
   runBatch?(handle: object, inputs: BigInt64Array[], candidates: (BigInt64Array | null)[], eos: bigint): Promise<BigInt64Array[]>;
   close(handle: object): Promise<void>;
-  llmInit?(model: string, library: string, options?: LlmInitOptions): Promise<object>;
-  llmTranslate?(handle: object, request: LlmTranslateRequest): Promise<LlmTranslateResult>;
+  llmInit?(model: string, library: string, options?: any): Promise<object>;
+  llmTranslate?(handle: object, request: any): Promise<any>;
   llmClose?(handle: object): Promise<void>;
 }
 
 let loadedBinding: NativeBinding | undefined;
-function loadBinding(): NativeBinding | undefined {
+export function loadNativeBinding(): NativeBinding | undefined {
   if (loadedBinding) return loadedBinding;
   if (!['win32', 'linux', 'darwin'].includes(process.platform) || !['x64', 'arm64'].includes(process.arch)) return;
   const filename = `onnx-async-${process.platform}-${process.arch}.node`;
@@ -86,42 +39,18 @@ function loadBinding(): NativeBinding | undefined {
   }
 }
 
-export function hasNativeSsru() { return loadBinding()?.ssruVersion === 1; }
-export function hasNativeLlm() { return loadBinding()?.llmVersion === 1; }
-export function getNativeLlmBackend() { return loadBinding()?.llmBackend; }
-export function hasNativeAddon() { return !!loadBinding(); }
+export function hasNativeSsru() { return loadNativeBinding()?.ssruVersion === 1; }
+export function hasNativeAddon() { return !!loadNativeBinding(); }
 
-function resolveOrtLibraryPath(): string {
+export function resolveOrtLibraryPath(): string {
   const require = createRequire(import.meta.url);
   const libraryName = process.platform === 'win32' ? 'onnxruntime.dll'
     : process.platform === 'darwin' ? 'libonnxruntime.1.dylib' : 'libonnxruntime.so.1';
   return path.resolve(path.dirname(require.resolve('onnxruntime-node')), '../bin/napi-v6', process.platform, process.arch, libraryName);
 }
 
-export async function createNativeLlmSession(model: string, options: LlmInitOptions = {}): Promise<NativeLlmSession | undefined> {
-  const binding = loadBinding();
-  if (!binding || binding.llmVersion !== 1 || !binding.llmInit || !binding.llmTranslate || !binding.llmClose) return;
-  try {
-    const library = resolveOrtLibraryPath();
-    const handle = await binding.llmInit(model, library, options);
-    let closed: Promise<void> | undefined;
-    return {
-      backend: binding.llmBackend ?? 'scalar',
-      translate: async (request: LlmTranslateRequest) => {
-        if (closed) throw new Error('LLM session is closing');
-        try { return await binding.llmTranslate!(handle, request); }
-        catch (error) { throw new NativeRunError(String(error)); }
-      },
-      close: () => closed ??= binding.llmClose!(handle),
-    };
-  } catch (error) {
-    logger.warn(`Native LLM runtime unavailable; using standard runtime: ${error}`);
-    return undefined;
-  }
-}
-
 export async function createNativeSession(model: string, inputNames: readonly string[], cpuThreads: number, requireSsru = false): Promise<InferenceSession | undefined> {
-  const binding = loadBinding();
+  const binding = loadNativeBinding();
   if (!binding || (requireSsru && binding.ssruVersion !== 1)) return;
   try {
     const library = resolveOrtLibraryPath();

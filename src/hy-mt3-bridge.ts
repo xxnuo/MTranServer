@@ -12,7 +12,6 @@ export interface HyMt3RuntimeInfo {
   numLayers: number;
   vocabSize: number;
   tuning?: unknown;
-  [key: string]: unknown;
 }
 
 export type HyMt3DraftProvider = (
@@ -51,7 +50,7 @@ export interface PreparedHyMt3Model {
   identity?: string;
   variant?: string;
   modelPath?: string;
-  [key: string]: unknown;
+  onnxPath?: string;
 }
 
 export interface HyMt3SharedEngineOptions {
@@ -118,9 +117,7 @@ async function loadHyMt3Adapter(): Promise<HyMt3Adapter> {
   if (loadedAdapter) return loadedAdapter;
   if (!loadPromise) {
     loadPromise = (async () => {
-      // TODO(hy-mt3): Remove @ts-ignore once src/hy-mt3/index.ts is merged from @converter-tok.
-      // @ts-ignore -- src/hy-mt3/index.ts is developed in a parallel branch before integration.
-      const mod = await import('./hy-mt3/index.js') as HyMt3Adapter;
+      const mod: HyMt3Adapter = await import('./hy-mt3/index.js');
       loadedAdapter = mod;
       return mod;
     })().finally(() => {
