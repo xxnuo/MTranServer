@@ -7,6 +7,11 @@ import * as logger from '@/logger/index.js';
 import { ensureConverted, type SourceFiles } from '../converter/cache.js';
 import { assertSafeFilename, fileHash } from '../converter/fs-utils.js';
 import { getLargestVersion } from '@/utils/version.js';
+import {
+  getHyMt3LanguagePairs,
+  getHyMt3SupportedLanguages,
+  isHyMt3LanguageSupported,
+} from '@/hy-mt3-bridge.js';
 
 const RECORDS_URL = 'https://firefox.settings.services.mozilla.com/v1/buckets/main-preview/collections/translations-models-v2/records';
 const ATTACHMENTS_BASE_URL = 'https://firefox-settings-attachments.cdn.mozilla.net';
@@ -42,6 +47,10 @@ export interface RecordsData {
 export let globalRecords: RecordsData | null = null;
 
 export function hasLanguagePair(fromLang: string, toLang: string): boolean {
+  if (getConfig().hyMt3 && fromLang !== toLang
+    && isHyMt3LanguageSupported(fromLang) && isHyMt3LanguageSupported(toLang)) {
+    return true;
+  }
   if (!globalRecords) return false;
   return globalRecords.data.some(
     r => r.sourceLanguage === fromLang && r.targetLanguage === toLang
@@ -49,20 +58,32 @@ export function hasLanguagePair(fromLang: string, toLang: string): boolean {
 }
 
 export function getLanguagePairs(): string[] {
-  if (!globalRecords) return [];
   const pairs = new Set<string>();
-  for (const record of globalRecords.data) {
-    pairs.add(`${record.sourceLanguage}_${record.targetLanguage}`);
+  if (getConfig().hyMt3) {
+    for (const pair of getHyMt3LanguagePairs()) {
+      pairs.add(pair);
+    }
+  }
+  if (globalRecords) {
+    for (const record of globalRecords.data) {
+      pairs.add(`${record.sourceLanguage}_${record.targetLanguage}`);
+    }
   }
   return Array.from(pairs);
 }
 
 export function getSupportedLanguages(): string[] {
-  if (!globalRecords) return [];
   const langs = new Set<string>();
-  for (const record of globalRecords.data) {
-    langs.add(record.sourceLanguage);
-    langs.add(record.targetLanguage);
+  if (getConfig().hyMt3) {
+    for (const lang of getHyMt3SupportedLanguages()) {
+      langs.add(lang);
+    }
+  }
+  if (globalRecords) {
+    for (const record of globalRecords.data) {
+      langs.add(record.sourceLanguage);
+      langs.add(record.targetLanguage);
+    }
   }
   return Array.from(langs);
 }
@@ -90,6 +111,11 @@ async function loadRecords(): Promise<void> {
       globalRecords = await loadCachedRecords(recordsPath);
       logger.debug(`Loaded ${globalRecords.data.length} model records`);
     } catch (err) {
+      if (config.hyMt3) {
+        logger.warn(`No cached records.json available in offline Hy-MT3 mode, continuing with empty Bergamot registry: ${err}`);
+        globalRecords = { data: [] };
+        return;
+      }
       throw new Error(`Failed to load records in offline mode: ${err}`);
     }
     return;
@@ -119,6 +145,11 @@ async function loadRecords(): Promise<void> {
       return;
     } catch (cacheErr) {
       logger.debug(`No usable cached records.json available: ${cacheErr}`);
+    }
+    if (config.hyMt3) {
+      logger.warn('Continuing in Hy-MT3 mode with empty Bergamot registry because records.json is unavailable.');
+      globalRecords = { data: [] };
+      return;
     }
     throw err;
   }

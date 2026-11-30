@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
-import { run } from '@/server/index.js';
 import * as logger from '@/logger/index.js';
-import { DownloadCommand } from './server/download';
+import { DownloadCommand, isHyMt3OnlyDownloadArgv } from './server/download';
 import { LanguagesCommand } from './server/languages';
 
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
@@ -27,6 +26,9 @@ Options:
   --fullwidth-zh-punctuation  Fullwidth punctuation for Chinese output (default: true)
   --fast / --no-fast       Faster translation, but may reduce accuracy; falls back without lex (default: false)
   --lexical-shortlist / --no-lexical-shortlist  Compatibility aliases for --fast / --no-fast
+  --hy-mt3 [variant|path]  Enable Hy-MT3 LLM engine (default: false; bare flag uses 1.8b)
+  --no-hy-mt3              Disable Hy-MT3 LLM engine
+  --hy-mt3-mem-limit <mb>  Memory limit in MB for Hy-MT3 mmap experts (default: 0, unlimited)
   --api-token <token>      API access token
   --log-to-file            Enable logging to file (default: false)
   --log-requests           Log translation requests (default: false)
@@ -35,7 +37,7 @@ Options:
   --check-update / --no-check-update  Enable/Disable update check (default: true)
 
 Commands:
-  --download <pairs...>    Download and prepare translation files (e.g., --download en_zh zh_en)
+  --download <pairs...>    Download and prepare translation files (e.g., --download en_zh zh_en, or --download hy-mt3)
   --language / --languages [filter] List available language pairs
 
 Environment Variables:
@@ -44,6 +46,7 @@ Environment Variables:
   MT_WORKERS_PER_LANGUAGE, MT_MAX_SENTENCE_LENGTH, MT_CACHE_SIZE, MT_API_TOKEN,
   MT_LOG_TO_FILE, MT_LOG_CONSOLE, MT_LOG_REQUESTS, MT_CHECK_UPDATE,
   MT_FULLWIDTH_ZH_PUNCTUATION, MT_FAST, MT_LEXICAL_SHORTLIST (alias of MT_FAST),
+  MT_HY_MT3, MT_HY_MT3_MEM_LIMIT,
   MT_NATIVE_SSRU (CPU default: enabled; set 0 to disable)
 `);
   process.exit(0);
@@ -52,9 +55,17 @@ Environment Variables:
 if (process.argv.includes('--languages') || process.argv.includes('--language') || process.argv.includes('--download')) {
   try {
     const models = await import('@/models/index.js');
-    await models.initRecords();
+    try {
+      await models.initRecords();
+    } catch (error) {
+      if (!isHyMt3OnlyDownloadArgv(process.argv)) {
+        throw error;
+      }
+      logger.warn(`Continuing Hy-MT3 download without Bergamot records.json: ${error}`);
+    }
 
-    if (!models.globalRecords) {
+    const records = models.globalRecords ?? { data: [] };
+    if (!models.globalRecords && !process.argv.includes('--download')) {
       throw new Error('Failed to Initialize records');
     }
 
@@ -63,7 +74,7 @@ if (process.argv.includes('--languages') || process.argv.includes('--language') 
     }
 
     if (process.argv.includes('--download')) {
-      await DownloadCommand(models.globalRecords, models.downloadModel);
+      await DownloadCommand(records, models.downloadModel);
     }
 
   } catch (error) {
@@ -80,6 +91,7 @@ process.on('unhandledRejection', (reason, promise) => {
   logger.error('Unhandled Rejection at:', promise, 'reason:', reason);
 });
 
+const { run } = await import('@/server/index.js');
 run().catch(error => {
   logger.fatal('Failed to start server:', error);
 });

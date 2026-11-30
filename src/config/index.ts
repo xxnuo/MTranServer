@@ -25,6 +25,8 @@ export interface Config {
   fast: boolean;
   lexicalShortlist: boolean;
   fullwidthZhPunctuation: boolean;
+  hyMt3: string | false;
+  hyMt3MemLimit: number;
 }
 
 let globalConfig: Config | null = null;
@@ -107,6 +109,87 @@ function getFast(fileConfig: Partial<Config>): boolean {
   return (fileConfig.fast ?? fileConfig.lexicalShortlist) === true;
 }
 
+export function parseHyMt3Option(raw: unknown): string | false {
+  if (raw === false || raw === undefined || raw === null) return false;
+  if (raw === true) return '1.8b';
+  if (typeof raw === 'number') {
+    if (raw === 0) return false;
+    if (raw === 1) return '1.8b';
+    return Number.isFinite(raw) ? String(raw) : false;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower === 'false' || lower === '0') return false;
+    if (lower === 'true' || lower === '1') return '1.8b';
+    return trimmed;
+  }
+  return false;
+}
+
+export function parseHyMt3MemLimitOption(raw: unknown, fallback = 0): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : fallback;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.floor(parsed);
+      }
+    }
+  }
+  return fallback;
+}
+
+export function parseHyMt3FromArgv(argv: string[]): { found: boolean; value: string | false } {
+  let found = false;
+  let value: string | false = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--no-hy-mt3') {
+      found = true;
+      value = false;
+    } else if (arg === '--hy-mt3') {
+      found = true;
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        value = parseHyMt3Option(next);
+        i++;
+      } else {
+        value = '1.8b';
+      }
+    } else if (arg.startsWith('--hy-mt3=')) {
+      found = true;
+      value = parseHyMt3Option(arg.slice('--hy-mt3='.length));
+    }
+  }
+  return { found, value };
+}
+
+function getHyMt3(fileConfig: Partial<Config>): string | false {
+  const cli = parseHyMt3FromArgv(process.argv);
+  if (cli.found) return cli.value;
+  if (process.env.MT_HY_MT3 !== undefined) {
+    return parseHyMt3Option(process.env.MT_HY_MT3);
+  }
+  return parseHyMt3Option(fileConfig.hyMt3);
+}
+
+function getHyMt3MemLimit(fileConfig: Partial<Config>): number {
+  const argVal = getArgValue('--hy-mt3-mem-limit');
+  if (argVal !== null) {
+    return parseHyMt3MemLimitOption(argVal, 0);
+  }
+  const envVal = process.env.MT_HY_MT3_MEM_LIMIT;
+  if (envVal !== undefined) {
+    return parseHyMt3MemLimitOption(envVal, 0);
+  }
+  return parseHyMt3MemLimitOption(fileConfig.hyMt3MemLimit, 0);
+}
+
 function withFastAlias(config: Config): Config {
   return Object.defineProperty(config, 'lexicalShortlist', {
     enumerable: true,
@@ -118,7 +201,15 @@ function withFastAlias(config: Config): Config {
 
 function mergeConfig(current: Config, config: Partial<Config>): Config {
   if (config.workersPerLanguage !== undefined) validateWorkers(config.workersPerLanguage);
-  return withFastAlias({ ...current, ...config, fast: config.fast ?? config.lexicalShortlist ?? current.fast });
+  return withFastAlias({
+    ...current,
+    ...config,
+    fast: config.fast ?? config.lexicalShortlist ?? current.fast,
+    hyMt3: config.hyMt3 !== undefined ? parseHyMt3Option(config.hyMt3) : current.hyMt3,
+    hyMt3MemLimit: config.hyMt3MemLimit !== undefined
+      ? parseHyMt3MemLimitOption(config.hyMt3MemLimit, current.hyMt3MemLimit)
+      : current.hyMt3MemLimit,
+  });
 }
 
 function validateWorkers(value: number): number {
@@ -234,6 +325,8 @@ export function getConfig(): Config {
     fast: getFast(fileConfig),
     lexicalShortlist: false,
     cacheSize: getInt('--cache-size', 'MT_CACHE_SIZE', fileConfig.cacheSize ?? 1000),
+    hyMt3: getHyMt3(fileConfig),
+    hyMt3MemLimit: getHyMt3MemLimit(fileConfig),
   });
 
   return globalConfig;

@@ -2,7 +2,15 @@ import express, { Express, Request, Response, NextFunction } from 'express';
 import fs from 'fs/promises';
 import { createServer } from 'node:http';
 import swaggerUi from 'swagger-ui-express';
-import { getConfig, setConfig, resetConfig, saveConfigFile, clearConfigFile } from '@/config/index.js';
+import {
+  getConfig,
+  setConfig,
+  resetConfig,
+  saveConfigFile,
+  clearConfigFile,
+  parseHyMt3Option,
+  parseHyMt3MemLimitOption,
+} from '@/config/index.js';
 import * as logger from '@/logger/index.js';
 import { initRecords } from '@/models/index.js';
 import { cleanupAllEngines, getEngineRuntimes, warmupEngines } from '@/services/index.js';
@@ -63,6 +71,8 @@ export function getSettingsPayload() {
         checkUpdate: current.checkUpdate,
         cacheSize: current.cacheSize,
         fast: current.fast,
+        hyMt3: current.hyMt3,
+        hyMt3MemLimit: current.hyMt3MemLimit,
         modelDir: current.modelDir,
         configDir: current.configDir,
       },
@@ -93,6 +103,10 @@ function applyServerConfig(input: Record<string, unknown>) {
     checkUpdate: toBool(input.checkUpdate, current.checkUpdate),
     cacheSize: toNumber(input.cacheSize, current.cacheSize),
     fast: toBool(input.fast, toBool(input.lexicalShortlist, current.fast)),
+    hyMt3: input.hyMt3 !== undefined ? parseHyMt3Option(input.hyMt3) : current.hyMt3,
+    hyMt3MemLimit: input.hyMt3MemLimit !== undefined
+      ? parseHyMt3MemLimitOption(input.hyMt3MemLimit, current.hyMt3MemLimit)
+      : current.hyMt3MemLimit,
     modelDir: toString(input.modelDir, current.modelDir),
     configDir: toString(input.configDir, current.configDir),
   };

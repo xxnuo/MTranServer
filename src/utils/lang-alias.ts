@@ -44,6 +44,11 @@ const languageAliases: Record<string, string> = {
   'kr': 'ko',
   'ru-ru': 'ru',
   'nb': 'no',
+  'zh-yue': 'yue',
+  'zh-tr': 'zh-Hant',
+  'kk-cyrl': 'kk-Cyrl',
+  'mn-cyrl': 'mn-Cyrl',
+  'fil': 'tl',
 };
 
 export function NormalizeLanguageCode(code: string): string {

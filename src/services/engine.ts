@@ -4,7 +4,13 @@ import { readFileSync, statSync } from 'fs';
 import { access, readFile, readdir } from 'fs/promises';
 import * as coreEngine from '@/core/engine.js';
 import type { TranslationEngine } from '@/core/engine.js';
-import { getConfig } from '@/config/index.js';
+import { getConfig, type Config } from '@/config/index.js';
+import {
+  cleanupSharedHyMt3Engine,
+  getSharedHyMt3Engine,
+  getSharedHyMt3RuntimeInfo,
+  type HyMt3ServiceEngine,
+} from '@/hy-mt3-bridge.js';
 import * as logger from '@/logger/index.js';
 import * as models from '@/models/index.js';
 import { detectLanguage, detectMultipleLanguages } from './detector.js';
@@ -27,9 +33,11 @@ interface EngineInfo {
 }
 
 const engines = new Map<string, EngineInfo>();
-const inFlightTranslations = new WeakMap<TranslationEngine, Map<string, Promise<string>>>();
+const inFlightTranslations = new WeakMap<object, Map<string, Promise<string>>>();
+const hyMt3InFlightTranslations = new Map<string, Promise<string>>();
 const loadingPromises = new Map<string, { lexicalShortlist: boolean; workersPerLanguage: number; promise: Promise<EngineInfo> }>();
 const manifestIdentityCache = new Map<string, { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; identity: unknown }>();
+const manifestExistsCache = new Map<string, { exists: boolean; checkedAt: number }>();
 const tuningStringCache = new WeakMap<object, string>();
 const EMPTY_CACHE_ARGS: readonly unknown[] = [];
 const MANIFEST_CHECK_INTERVAL_MS = 2000;
@@ -70,6 +78,55 @@ function readManifestIdentitySync(manifestPath: string): unknown {
     manifestIdentityCache.delete(manifestPath);
     return null;
   }
+}
+
+function hasLocalManifestSync(manifestPath: string): boolean {
+  const now = Date.now();
+  const cached = manifestExistsCache.get(manifestPath);
+  if (cached && now - cached.checkedAt < MANIFEST_CHECK_INTERVAL_MS) {
+    return cached.exists;
+  }
+  let exists = false;
+  try {
+    const st = statSync(manifestPath, { throwIfNoEntry: false });
+    exists = Boolean(st && st.isFile());
+  } catch {
+    exists = false;
+  }
+  if (manifestExistsCache.size >= 128) {
+    manifestExistsCache.delete(manifestExistsCache.keys().next().value!);
+  }
+  manifestExistsCache.set(manifestPath, { exists, checkedAt: now });
+  return exists;
+}
+
+async function hyMt3DraftProvider(
+  fromLang: string,
+  toLang: string,
+  text: string
+): Promise<string | undefined> {
+  if (!text || fromLang === toLang) return undefined;
+  const config = getConfig();
+  const manifestPath = path.join(config.modelDir, `${fromLang}_${toLang}`, 'manifest.json');
+  if (!hasLocalManifestSync(manifestPath)) return undefined;
+  try {
+    const engine = await getOrCreateSingleEngine(fromLang, toLang, text, true);
+    const draft = await engine.translateAsync(text, { html: false });
+    return draft || undefined;
+  } catch (error) {
+    logger.debug(`Hy-MT3 Bergamot draft skipped for ${fromLang} -> ${toLang}: ${error}`);
+    return undefined;
+  }
+}
+
+function ensureHyMt3Engine(config: Config = getConfig()): Promise<HyMt3ServiceEngine> {
+  return getSharedHyMt3Engine({
+    spec: config.hyMt3,
+    modelDir: config.modelDir,
+    offline: config.enableOfflineMode,
+    memLimitMb: config.hyMt3MemLimit,
+    draftProvider: hyMt3DraftProvider,
+  });
 }
 
 function formatChinesePunctuation(text: string, toLang: string, isHTML: boolean, enabled: boolean): string {
@@ -257,6 +314,21 @@ export function warmupEngines(): Promise<void> {
   const controller = warmupController = new AbortController();
   return warmupPromise = Promise.resolve().then(async () => {
     for (const info of engines.values()) resetIdleTimer(info);
+    if (getConfig().hyMt3) {
+      while (true) {
+        controller.signal.throwIfAborted();
+        const current = getConfig();
+        if (!current.hyMt3) break;
+        logger.info(`Warming up Hy-MT3 engine (${current.hyMt3})...`);
+        await ensureHyMt3Engine(current);
+        controller.signal.throwIfAborted();
+        const after = getConfig();
+        if (after.hyMt3 === current.hyMt3 && after.modelDir === current.modelDir
+          && after.hyMt3MemLimit === current.hyMt3MemLimit && after.enableOfflineMode === current.enableOfflineMode) {
+          return;
+        }
+      }
+    }
     while (true) {
       controller.signal.throwIfAborted();
       const { modelDir, lexicalShortlist, workersPerLanguage } = getConfig();
@@ -298,11 +370,23 @@ function serializeTuning(tuning: unknown): string {
   return cached;
 }
 
-function getCachePrefix(fromLang: string, toLang: string, engine: TranslationEngine, isHTML: boolean) {
+type CachedEngineLike = {
+  identity: string;
+  backend?: { provider?: string; runtime?: string; cpuThreads?: number; tuning?: unknown };
+};
+
+function getCachePrefix(
+  fromLang: string,
+  toLang: string,
+  engine: CachedEngineLike,
+  isHTML: boolean,
+  cacheScope = ''
+) {
   const backend = engine.backend;
   const tuning = serializeTuning(backend?.tuning);
+  const scopePrefix = cacheScope ? `${cacheScope}\0` : '';
   return {
-    flat: `${fromLang}\0${toLang}\0${engine.identity}\0${backend?.provider ?? ''}\0${backend?.runtime ?? ''}\0${backend?.cpuThreads ?? ''}\0${tuning}\0${isHTML ? '1' : '0'}`,
+    flat: `${scopePrefix}${fromLang}\0${toLang}\0${engine.identity}\0${backend?.provider ?? ''}\0${backend?.runtime ?? ''}\0${backend?.cpuThreads ?? ''}\0${tuning}\0${isHTML ? '1' : '0'}`,
     tuning,
     backend,
   };
@@ -311,16 +395,20 @@ function getCachePrefix(fromLang: string, toLang: string, engine: TranslationEng
 function buildCacheArgs(
   fromLang: string,
   toLang: string,
-  engine: TranslationEngine,
+  engine: CachedEngineLike,
   tuning: string,
   text: string,
-  isHTML: boolean
+  isHTML: boolean,
+  cacheScope = ''
 ): unknown[] {
   const backend = engine.backend;
-  return [fromLang, toLang, engine.identity, backend?.provider, backend?.runtime, backend?.cpuThreads, tuning, text, isHTML];
+  return cacheScope
+    ? [cacheScope, fromLang, toLang, engine.identity, backend?.provider, backend?.runtime, backend?.cpuThreads, tuning, text, isHTML]
+    : [fromLang, toLang, engine.identity, backend?.provider, backend?.runtime, backend?.cpuThreads, tuning, text, isHTML];
 }
 
-function getInFlightMap(engine: TranslationEngine): Map<string, Promise<string>> {
+function getInFlightMap(engine: object, cacheScope = ''): Map<string, Promise<string>> {
+  if (cacheScope) return hyMt3InFlightTranslations;
   let pending = inFlightTranslations.get(engine);
   if (!pending) {
     pending = new Map();
@@ -335,30 +423,44 @@ function runEngineBatch(engine: TranslationEngine, texts: string[], isHTML: bool
     : Promise.all(texts.map(text => engine.translateAsync(text, { html: isHTML })));
 }
 
-async function translateSingleLanguageText(
+function runHyMt3Batch(
+  engine: HyMt3ServiceEngine,
+  fromLang: string,
+  toLang: string,
+  texts: string[],
+  isHTML: boolean
+): Promise<string[]> {
+  return typeof engine.translateBatchAsync === 'function'
+    ? engine.translateBatchAsync(fromLang, toLang, texts, { html: isHTML })
+    : Promise.all(texts.map(text => engine.translateAsync(fromLang, toLang, text, { html: isHTML })));
+}
+
+async function translateCachedText(
+  engine: CachedEngineLike,
   fromLang: string,
   toLang: string,
   text: string,
-  isHTML: boolean
+  isHTML: boolean,
+  cacheScope: string,
+  runSingle: (input: string) => Promise<string>
 ): Promise<string> {
-  const engine = await getOrCreateSingleEngine(fromLang, toLang, text);
   if (getConfig().cacheSize <= 0) {
     const cached = readCache(EMPTY_CACHE_ARGS as any[]);
     if (cached !== null) return cached;
-    return engine.translateAsync(text, { html: isHTML });
+    return runSingle(text);
   }
-  const startPrefix = getCachePrefix(fromLang, toLang, engine, isHTML);
-  const startKey = buildCacheArgs(fromLang, toLang, engine, startPrefix.tuning, text, isHTML);
+  const startPrefix = getCachePrefix(fromLang, toLang, engine, isHTML, cacheScope);
+  const startKey = buildCacheArgs(fromLang, toLang, engine, startPrefix.tuning, text, isHTML, cacheScope);
   const cached = readCache(startKey);
   if (cached !== null) return cached;
   const key = `${startPrefix.flat}\0${text}`;
   const translate = async () => {
-    const result = await engine.translateAsync(text, { html: isHTML });
-    if (getCachePrefix(fromLang, toLang, engine, isHTML).flat === startPrefix.flat) writeCache(result, startKey);
+    const result = await runSingle(text);
+    if (getCachePrefix(fromLang, toLang, engine, isHTML, cacheScope).flat === startPrefix.flat) writeCache(result, startKey);
     return result;
   };
 
-  const pending = getInFlightMap(engine);
+  const pending = getInFlightMap(engine, cacheScope);
   const existing = pending.get(key);
   if (existing) return existing;
   const promise = translate().finally(() => pending.delete(key));
@@ -366,29 +468,28 @@ async function translateSingleLanguageText(
   return promise;
 }
 
-async function translateSingleLanguageBatch(
+async function translateCachedBatch(
+  engine: CachedEngineLike,
   fromLang: string,
   toLang: string,
   texts: string[],
-  isHTML: boolean
+  isHTML: boolean,
+  cacheScope: string,
+  runBatch: (inputs: string[]) => Promise<string[]>
 ): Promise<string[]> {
-  if (texts.length === 0) return [];
-  if (texts.length === 1) return [await translateSingleLanguageText(fromLang, toLang, texts[0], isHTML)];
-
-  const engine = await getOrCreateSingleEngine(fromLang, toLang, texts[0]);
   if (getConfig().cacheSize <= 0) {
     readCache(EMPTY_CACHE_ARGS as any[]);
-    return runEngineBatch(engine, texts, isHTML);
+    return runBatch(texts);
   }
 
-  const startPrefix = getCachePrefix(fromLang, toLang, engine, isHTML);
+  const startPrefix = getCachePrefix(fromLang, toLang, engine, isHTML, cacheScope);
   const results = new Array<Promise<string> | string>(texts.length);
-  const pending = getInFlightMap(engine);
+  const pending = getInFlightMap(engine, cacheScope);
 
   const misses: Array<{ text: string; key: string; startKey: unknown[]; resolve: (v: string) => void; reject: (e: unknown) => void }> = [];
   for (let i = 0; i < texts.length; i++) {
     const text = texts[i];
-    const startKey = buildCacheArgs(fromLang, toLang, engine, startPrefix.tuning, text, isHTML);
+    const startKey = buildCacheArgs(fromLang, toLang, engine, startPrefix.tuning, text, isHTML, cacheScope);
     const cached = readCache(startKey);
     if (cached !== null) {
       results[i] = cached;
@@ -411,9 +512,9 @@ async function translateSingleLanguageBatch(
 
   if (misses.length > 0) {
     const batchInputs = misses.map(m => m.text);
-    runEngineBatch(engine, batchInputs, isHTML).then(
+    runBatch(batchInputs).then(
       batchResults => {
-        const stable = getCachePrefix(fromLang, toLang, engine, isHTML).flat === startPrefix.flat;
+        const stable = getCachePrefix(fromLang, toLang, engine, isHTML, cacheScope).flat === startPrefix.flat;
         for (let i = 0; i < misses.length; i++) {
           const value = batchResults[i];
           if (stable) writeCache(value, misses[i].startKey);
@@ -427,6 +528,74 @@ async function translateSingleLanguageBatch(
   }
 
   return Promise.all(results);
+}
+
+async function translateSingleLanguageText(
+  fromLang: string,
+  toLang: string,
+  text: string,
+  isHTML: boolean
+): Promise<string> {
+  const config = getConfig();
+  if (config.hyMt3) {
+    const hyMt3Engine = await ensureHyMt3Engine(config);
+    const cacheScope = `hy-mt3:${hyMt3Engine.identity}:${config.hyMt3}`;
+    return translateCachedText(
+      hyMt3Engine,
+      fromLang,
+      toLang,
+      text,
+      isHTML,
+      cacheScope,
+      input => hyMt3Engine.translateAsync(fromLang, toLang, input, { html: isHTML })
+    );
+  }
+  const engine = await getOrCreateSingleEngine(fromLang, toLang, text);
+  return translateCachedText(
+    engine,
+    fromLang,
+    toLang,
+    text,
+    isHTML,
+    '',
+    input => engine.translateAsync(input, { html: isHTML })
+  );
+}
+
+async function translateSingleLanguageBatch(
+  fromLang: string,
+  toLang: string,
+  texts: string[],
+  isHTML: boolean
+): Promise<string[]> {
+  if (texts.length === 0) return [];
+  if (texts.length === 1) return [await translateSingleLanguageText(fromLang, toLang, texts[0], isHTML)];
+
+  const config = getConfig();
+  if (config.hyMt3) {
+    const hyMt3Engine = await ensureHyMt3Engine(config);
+    const cacheScope = `hy-mt3:${hyMt3Engine.identity}:${config.hyMt3}`;
+    return translateCachedBatch(
+      hyMt3Engine,
+      fromLang,
+      toLang,
+      texts,
+      isHTML,
+      cacheScope,
+      inputs => runHyMt3Batch(hyMt3Engine, fromLang, toLang, inputs, isHTML)
+    );
+  }
+
+  const engine = await getOrCreateSingleEngine(fromLang, toLang, texts[0]);
+  return translateCachedBatch(
+    engine,
+    fromLang,
+    toLang,
+    texts,
+    isHTML,
+    '',
+    inputs => runEngineBatch(engine, inputs, isHTML)
+  );
 }
 
 async function translateSegmentBatch(
@@ -643,7 +812,21 @@ async function translateLongText(
 }
 
 export function getEngineRuntimes() {
-  return [...engines.values()].map(({ fromLang, toLang, engine }) => ({ from: fromLang, to: toLang, ...engine.backend }));
+  const runtimes: Array<Record<string, unknown>> = [...engines.values()].map(
+    ({ fromLang, toLang, engine }) => ({ from: fromLang, to: toLang, ...engine.backend })
+  );
+  if (getConfig().hyMt3) {
+    const hyMt3Runtime = getSharedHyMt3RuntimeInfo();
+    if (hyMt3Runtime) {
+      runtimes.unshift({
+        from: 'auto',
+        to: 'multi',
+        engine: 'hy-mt3',
+        ...hyMt3Runtime,
+      });
+    }
+  }
+  return runtimes;
 }
 
 export async function cleanupAllEngines() {
@@ -662,6 +845,9 @@ export async function cleanupAllEngines() {
   }
 
   engines.clear();
+  manifestIdentityCache.clear();
+  manifestExistsCache.clear();
+  closing.push(cleanupSharedHyMt3Engine());
   await Promise.all(closing);
   logger.info('All engines cleaned up successfully');
 }

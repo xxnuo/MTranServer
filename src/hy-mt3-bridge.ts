@@ -1,0 +1,190 @@
+import { NormalizeLanguageCode } from '@/utils/lang-alias.js';
+
+export interface HyMt3RuntimeInfo {
+  provider: string;
+  runtime: string;
+  cpuThreads: number;
+  variant: string;
+  modelType: string;
+  modelPath: string;
+  memLimitMb: number;
+  customOps: boolean;
+  numLayers: number;
+  vocabSize: number;
+  tuning?: unknown;
+  [key: string]: unknown;
+}
+
+export type HyMt3DraftProvider = (
+  fromLang: string,
+  toLang: string,
+  text: string
+) => Promise<string | undefined> | string | undefined;
+
+export interface HyMt3ServiceEngine {
+  readonly identity: string;
+  readonly backend: HyMt3RuntimeInfo;
+  translateAsync(
+    fromLang: string,
+    toLang: string,
+    text: string,
+    options?: { html?: boolean }
+  ): Promise<string>;
+  translateBatchAsync?(
+    fromLang: string,
+    toLang: string,
+    texts: string[],
+    options?: { html?: boolean }
+  ): Promise<string[]>;
+  destroy(): Promise<void>;
+}
+
+export interface HyMt3PrepareModelOptions {
+  spec?: string | false;
+  modelDir: string;
+  offline?: boolean;
+  force?: boolean;
+  customOps?: boolean;
+}
+
+export interface PreparedHyMt3Model {
+  identity?: string;
+  variant?: string;
+  modelPath?: string;
+  [key: string]: unknown;
+}
+
+export interface HyMt3SharedEngineOptions {
+  spec?: string | false;
+  modelDir?: string;
+  offline?: boolean;
+  memLimitMb?: number;
+  draftProvider?: HyMt3DraftProvider;
+}
+
+export interface HyMt3Adapter {
+  prepareHyMt3Model(opts: HyMt3PrepareModelOptions): Promise<PreparedHyMt3Model>;
+  getSharedHyMt3Engine(opts?: HyMt3SharedEngineOptions): Promise<HyMt3ServiceEngine>;
+  cleanupSharedHyMt3Engine(): Promise<void>;
+  getSharedHyMt3RuntimeInfo(): HyMt3RuntimeInfo | null;
+  isHyMt3LanguageSupported?(code: string): boolean;
+  getHyMt3SupportedLanguages?(): string[];
+  getHyMt3LanguagePairs?(): string[];
+}
+
+export const HY_MT3_LANGUAGE_CODES: readonly string[] = [
+  'zh-Hans', 'zh-Hant', 'en', 'fr', 'pt', 'es', 'ja', 'tr', 'ru', 'ar',
+  'ko', 'th', 'it', 'de', 'vi', 'ms', 'id', 'tl', 'hi', 'pl',
+  'cs', 'nl', 'km', 'my', 'fa', 'gu', 'ur', 'te', 'mr', 'he',
+  'bn', 'ta', 'uk', 'bo', 'kk', 'mn', 'yue', 'ug', 'el', 'ro',
+  'hu', 'bg', 'sr', 'hr', 'sk', 'sl', 'sq', 'mk', 'be', 'lt',
+  'lv', 'et', 'fi', 'sv', 'da', 'nb', 'nn', 'is', 'ga', 'gd',
+  'cy', 'ca', 'gl', 'eu', 'af', 'lb', 'mt', 'eo', 'yi', 'hy',
+  'ka', 'az', 'uz', 'ky', 'tk', 'tg', 'tt', 'ba', 'ku', 'ckb',
+  'ps', 'ne', 'si', 'pa', 'sd', 'as', 'or', 'kn', 'ml', 'sa',
+  'lo', 'jv', 'su', 'ceb', 'war', 'sw', 'am', 'so', 'mg', 'ht',
+  'kk-Cyrl', 'mn-Cyrl',
+];
+
+const HY_MT3_LANGUAGE_SET = new Set<string>(HY_MT3_LANGUAGE_CODES);
+const HY_MT3_LOWER_MAP = new Map<string, string>(
+  HY_MT3_LANGUAGE_CODES.map(code => [code.toLowerCase(), code])
+);
+let fallbackPairsCache: string[] | null = null;
+
+let testAdapter: HyMt3Adapter | null = null;
+let loadedAdapter: HyMt3Adapter | null = null;
+let loadPromise: Promise<HyMt3Adapter> | null = null;
+
+function resolveFallbackHyMt3Code(code: string): string | null {
+  if (!code) return null;
+  if (HY_MT3_LANGUAGE_SET.has(code)) return code;
+  const lower = code.trim().toLowerCase().replace(/_/g, '-');
+  const direct = HY_MT3_LOWER_MAP.get(lower);
+  if (direct) return direct;
+  if (lower === 'no') return 'nb';
+  const normalized = NormalizeLanguageCode(code);
+  if (normalized === 'no') return 'nb';
+  if (HY_MT3_LANGUAGE_SET.has(normalized)) return normalized;
+  return HY_MT3_LOWER_MAP.get(normalized.toLowerCase()) ?? null;
+}
+
+function getActiveAdapterSync(): HyMt3Adapter | null {
+  return testAdapter ?? loadedAdapter;
+}
+
+async function loadHyMt3Adapter(): Promise<HyMt3Adapter> {
+  if (testAdapter) return testAdapter;
+  if (loadedAdapter) return loadedAdapter;
+  if (!loadPromise) {
+    loadPromise = (async () => {
+      // TODO(hy-mt3): Remove @ts-ignore once src/hy-mt3/index.ts is merged from @converter-tok.
+      // @ts-ignore -- src/hy-mt3/index.ts is developed in a parallel branch before integration.
+      const mod = await import('./hy-mt3/index.js') as HyMt3Adapter;
+      loadedAdapter = mod;
+      return mod;
+    })().finally(() => {
+      loadPromise = null;
+    });
+  }
+  return loadPromise;
+}
+
+export function setHyMt3AdapterForTests(adapter: HyMt3Adapter | null): void {
+  testAdapter = adapter;
+}
+
+export function isHyMt3LanguageSupported(code: string): boolean {
+  const adapter = getActiveAdapterSync();
+  if (adapter?.isHyMt3LanguageSupported) {
+    return adapter.isHyMt3LanguageSupported(code);
+  }
+  return resolveFallbackHyMt3Code(code) !== null;
+}
+
+export function getHyMt3SupportedLanguages(): string[] {
+  const adapter = getActiveAdapterSync();
+  if (adapter?.getHyMt3SupportedLanguages) {
+    return adapter.getHyMt3SupportedLanguages();
+  }
+  return [...HY_MT3_LANGUAGE_CODES];
+}
+
+export function getHyMt3LanguagePairs(): string[] {
+  const adapter = getActiveAdapterSync();
+  if (adapter?.getHyMt3LanguagePairs) {
+    return adapter.getHyMt3LanguagePairs();
+  }
+  if (!fallbackPairsCache) {
+    const pairs: string[] = [];
+    for (const from of HY_MT3_LANGUAGE_CODES) {
+      for (const to of HY_MT3_LANGUAGE_CODES) {
+        if (from !== to) pairs.push(`${from}_${to}`);
+      }
+    }
+    fallbackPairsCache = pairs;
+  }
+  return [...fallbackPairsCache];
+}
+
+export async function prepareHyMt3Model(opts: HyMt3PrepareModelOptions): Promise<PreparedHyMt3Model> {
+  const adapter = await loadHyMt3Adapter();
+  return adapter.prepareHyMt3Model(opts);
+}
+
+export async function getSharedHyMt3Engine(opts?: HyMt3SharedEngineOptions): Promise<HyMt3ServiceEngine> {
+  const adapter = await loadHyMt3Adapter();
+  return adapter.getSharedHyMt3Engine(opts);
+}
+
+export async function cleanupSharedHyMt3Engine(): Promise<void> {
+  const adapter = getActiveAdapterSync();
+  if (!adapter) return;
+  await adapter.cleanupSharedHyMt3Engine();
+}
+
+export function getSharedHyMt3RuntimeInfo(): HyMt3RuntimeInfo | null {
+  const adapter = getActiveAdapterSync();
+  if (!adapter) return null;
+  return adapter.getSharedHyMt3RuntimeInfo();
+}
