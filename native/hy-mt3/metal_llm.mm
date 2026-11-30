@@ -60,7 +60,7 @@ struct StepParams {
   float eps;
   float rep_penalty;
   float routed_scaling_factor;
-  int _pad;
+  int qk_norm_before_rope;
 };
 
 struct GpuDecodeState {
@@ -455,8 +455,9 @@ kernel void q4_gemm_simd16x32(
   const int tile_s = min(16, p.S - s0);
   if (tile_s <= 0 || n0 >= p.N) return;
 
-  threadgroup float sx[16][68];
-  threadgroup float sw[32][68];
+  threadgroup half sx[16][68];
+  threadgroup half sw[32][68];
+  threadgroup float sc_out[16][36];
 
   const int nb = p.K >> 6;
   const int total_words = nb << 3;
@@ -479,10 +480,10 @@ kernel void q4_gemm_simd16x32(
       if (ts < tile_s) {
         fv = *reinterpret_cast<device const float4*>(x + ulong(s0 + ts) * ulong(p.K) + ulong(k0 + kk));
       }
-      sx[ts][kk] = fv.x;
-      sx[ts][kk + 1] = fv.y;
-      sx[ts][kk + 2] = fv.z;
-      sx[ts][kk + 3] = fv.w;
+      sx[ts][kk] = half(fv.x);
+      sx[ts][kk + 1] = half(fv.y);
+      sx[ts][kk + 2] = half(fv.z);
+      sx[ts][kk + 3] = half(fv.w);
     }
 
     const int col_base = rq << 4;
@@ -492,21 +493,21 @@ kernel void q4_gemm_simd16x32(
       const uint p0 = row_q[woff];
       const uint p1 = row_q[woff + 1];
       for (int j = 0; j < 8; ++j) {
-        sw[rn][col_base + j] = float(int((p0 >> (4 * j)) & 0x0Fu) - 8) * sc;
-        sw[rn][col_base + 8 + j] = float(int((p1 >> (4 * j)) & 0x0Fu) - 8) * sc;
+        sw[rn][col_base + j] = half(float(int((p0 >> (4 * j)) & 0x0Fu) - 8) * sc);
+        sw[rn][col_base + 8 + j] = half(float(int((p1 >> (4 * j)) & 0x0Fu) - 8) * sc);
       }
     } else {
-      for (int j = 0; j < 16; ++j) sw[rn][col_base + j] = 0.0f;
+      for (int j = 0; j < 16; ++j) sw[rn][col_base + j] = half(0.0h);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (int k_sub = 0; k_sub < 64; k_sub += 8) {
-      simdgroup_float8x8 ma0, mb;
+      simdgroup_half8x8 ma0, mb;
       simdgroup_load(ma0, &sx[0][k_sub], 68, ulong2(0, 0), false);
       simdgroup_load(mb, &sw[simd_id * 8][k_sub], 68, ulong2(0, 0), true);
       simdgroup_multiply_accumulate(mc0, ma0, mb, mc0);
       if (tile_s > 8) {
-        simdgroup_float8x8 ma1;
+        simdgroup_half8x8 ma1;
         simdgroup_load(ma1, &sx[8][k_sub], 68, ulong2(0, 0), false);
         simdgroup_multiply_accumulate(mc1, ma1, mb, mc1);
       }
@@ -514,9 +515,9 @@ kernel void q4_gemm_simd16x32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  simdgroup_store(mc0, &sx[0][simd_id * 8], 68, ulong2(0, 0), false);
+  simdgroup_store(mc0, &sc_out[0][simd_id * 8], 36, ulong2(0, 0), false);
   if (tile_s > 8) {
-    simdgroup_store(mc1, &sx[8][simd_id * 8], 68, ulong2(0, 0), false);
+    simdgroup_store(mc1, &sc_out[8][simd_id * 8], 36, ulong2(0, 0), false);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -527,7 +528,132 @@ kernel void q4_gemm_simd16x32(
     const int out_row = n0 + r;
     if (out_row < p.N) {
       const float bval = p.has_bias ? bias[out_row] : 0.0f;
-      out[ulong(s0 + ts) * ulong(p.N) + ulong(out_row)] = sx[ts][r] + bval;
+      out[ulong(s0 + ts) * ulong(p.N) + ulong(out_row)] = sc_out[ts][r] + bval;
+    }
+  }
+}
+
+kernel void q4_gemm_simd32x64(
+    device const float* x [[buffer(0)]],
+    device const uint* w_q4 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    constant StepParams& p [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  const int n0 = int(tg_id.x) * 64;
+  const int s0 = int(tg_id.y) * 32;
+  const int tile_s = min(32, p.S - s0);
+  if (tile_s <= 0 || n0 >= p.N) return;
+
+  threadgroup union {
+    struct {
+      half sx[32][68];
+      half sw[64][68];
+    } h;
+    float sc[32][68];
+  } tg;
+
+  const int nb = p.K >> 6;
+  const int total_words = nb << 3;
+  const int rn = int(tid) >> 1;   // 0..63 rows
+  const int rh = int(tid) & 1;    // 0..1 half-block (32 weights = 1 uint4)
+  const int row = n0 + rn;
+  const bool valid_row = (row < p.N);
+  device const uint* row_q = valid_row ? (w_q4 + ulong(row) * ulong(total_words)) : nullptr;
+  device const float* row_s = valid_row ? (w_scales + ulong(row) * ulong(nb)) : nullptr;
+
+  const int sg_m = int(simd_id) >> 1;
+  const int sg_n = int(simd_id) & 1;
+  const int m_base = sg_m * 16;
+  const int n_base = sg_n * 32;
+
+  simdgroup_float8x8 mc00(0.0f), mc01(0.0f), mc02(0.0f), mc03(0.0f);
+  simdgroup_float8x8 mc10(0.0f), mc11(0.0f), mc12(0.0f), mc13(0.0f);
+
+  for (int blk = 0; blk < nb; ++blk) {
+    const int k0 = blk << 6;
+    for (int i = int(tid); i < 512; i += 128) {
+      const int ts = i >> 4;
+      const int kk = (i & 15) << 2;
+      float4 fv = float4(0.0f);
+      if (ts < tile_s) {
+        fv = *reinterpret_cast<device const float4*>(x + ulong(s0 + ts) * ulong(p.K) + ulong(k0 + kk));
+      }
+      *reinterpret_cast<threadgroup half4*>(&tg.h.sx[ts][kk]) = half4(fv);
+    }
+
+    const int col_base = rh << 5;
+    if (valid_row) {
+      const half sc_h = half(row_s[blk]);
+      const uint4 u = *reinterpret_cast<device const uint4*>(row_q + ulong(blk << 3) + ulong(rh << 2));
+      const uint words[4] = {u.x, u.y, u.z, u.w};
+      for (int wi = 0; wi < 4; ++wi) {
+        const uint pk = words[wi];
+        const half4 lo = (half4(half(int(pk & 0x0Fu)), half(int((pk >> 4) & 0x0Fu)),
+                                half(int((pk >> 8) & 0x0Fu)), half(int((pk >> 12) & 0x0Fu))) - 8.0h) * sc_h;
+        const half4 hi = (half4(half(int((pk >> 16) & 0x0Fu)), half(int((pk >> 20) & 0x0Fu)),
+                                half(int((pk >> 24) & 0x0Fu)), half(int((pk >> 28) & 0x0Fu))) - 8.0h) * sc_h;
+        *reinterpret_cast<threadgroup half4*>(&tg.h.sw[rn][col_base + wi * 8]) = lo;
+        *reinterpret_cast<threadgroup half4*>(&tg.h.sw[rn][col_base + wi * 8 + 4]) = hi;
+      }
+    } else {
+      for (int j = 0; j < 32; j += 4) {
+        *reinterpret_cast<threadgroup half4*>(&tg.h.sw[rn][col_base + j]) = half4(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tile_s > m_base) {
+      const bool has_m1 = (tile_s > m_base + 8);
+      for (int k_sub = 0; k_sub < 64; k_sub += 8) {
+        simdgroup_half8x8 ma0, mb0, mb1, mb2, mb3;
+        simdgroup_load(ma0, &tg.h.sx[m_base][k_sub], 68, ulong2(0, 0), false);
+        simdgroup_load(mb0, &tg.h.sw[n_base + 0][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_load(mb1, &tg.h.sw[n_base + 8][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_load(mb2, &tg.h.sw[n_base + 16][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_load(mb3, &tg.h.sw[n_base + 24][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(mc00, ma0, mb0, mc00);
+        simdgroup_multiply_accumulate(mc01, ma0, mb1, mc01);
+        simdgroup_multiply_accumulate(mc02, ma0, mb2, mc02);
+        simdgroup_multiply_accumulate(mc03, ma0, mb3, mc03);
+        if (has_m1) {
+          simdgroup_half8x8 ma1;
+          simdgroup_load(ma1, &tg.h.sx[m_base + 8][k_sub], 68, ulong2(0, 0), false);
+          simdgroup_multiply_accumulate(mc10, ma1, mb0, mc10);
+          simdgroup_multiply_accumulate(mc11, ma1, mb1, mc11);
+          simdgroup_multiply_accumulate(mc12, ma1, mb2, mc12);
+          simdgroup_multiply_accumulate(mc13, ma1, mb3, mc13);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tile_s > m_base) {
+    simdgroup_store(mc00, &tg.sc[m_base][n_base + 0], 68, ulong2(0, 0), false);
+    simdgroup_store(mc01, &tg.sc[m_base][n_base + 8], 68, ulong2(0, 0), false);
+    simdgroup_store(mc02, &tg.sc[m_base][n_base + 16], 68, ulong2(0, 0), false);
+    simdgroup_store(mc03, &tg.sc[m_base][n_base + 24], 68, ulong2(0, 0), false);
+    if (tile_s > m_base + 8) {
+      simdgroup_store(mc10, &tg.sc[m_base + 8][n_base + 0], 68, ulong2(0, 0), false);
+      simdgroup_store(mc11, &tg.sc[m_base + 8][n_base + 8], 68, ulong2(0, 0), false);
+      simdgroup_store(mc12, &tg.sc[m_base + 8][n_base + 16], 68, ulong2(0, 0), false);
+      simdgroup_store(mc13, &tg.sc[m_base + 8][n_base + 24], 68, ulong2(0, 0), false);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int out_elems = tile_s * 64;
+  for (int idx = int(tid); idx < out_elems; idx += 128) {
+    const int ts = idx >> 6;
+    const int r = idx & 63;
+    const int out_row = n0 + r;
+    if (out_row < p.N) {
+      const float bval = p.has_bias ? bias[out_row] : 0.0f;
+      out[ulong(s0 + ts) * ulong(p.N) + ulong(out_row)] = tg.sc[ts][r] + bval;
     }
   }
 }
@@ -581,6 +707,36 @@ kernel void hunyuan_rope_qk_norm(
       ? (q_out + ulong(s) * ulong(q_dim) + ulong(head * p.head_dim))
       : (k_out + ulong(s) * ulong(kv_dim) + ulong((head - p.num_q_heads) * p.head_dim));
 
+  threadgroup float warp_sq[4];
+  if (tid < 4) warp_sq[tid] = 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (p.qk_norm_before_rope != 0) {
+    float x0 = 0.0f, x1 = 0.0f, sq = 0.0f;
+    if (int(tid) < half_dim) {
+      x0 = x[tid];
+      x1 = x[tid + half_dim];
+      sq = x0 * x0 + x1 * x1;
+    }
+    sq = simd_sum(sq);
+    if (lane == 0 && simd_id < 4) warp_sq[simd_id] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+      warp_sq[0] = rsqrt((warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3]) / float(p.head_dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = warp_sq[0];
+    if (int(tid) < half_dim) {
+      const float n0 = x0 * inv * w[tid];
+      const float n1 = x1 * inv * w[tid + half_dim];
+      const float c = cos_r[tid];
+      const float sn = sin_r[tid];
+      dst[tid] = n0 * c - n1 * sn;
+      dst[tid + half_dim] = n1 * c + n0 * sn;
+    }
+    return;
+  }
+
   float r0 = 0.0f, r1 = 0.0f, sq = 0.0f;
   if (int(tid) < half_dim) {
     const float x0 = x[tid];
@@ -592,9 +748,6 @@ kernel void hunyuan_rope_qk_norm(
     sq = r0 * r0 + r1 * r1;
   }
   sq = simd_sum(sq);
-  threadgroup float warp_sq[4];
-  if (tid < 4) warp_sq[tid] = 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0 && simd_id < 4) warp_sq[simd_id] = sq;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
@@ -1262,6 +1415,156 @@ kernel void shortlist_lm_head_q4_tiled(
   }
 }
 
+kernel void lm_head_simd32x64(
+    device const float* hidden [[buffer(0)]],
+    device const uint* lm_q4 [[buffer(1)]],
+    device const float* lm_scales [[buffer(2)]],
+    device const int* shortlist_ids [[buffer(3)]],
+    device const uchar* pen_flags [[buffer(4)]],
+    device const int* lm_slots [[buffer(5)]],
+    device const int* extra_pen_ids [[buffer(6)]],
+    device const int* extra_pen_offs [[buffer(7)]],
+    device const int* extra_pen_cnts [[buffer(8)]],
+    constant StepParams& p [[buffer(9)]],
+    device float* logits [[buffer(10)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  const int n0 = int(tg_id.x) * 64;
+  const int m0 = int(tg_id.y) * 32;
+  const int tile_m = min(32, p.M_lm - m0);
+  if (tile_m <= 0 || n0 >= p.count) return;
+
+  threadgroup union {
+    struct {
+      half sx[32][68];
+      half sw[64][68];
+    } h;
+    float sc_out[32][68];
+  } tg;
+
+  const int nb = p.H >> 6;
+  const int total_words = nb << 3;
+  const int rn = int(tid) >> 1;   // 0..63 vocab rows
+  const int rh = int(tid) & 1;    // 0..1 half-block (32 weights = 1 uint4)
+  const int k_row = n0 + rn;
+  const bool valid_k = (k_row < p.count);
+  const int v = valid_k ? (p.has_shortlist ? shortlist_ids[k_row] : k_row) : 0;
+  device const uint* row_q = valid_k ? (lm_q4 + ulong(v) * ulong(total_words)) : nullptr;
+  device const float* row_s = valid_k ? (lm_scales + ulong(v) * ulong(nb)) : nullptr;
+
+  const int sg_m = int(simd_id) >> 1;
+  const int sg_n = int(simd_id) & 1;
+  const int m_base = sg_m * 16;
+  const int n_base = sg_n * 32;
+
+  simdgroup_float8x8 mc00(0.0f), mc01(0.0f), mc02(0.0f), mc03(0.0f);
+  simdgroup_float8x8 mc10(0.0f), mc11(0.0f), mc12(0.0f), mc13(0.0f);
+
+  for (int blk = 0; blk < nb; ++blk) {
+    const int k0 = blk << 6;
+    for (int i = int(tid); i < 512; i += 128) {
+      const int ts = i >> 4;
+      const int kk = (i & 15) << 2;
+      float4 fv = float4(0.0f);
+      if (ts < tile_m) {
+        fv = *reinterpret_cast<device const float4*>(hidden + ulong(m0 + ts) * ulong(p.H) + ulong(k0 + kk));
+      }
+      *reinterpret_cast<threadgroup half4*>(&tg.h.sx[ts][kk]) = half4(fv);
+    }
+
+    const int col_base = rh << 5;
+    if (valid_k) {
+      const half sc_h = half(row_s[blk]);
+      const uint4 u = *reinterpret_cast<device const uint4*>(row_q + ulong(blk << 3) + ulong(rh << 2));
+      const uint words[4] = {u.x, u.y, u.z, u.w};
+      for (int wi = 0; wi < 4; ++wi) {
+        const uint pk = words[wi];
+        const half4 lo = (half4(half(int(pk & 0x0Fu)), half(int((pk >> 4) & 0x0Fu)),
+                                half(int((pk >> 8) & 0x0Fu)), half(int((pk >> 12) & 0x0Fu))) - 8.0h) * sc_h;
+        const half4 hi = (half4(half(int((pk >> 16) & 0x0Fu)), half(int((pk >> 20) & 0x0Fu)),
+                                half(int((pk >> 24) & 0x0Fu)), half(int((pk >> 28) & 0x0Fu))) - 8.0h) * sc_h;
+        *reinterpret_cast<threadgroup half4*>(&tg.h.sw[rn][col_base + wi * 8]) = lo;
+        *reinterpret_cast<threadgroup half4*>(&tg.h.sw[rn][col_base + wi * 8 + 4]) = hi;
+      }
+    } else {
+      for (int j = 0; j < 32; j += 4) {
+        *reinterpret_cast<threadgroup half4*>(&tg.h.sw[rn][col_base + j]) = half4(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tile_m > m_base) {
+      const bool has_m1 = (tile_m > m_base + 8);
+      for (int k_sub = 0; k_sub < 64; k_sub += 8) {
+        simdgroup_half8x8 ma0, mb0, mb1, mb2, mb3;
+        simdgroup_load(ma0, &tg.h.sx[m_base][k_sub], 68, ulong2(0, 0), false);
+        simdgroup_load(mb0, &tg.h.sw[n_base + 0][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_load(mb1, &tg.h.sw[n_base + 8][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_load(mb2, &tg.h.sw[n_base + 16][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_load(mb3, &tg.h.sw[n_base + 24][k_sub], 68, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(mc00, ma0, mb0, mc00);
+        simdgroup_multiply_accumulate(mc01, ma0, mb1, mc01);
+        simdgroup_multiply_accumulate(mc02, ma0, mb2, mc02);
+        simdgroup_multiply_accumulate(mc03, ma0, mb3, mc03);
+        if (has_m1) {
+          simdgroup_half8x8 ma1;
+          simdgroup_load(ma1, &tg.h.sx[m_base + 8][k_sub], 68, ulong2(0, 0), false);
+          simdgroup_multiply_accumulate(mc10, ma1, mb0, mc10);
+          simdgroup_multiply_accumulate(mc11, ma1, mb1, mc11);
+          simdgroup_multiply_accumulate(mc12, ma1, mb2, mc12);
+          simdgroup_multiply_accumulate(mc13, ma1, mb3, mc13);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tile_m > m_base) {
+    simdgroup_store(mc00, &tg.sc_out[m_base][n_base + 0], 68, ulong2(0, 0), false);
+    simdgroup_store(mc01, &tg.sc_out[m_base][n_base + 8], 68, ulong2(0, 0), false);
+    simdgroup_store(mc02, &tg.sc_out[m_base][n_base + 16], 68, ulong2(0, 0), false);
+    simdgroup_store(mc03, &tg.sc_out[m_base][n_base + 24], 68, ulong2(0, 0), false);
+    if (tile_m > m_base + 8) {
+      simdgroup_store(mc10, &tg.sc_out[m_base + 8][n_base + 0], 68, ulong2(0, 0), false);
+      simdgroup_store(mc11, &tg.sc_out[m_base + 8][n_base + 8], 68, ulong2(0, 0), false);
+      simdgroup_store(mc12, &tg.sc_out[m_base + 8][n_base + 16], 68, ulong2(0, 0), false);
+      simdgroup_store(mc13, &tg.sc_out[m_base + 8][n_base + 24], 68, ulong2(0, 0), false);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int out_elems = tile_m * 64;
+  for (int idx = int(tid); idx < out_elems; idx += 128) {
+    const int ts = idx >> 6;
+    const int r = idx & 63;
+    const int kr = n0 + r;
+    if (kr < p.count) {
+      const int m = m0 + ts;
+      float val = tg.sc_out[ts][r];
+      if (p.rep_penalty != 1.0f) {
+        const int rv = p.has_shortlist ? shortlist_ids[kr] : kr;
+        const int slot = p.has_slot_arrays ? lm_slots[m] : 0;
+        device const uchar* pf = pen_flags + ulong(slot) * ulong(p.V);
+        bool pen = (pf[rv] != 0);
+        if (!pen && p.has_slot_arrays) {
+          const int ex_off = extra_pen_offs[m];
+          const int ex_cnt = extra_pen_cnts[m];
+          for (int j = 0; j < ex_cnt; ++j) {
+            if (extra_pen_ids[ex_off + j] == rv) { pen = true; break; }
+          }
+        } else if (!pen && !p.has_slot_arrays) {
+          for (int j = 0; j <= m; ++j) {
+            if (extra_pen_ids[j] == rv) { pen = true; break; }
+          }
+        }
+        if (pen) val = (val > 0.0f) ? (val / p.rep_penalty) : (val * p.rep_penalty);
+      }
+      logits[ulong(m) * ulong(p.count) + ulong(kr)] = val;
+    }
+  }
+}
+
 kernel void argmax_stage1(
     device const float* logits [[buffer(0)]],
     constant StepParams& p [[buffer(1)]],
@@ -1394,7 +1697,7 @@ struct StepParamsHost {
   float eps;
   float rep_penalty;
   float routed_scaling_factor;
-  int _pad;
+  int qk_norm_before_rope;
 };
 static_assert(sizeof(StepParamsHost) == 160, "StepParamsHost size mismatch");
 
@@ -1491,6 +1794,7 @@ class MetalLlmEngine {
     pso_q4_gemv_ = makePso("q4_gemv_shared_x");
     pso_q4_gemm_ = makePso("q4_gemm_tiled_s8");
     pso_q4_simd_ = makePso("q4_gemm_simd16x32");
+    pso_q4_simd32_ = makePso("q4_gemm_simd32x64");
     pso_rope_ = makePso("hunyuan_rope_qk_norm");
     pso_write_kv_ = makePso("write_kv_cache_f16");
     pso_gqa_ = makePso("gqa_attention_f16");
@@ -1502,6 +1806,7 @@ class MetalLlmEngine {
     pso_gather_rows_ = makePso("gather_rows");
     pso_lm_head_gemv_ = makePso("shortlist_lm_head_q4_gemv");
     pso_lm_head_tiled_ = makePso("shortlist_lm_head_q4_tiled");
+    pso_lm_head_simd32_ = makePso("lm_head_simd32x64");
     pso_argmax_s1_ = makePso("argmax_stage1");
     pso_argmax_s2_ = makePso("argmax_stage2");
 
@@ -2164,6 +2469,7 @@ class MetalLlmEngine {
     sp.has_slot_arrays = has_slot_arrays ? 1 : 0;
     sp.eps = cfg_.rmsNormEps;
     sp.rep_penalty = rep_penalty;
+    sp.qk_norm_before_rope = cfg_.qkNormBeforeRope ? 1 : 0;
     return sp;
   }
 
@@ -2200,6 +2506,8 @@ class MetalLlmEngine {
       sp.has_bias = has_bias;
       if (M == 1) {
         [enc setComputePipelineState:pso_q4_gemv_];
+      } else if (M >= 17) {
+        [enc setComputePipelineState:pso_q4_simd32_];
       } else if (M >= 8) {
         [enc setComputePipelineState:pso_q4_simd_];
       } else {
@@ -2214,6 +2522,8 @@ class MetalLlmEngine {
       if (M == 1) {
         [enc setBuffer:dec_state_buf_ offset:0 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake((N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      } else if (M >= 17) {
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       } else if (M >= 8) {
         [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       } else {
@@ -2415,6 +2725,20 @@ class MetalLlmEngine {
           [enc setBuffer:logits_buf_ offset:0 atIndex:10];
           [enc setBuffer:dec_state_buf_ offset:0 atIndex:11];
           [enc dispatchThreadgroups:MTLSizeMake((count + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (M_lm >= 8) {
+          [enc setComputePipelineState:pso_lm_head_simd32_];
+          [enc setBuffer:lm_x offset:0 atIndex:0];
+          [enc setBuffer:weights_buf_ offset:off_lm_q4_ atIndex:1];
+          [enc setBuffer:weights_buf_ offset:off_lm_s_ atIndex:2];
+          [enc setBuffer:sl_buf offset:0 atIndex:3];
+          [enc setBuffer:pen_flags_buf_ offset:0 atIndex:4];
+          [enc setBuffer:lm_slots_buf_ offset:0 atIndex:5];
+          [enc setBuffer:ex_buf offset:0 atIndex:6];
+          [enc setBuffer:extra_pen_offs_buf_ offset:0 atIndex:7];
+          [enc setBuffer:extra_pen_cnts_buf_ offset:0 atIndex:8];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:9];
+          [enc setBuffer:logits_buf_ offset:0 atIndex:10];
+          [enc dispatchThreadgroups:MTLSizeMake((count + 63) / 64, (M_lm + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
           [enc setComputePipelineState:pso_lm_head_tiled_];
           [enc setBuffer:lm_x offset:0 atIndex:0];
@@ -2566,6 +2890,7 @@ class MetalLlmEngine {
   id<MTLComputePipelineState> pso_q4_gemv_ = nil;
   id<MTLComputePipelineState> pso_q4_gemm_ = nil;
   id<MTLComputePipelineState> pso_q4_simd_ = nil;
+  id<MTLComputePipelineState> pso_q4_simd32_ = nil;
   id<MTLComputePipelineState> pso_rope_ = nil;
   id<MTLComputePipelineState> pso_write_kv_ = nil;
   id<MTLComputePipelineState> pso_gqa_ = nil;
@@ -2577,6 +2902,7 @@ class MetalLlmEngine {
   id<MTLComputePipelineState> pso_gather_rows_ = nil;
   id<MTLComputePipelineState> pso_lm_head_gemv_ = nil;
   id<MTLComputePipelineState> pso_lm_head_tiled_ = nil;
+  id<MTLComputePipelineState> pso_lm_head_simd32_ = nil;
   id<MTLComputePipelineState> pso_argmax_s1_ = nil;
   id<MTLComputePipelineState> pso_argmax_s2_ = nil;
 

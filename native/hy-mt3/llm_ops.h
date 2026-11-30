@@ -147,7 +147,8 @@ void hunyuanRopeQkNorm(
     float* q_out,
     float* k_out,
     float* v_out,
-    const ParallelInvoker& par = {});
+    const ParallelInvoker& par = {},
+    bool qk_norm_before_rope = false);
 
 void swiglu(
     const float* gate_up,

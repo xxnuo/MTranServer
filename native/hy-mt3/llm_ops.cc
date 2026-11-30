@@ -154,11 +154,48 @@ inline void ropeNormHeadScalar(
     const float* weight,
     std::size_t head_dim,
     float eps,
-    float* out) noexcept {
+    float* out,
+    bool qk_norm_before_rope) noexcept {
   const std::size_t half = head_dim / 2;
   std::vector<float> rot_buf;
   float stack_rot[256];
   float* r = head_dim <= 256 ? stack_rot : (rot_buf.resize(head_dim), rot_buf.data());
+  if (qk_norm_before_rope) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (head_dim == 128) {
+      float32x4_t v_sq = vdupq_n_f32(0.0f);
+      for (std::size_t i = 0; i < 64; i += 4) {
+        const float32x4_t x0 = vld1q_f32(x + i);
+        const float32x4_t x1 = vld1q_f32(x + 64 + i);
+        v_sq = vfmaq_f32(v_sq, x0, x0);
+        v_sq = vfmaq_f32(v_sq, x1, x1);
+      }
+      const float inv_rms = 1.0f / std::sqrt(vaddvq_f32(v_sq) * (1.0f / 128.0f) + eps);
+      const float32x4_t vinv = vdupq_n_f32(inv_rms);
+      for (std::size_t i = 0; i < 64; i += 4) {
+        const float32x4_t n0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(weight + i));
+        const float32x4_t n1 = vmulq_f32(vmulq_f32(vld1q_f32(x + 64 + i), vinv), vld1q_f32(weight + 64 + i));
+        const float32x4_t c = vld1q_f32(cos_row + i);
+        const float32x4_t s = vld1q_f32(sin_row + i);
+        vst1q_f32(out + i, vfmsq_f32(vmulq_f32(n0, c), n1, s));
+        vst1q_f32(out + 64 + i, vfmaq_f32(vmulq_f32(n1, c), n0, s));
+      }
+      return;
+    }
+#endif
+    float sum_sq = 0.0f;
+    for (std::size_t d = 0; d < head_dim; ++d) sum_sq += x[d] * x[d];
+    const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(head_dim) + eps);
+    for (std::size_t i = 0; i < half; ++i) {
+      const float n0 = x[i] * inv_rms * weight[i];
+      const float n1 = x[half + i] * inv_rms * weight[half + i];
+      const float c = cos_row[i];
+      const float s = sin_row[i];
+      out[i] = n0 * c - n1 * s;
+      out[half + i] = n1 * c + n0 * s;
+    }
+    return;
+  }
   float sum_sq = 0.0f;
 #if defined(__aarch64__) || defined(_M_ARM64)
   if (head_dim == 128) {
@@ -928,7 +965,8 @@ void hunyuanRopeQkNorm(
     float* q_out,
     float* k_out,
     float* v_out,
-    const ParallelInvoker& par) {
+    const ParallelInvoker& par,
+    bool qk_norm_before_rope) {
   if (head_dim == 0 || (head_dim % 2) != 0) {
     throw std::runtime_error("HunyuanRoPEQKNorm requires positive even head_dim");
   }
@@ -959,16 +997,16 @@ void hunyuanRopeQkNorm(
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::ropeQkNormToken128Avx2(
           qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
-          num_q_heads, num_kv_heads, eps, qo, ko, vo);
+          num_q_heads, num_kv_heads, eps, qo, ko, vo, qk_norm_before_rope);
       return;
 #endif
     }
     for (std::size_t h = 0; h < num_q_heads; ++h) {
-      ropeNormHeadScalar(qkv_t + h * head_dim, cos_row, sin_row, q_norm_weight, head_dim, eps, qo + h * head_dim);
+      ropeNormHeadScalar(qkv_t + h * head_dim, cos_row, sin_row, q_norm_weight, head_dim, eps, qo + h * head_dim, qk_norm_before_rope);
     }
     const float* k_in = qkv_t + q_dim;
     for (std::size_t h = 0; h < num_kv_heads; ++h) {
-      ropeNormHeadScalar(k_in + h * head_dim, cos_row, sin_row, k_norm_weight, head_dim, eps, ko + h * head_dim);
+      ropeNormHeadScalar(k_in + h * head_dim, cos_row, sin_row, k_norm_weight, head_dim, eps, ko + h * head_dim, qk_norm_before_rope);
     }
     std::memcpy(vo, qkv_t + q_dim + kv_dim, kv_dim * sizeof(float));
   };
@@ -1460,18 +1498,18 @@ void shortlistLmHeadQ4Quantized(
     std::size_t idx = std::numeric_limits<std::size_t>::max();
   };
   constexpr std::size_t kTopRefine = 64;
-  constexpr std::size_t kVocabChunk = 256;
+  constexpr std::size_t kVocabChunk = 128;
   const std::size_t num_chunks = (count + kVocabChunk - 1) / kVocabChunk;
 
-  for (std::size_t r0 = 0; r0 < num_rows; r0 += 4) {
-    const std::size_t K_tile = std::min<std::size_t>(4, num_rows - r0);
+  for (std::size_t r0 = 0; r0 < num_rows; r0 += 32) {
+    const std::size_t K_tile = std::min<std::size_t>(32, num_rows - r0);
     std::vector<TopCand> chunk_top(num_chunks * K_tile * kTopRefine);
 
     par.parallelFor(num_chunks, [&](std::size_t c) {
       const std::size_t begin = c * kVocabChunk;
       const std::size_t end = std::min(count, begin + kVocabChunk);
       const std::size_t len = end - begin;
-      alignas(32) float logits[4 * kVocabChunk];
+      alignas(32) float logits[32 * kVocabChunk];
 
       if (vnni) {
 #ifdef MTRAN_LLM_HAVE_VNNI
@@ -1908,6 +1946,7 @@ struct RopeQkNormKernel {
   std::size_t num_kv_heads = 0;
   std::size_t head_dim = 128;
   float eps = 1e-5f;
+  bool qk_norm_before_rope = false;
 
   RopeQkNormKernel(const OrtApi* a, const OrtKernelInfo* info) : api(a) {
     const std::int64_t qh = getAttrInt64(api, info, "num_q_heads");
@@ -1923,6 +1962,7 @@ struct RopeQkNormKernel {
     if (!std::isfinite(eps) || eps <= 0.0f) {
       throw std::runtime_error("HunyuanRoPEQKNorm invalid eps");
     }
+    qk_norm_before_rope = getAttrInt64Opt(api, info, "qk_norm_before_rope", 0) != 0;
   }
 
   void compute(OrtKernelContext* context) {
@@ -1986,7 +2026,8 @@ struct RopeQkNormKernel {
         static_cast<float*>(getMutData(api, o_q, static_cast<std::size_t>(B * S) * q_dim)),
         static_cast<float*>(getMutData(api, o_k, static_cast<std::size_t>(B * S) * kv_dim)),
         static_cast<float*>(getMutData(api, o_v, static_cast<std::size_t>(B * S) * kv_dim)),
-        par);
+        par,
+        qk_norm_before_rope);
   }
 };
 

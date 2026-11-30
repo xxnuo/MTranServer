@@ -140,10 +140,10 @@ export function buildNative(): string | null {
           const result = spawnSync(compiler, windows ? [
             '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
             '/DMTRAN_LLM_HAVE_VNNI',
-            ...target, '/clang:-mavx2', '/clang:-mavxvnni', '/clang:-mfma', '/c', source, `/Fo${object}`,
+            ...target, '/clang:-mavx2', '/clang:-mavxvnni', '/clang:-mfma', '/clang:-mf16c', '/c', source, `/Fo${object}`,
           ] : [
             '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
-            '-DMTRAN_LLM_HAVE_VNNI', ...target, '-mavx2', '-mavxvnni', '-mfma', '-c', source, '-o', object,
+            '-DMTRAN_LLM_HAVE_VNNI', ...target, '-mavx2', '-mavxvnni', '-mfma', '-mf16c', '-c', source, '-o', object,
           ], { encoding: 'utf8', env });
           if (result.status === 0) llmVnni.push(object);
           else console.warn(`[native] LLM VNNI compilation unavailable; retaining AVX2/scalar: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);

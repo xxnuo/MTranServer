@@ -953,6 +953,7 @@ test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft r
     const p3_24 = await denseSess.translate({ prefixIds: Int32Array.of(3), suffixIds: Int32Array.of(24), eosTokenId: 2, maxNewTokens: 16, ngramSpeculative: false });
     assert.deepEqual(Array.from(p3_5.tokens), [10, 11, 12, 13, 14, 15]);
     assert.deepEqual(Array.from(p3_24.tokens), [25, 26]);
+    assert(p3_5.stats.ttftMs > 0 && p3_5.stats.ttftMs < p3_5.stats.totalMs, `expected 0 < ttftMs < totalMs, got ttft=${p3_5.stats.ttftMs} total=${p3_5.stats.totalMs}`);
 
     // Insert 10 distractor tokens between 11 and 12 (> naive +8 window) -> DraftSubsequenceMatcher must resync!
     const jumpDraft = await denseSess.translate({
@@ -967,20 +968,24 @@ test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft r
     assert.deepEqual(Array.from(jumpDraft.tokens), Array.from(p3_5.tokens));
     assert(jumpDraft.stats.acceptedDraftTokens >= 3, `expected >= 3 accepted after jump, got ${jumpDraft.stats.acceptedDraftTokens}`);
 
+    const batchItems33 = Array.from({ length: 33 }, (_, i) =>
+      i % 3 === 0
+        ? { suffixIds: Int32Array.of(5), draftIds: Int32Array.of(10, 11, 12, 13, 14, 15), maxNewTokens: 16 }
+        : i % 3 === 1
+          ? { suffixIds: Int32Array.of(24), maxNewTokens: 16 }
+          : { suffixIds: Int32Array.of(5), maxNewTokens: 3 },
+    );
     const batchDirect = await denseSess.translateBatch({
       sharedPrefixIds: Int32Array.of(3),
-      items: [
-        { suffixIds: Int32Array.of(5), draftIds: Int32Array.of(10, 11, 12, 13, 14, 15), maxNewTokens: 16 },
-        { suffixIds: Int32Array.of(24), maxNewTokens: 16 },
-        { suffixIds: Int32Array.of(5), maxNewTokens: 3 },
-      ],
+      items: batchItems33,
       eosTokenId: 2,
       specDraftLen: 8,
       ngramSpeculative: false,
     });
-    assert.deepEqual(Array.from(batchDirect.tokens[0]), Array.from(p3_5.tokens));
-    assert.deepEqual(Array.from(batchDirect.tokens[1]), Array.from(p3_24.tokens));
-    assert.deepEqual(Array.from(batchDirect.tokens[2]), [10, 11, 12]);
+    for (let i = 0; i < 33; i++) {
+      const expected = i % 3 === 0 ? Array.from(p3_5.tokens) : i % 3 === 1 ? Array.from(p3_24.tokens) : [10, 11, 12];
+      assert.deepEqual(Array.from(batchDirect.tokens[i]), expected);
+    }
   } finally {
     await denseSess.close();
   }

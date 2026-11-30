@@ -59,6 +59,7 @@ struct ArchConfig {
   float routerScalingFactor = 1.0f;
   int numSharedExperts = 0;
   float recommendedRepetitionPenalty = 1.0f;
+  bool qkNormBeforeRope = false;
 };
 
 inline float fp16ToFp32(std::uint16_t h) noexcept {
@@ -274,7 +275,7 @@ struct Parser {
     }
   }
 
-  void parseConfig(ArchConfig& cfg) {
+  void parseConfig(ArchConfig& cfg, bool& saw_qk_norm_before_rope) {
     expect('{');
     if (peek() == '}') { ++pos; return; }
     while (true) {
@@ -303,6 +304,7 @@ struct Parser {
       else if (k == "routerScalingFactor") cfg.routerScalingFactor = static_cast<float>(parseNumber());
       else if (k == "numSharedExperts") cfg.numSharedExperts = static_cast<int>(parseNumber());
       else if (k == "recommendedRepetitionPenalty") cfg.recommendedRepetitionPenalty = static_cast<float>(parseNumber());
+      else if (k == "qkNormBeforeRope") { cfg.qkNormBeforeRope = parseBool(); saw_qk_norm_before_rope = true; }
       else skipValue();
       if (peek() == ',') { ++pos; continue; }
       expect('}');
@@ -325,6 +327,7 @@ struct Parser {
 
   Manifest parseManifest() {
     Manifest m;
+    bool saw_qk_norm_before_rope = false;
     expect('{');
     if (peek() == '}') { ++pos; return m; }
     while (true) {
@@ -333,11 +336,14 @@ struct Parser {
       if (k == "schema") m.schema = static_cast<int>(parseNumber());
       else if (k == "variant") m.variant = parseString();
       else if (k == "arch") m.arch = parseString();
-      else if (k == "config") parseConfig(m.config);
+      else if (k == "config") parseConfig(m.config, saw_qk_norm_before_rope);
       else if (k == "tensors") parseTensors(m.tensors);
       else skipValue();
       if (peek() == ',') { ++pos; continue; }
       expect('}');
+      if (!saw_qk_norm_before_rope && (isMoeArch(m.config.arch) || isMoeArch(m.arch))) {
+        m.config.qkNormBeforeRope = true;
+      }
       return m;
     }
   }
