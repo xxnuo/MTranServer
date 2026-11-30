@@ -467,8 +467,18 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     return run;
   }
 
-  private async translateSingleSegment(fromLang: string, toLang: string, content: string): Promise<string> {
-    const { prefixIds, suffixIds, sourceIds } = this.tokenizer.encodeTranslationPrompt(fromLang, toLang, content);
+  private async translateSingleSegment(
+    fromLang: string,
+    toLang: string,
+    content: string,
+    preEncodedSourceIds?: Int32Array
+  ): Promise<string> {
+    const { prefixIds, suffixIds, sourceIds } = this.tokenizer.encodeTranslationPrompt(
+      fromLang,
+      toLang,
+      content,
+      preEncodedSourceIds
+    );
     const shortlistIds = this.tokenizer.buildShortlist(toLang, sourceIds);
 
     let draftIds: Int32Array | null = null;
@@ -515,7 +525,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     const maxSourceTokens = 3072;
     const probeIds = this.tokenizer.encodePlain(content);
     if (probeIds.length <= maxSourceTokens) {
-      const translated = await this.translateSingleSegment(fromLang, toLang, content);
+      const translated = await this.translateSingleSegment(fromLang, toLang, content, probeIds);
       return before + translated + after;
     }
 
@@ -756,7 +766,7 @@ export async function createHyMt3Engine(
     deviceMode,
     cpuThreads,
     memLimitMb,
-    options.useLutGemm ?? true,
+    options.useLutGemm ?? false,
     options.customOps
   );
 

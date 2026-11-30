@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { VERSION } from '../version/index.js';
 import { GgufReader } from './gguf.js';
 import { convertGgufToOnnx } from './graph-builder.js';
@@ -183,8 +184,12 @@ export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promis
     }
     ggufPath = spec.localPath;
   } else {
+    const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
     const cacheDir = path.resolve(
-      options.cacheDir ?? '/home/xxnuo/projects/MTranServer/.tmp/hy-mt3-gguf'
+      options.cacheDir ??
+        (process.env.MTRAN_TMP_DIR
+          ? path.join(process.env.MTRAN_TMP_DIR, 'hy-mt3-gguf')
+          : path.join(repoRoot, '.tmp', 'hy-mt3-gguf'))
     );
     await fs.mkdir(cacheDir, { recursive: true });
     ggufPath = path.join(cacheDir, spec.filename!);

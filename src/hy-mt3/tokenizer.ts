@@ -531,7 +531,12 @@ export class HyMt3Tokenizer {
     return textParts.join('');
   }
 
-  encodeTranslationPrompt(fromLang: string, toLang: string, sourceText: string): HyMt3PromptTokens {
+  encodeTranslationPrompt(
+    fromLang: string,
+    toLang: string,
+    sourceText: string,
+    preEncodedSourceIds?: Int32Array
+  ): HyMt3PromptTokens {
     const { instruction, useChinesePrompt, targetEntry } = buildHyMt3PromptParts(fromLang, toLang);
     const cacheKey = `${useChinesePrompt ? 'zh' : 'en'}:${targetEntry.code}`;
     let prefixIds = this.prefixCache.get(cacheKey);
@@ -540,7 +545,7 @@ export class HyMt3Tokenizer {
       prefixIds = this.encode(prefixText, { parseSpecial: true });
       this.prefixCache.set(cacheKey, prefixIds);
     }
-    const sourceIds = this.encodePlain(sourceText);
+    const sourceIds = preEncodedSourceIds ?? this.encodePlain(sourceText);
     const suffixIds = new Int32Array(sourceIds.length + this.roleSuffixIds.length);
     suffixIds.set(sourceIds, 0);
     suffixIds.set(this.roleSuffixIds, sourceIds.length);

@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import protobuf from 'protobufjs';
 import schema from '../src/converter/schema.json';
 import { exportHyMt3Model } from '../src/hy-mt3/exporter.js';
@@ -28,8 +29,9 @@ import { GgmlType, GgufValueType } from '../src/hy-mt3/types.js';
 
 const ModelProto = protobuf.Root.fromJSON(schema).lookupType('onnx.ModelProto');
 
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TEST_TMP_ROOT = path.resolve(
-  '/home/xxnuo/projects/MTranServer/.tmp',
+  process.env.MTRAN_TMP_DIR || path.join(REPO_ROOT, '.tmp'),
   `hy-mt3-converter-test-${process.pid}-${Date.now()}`
 );
 
