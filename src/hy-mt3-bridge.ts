@@ -1,4 +1,7 @@
+import type { HyMt3Device } from '@/config/index.js';
 import { NormalizeLanguageCode } from '@/utils/lang-alias.js';
+
+export type { HyMt3Device };
 
 export interface HyMt3RuntimeInfo {
   provider: string;
@@ -11,6 +14,7 @@ export interface HyMt3RuntimeInfo {
   customOps: boolean;
   numLayers: number;
   vocabSize: number;
+  device?: HyMt3Device;
   tuning?: unknown;
 }
 
@@ -44,13 +48,18 @@ export interface HyMt3PrepareModelOptions {
   offline?: boolean;
   force?: boolean;
   customOps?: boolean;
+  expertBits?: 2 | 4;
+  device?: HyMt3Device;
+  url?: string;
 }
 
 export interface PreparedHyMt3Model {
+  directory?: string;
   identity?: string;
   variant?: string;
   modelPath?: string;
   onnxPath?: string;
+  gpuOnnxPath?: string;
 }
 
 export interface HyMt3SharedEngineOptions {
@@ -58,6 +67,11 @@ export interface HyMt3SharedEngineOptions {
   modelDir?: string;
   offline?: boolean;
   memLimitMb?: number;
+  intraOpThreads?: number;
+  useLutGemm?: boolean;
+  customOps?: boolean;
+  device?: HyMt3Device;
+  url?: string;
   draftProvider?: HyMt3DraftProvider;
 }
 

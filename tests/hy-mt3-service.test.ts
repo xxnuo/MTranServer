@@ -36,6 +36,9 @@ const savedArgv = process.argv;
 const savedEnv = {
   MT_HY_MT3: process.env.MT_HY_MT3,
   MT_HY_MT3_MEM_LIMIT: process.env.MT_HY_MT3_MEM_LIMIT,
+  MT_HY_MT3_DEVICE: process.env.MT_HY_MT3_DEVICE,
+  MT_HY_MT3_URL: process.env.MT_HY_MT3_URL,
+  MT_CPU_ONLY: process.env.MT_CPU_ONLY,
 };
 
 afterEach(() => {
@@ -44,18 +47,24 @@ afterEach(() => {
   else process.env.MT_HY_MT3 = savedEnv.MT_HY_MT3;
   if (savedEnv.MT_HY_MT3_MEM_LIMIT === undefined) delete process.env.MT_HY_MT3_MEM_LIMIT;
   else process.env.MT_HY_MT3_MEM_LIMIT = savedEnv.MT_HY_MT3_MEM_LIMIT;
+  if (savedEnv.MT_HY_MT3_DEVICE === undefined) delete process.env.MT_HY_MT3_DEVICE;
+  else process.env.MT_HY_MT3_DEVICE = savedEnv.MT_HY_MT3_DEVICE;
+  if (savedEnv.MT_HY_MT3_URL === undefined) delete process.env.MT_HY_MT3_URL;
+  else process.env.MT_HY_MT3_URL = savedEnv.MT_HY_MT3_URL;
+  if (savedEnv.MT_CPU_ONLY === undefined) delete process.env.MT_CPU_ONLY;
+  else process.env.MT_CPU_ONLY = savedEnv.MT_CPU_ONLY;
   setHyMt3AdapterForTests(null);
   resetConfig();
 });
 
-test('hyMt3 and hyMt3MemLimit parse CLI flags, env vars, and server.json with exact precedence', () => {
+test('hyMt3, hyMt3MemLimit, hyMt3Device, and hyMt3Url parse CLI flags, env vars, and server.json with exact precedence and validation', () => {
   const read = spyOn(fs, 'readFileSync');
   const write = spyOn(fs, 'writeFileSync').mockImplementation(() => {});
   const mkdirSpy = spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
 
   const configure = (
     file: Record<string, unknown>,
-    env: { hyMt3?: string; mem?: string },
+    env: { hyMt3?: string; mem?: string; device?: string; url?: string },
     flags: string[]
   ) => {
     read.mockReturnValue(JSON.stringify(file));
@@ -64,6 +73,10 @@ test('hyMt3 and hyMt3MemLimit parse CLI flags, env vars, and server.json with ex
     else process.env.MT_HY_MT3 = env.hyMt3;
     if (env.mem === undefined) delete process.env.MT_HY_MT3_MEM_LIMIT;
     else process.env.MT_HY_MT3_MEM_LIMIT = env.mem;
+    if (env.device === undefined) delete process.env.MT_HY_MT3_DEVICE;
+    else process.env.MT_HY_MT3_DEVICE = env.device;
+    if (env.url === undefined) delete process.env.MT_HY_MT3_URL;
+    else process.env.MT_HY_MT3_URL = env.url;
     resetConfig();
   };
 
@@ -71,6 +84,8 @@ test('hyMt3 and hyMt3MemLimit parse CLI flags, env vars, and server.json with ex
     configure({}, {}, []);
     expect(getConfig().hyMt3).toBe(false);
     expect(getConfig().hyMt3MemLimit).toBe(0);
+    expect(getConfig().hyMt3Device).toBe('auto');
+    expect(getConfig().hyMt3Url).toBe('');
 
     // Bare --hy-mt3 at end or before another flag resolves to '1.8b'
     configure({}, {}, ['--hy-mt3']);
@@ -127,11 +142,43 @@ test('hyMt3 and hyMt3MemLimit parse CLI flags, env vars, and server.json with ex
 
     // setConfig / saveConfigFile normalization
     configure({}, {}, []);
-    setConfig({ hyMt3: '1', hyMt3MemLimit: 512.9 });
+    setConfig({ hyMt3: '1', hyMt3MemLimit: 512.9, hyMt3Device: 'cuda', hyMt3Url: ' https://mirror.example/hy-mt3 ' });
     expect(getConfig().hyMt3).toBe('1.8b');
     expect(getConfig().hyMt3MemLimit).toBe(512);
-    saveConfigFile({ hyMt3: '30b', hyMt3MemLimit: 1536 });
+    expect(getConfig().hyMt3Device).toBe('cuda');
+    expect(getConfig().hyMt3Url).toBe('https://mirror.example/hy-mt3');
+    saveConfigFile({ hyMt3: '30b', hyMt3MemLimit: 1536, hyMt3Device: 'metal', hyMt3Url: 'https://cdn.example/hy-mt3' });
     expect(write).toHaveBeenCalled();
+
+    // Device and URL precedence: CLI > env > file
+    configure({ hyMt3Device: 'cpu', hyMt3Url: 'https://file.example' }, {}, []);
+    expect(getConfig().hyMt3Device).toBe('cpu');
+    expect(getConfig().hyMt3Url).toBe('https://file.example');
+
+    configure({ hyMt3Device: 'cpu', hyMt3Url: 'https://file.example' }, { device: 'webgpu', url: 'https://env.example' }, []);
+    expect(getConfig().hyMt3Device).toBe('webgpu');
+    expect(getConfig().hyMt3Url).toBe('https://env.example');
+
+    configure({ hyMt3Device: 'cpu', hyMt3Url: 'https://file.example' }, { device: 'webgpu', url: 'https://env.example' }, ['--hy-mt3-device', 'CUDA', '--hy-mt3-url', 'https://cli.example']);
+    expect(getConfig().hyMt3Device).toBe('cuda');
+    expect(getConfig().hyMt3Url).toBe('https://cli.example');
+
+    for (const mode of ['auto', 'cpu', 'gpu', 'cuda', 'metal', 'webgpu', 'dml'] as const) {
+      configure({}, {}, [`--hy-mt3-device=${mode}`]);
+      expect(getConfig().hyMt3Device).toBe(mode);
+    }
+
+    // Invalid hyMt3Device throws clear errors
+    for (const invalidFlags of [['--hy-mt3-device', 'npu'], ['--hy-mt3-device=tpu'], ['--hy-mt3-device']]) {
+      configure({}, {}, invalidFlags);
+      expect(() => getConfig()).toThrow('Invalid hyMt3Device');
+    }
+    configure({}, { device: 'invalid' }, []);
+    expect(() => getConfig()).toThrow('Invalid hyMt3Device');
+    configure({ hyMt3Device: 'rocm' }, {}, []);
+    expect(() => getConfig()).toThrow('Invalid hyMt3Device');
+    configure({}, {}, []);
+    expect(() => setConfig({ hyMt3Device: 'invalid' as any })).toThrow('Invalid hyMt3Device');
   } finally {
     read.mockRestore();
     write.mockRestore();
@@ -179,14 +226,18 @@ test('main --help lists --hy-mt3, --hy-mt3-mem-limit, MT_HY_MT3, and MT_HY_MT3_M
   expect(code, stderr).toBe(0);
   expect(stdout).toContain('--hy-mt3');
   expect(stdout).toContain('--hy-mt3-mem-limit');
+  expect(stdout).toContain('--hy-mt3-device');
+  expect(stdout).toContain('--hy-mt3-url');
   expect(stdout).toContain('MT_HY_MT3');
   expect(stdout).toContain('MT_HY_MT3_MEM_LIMIT');
+  expect(stdout).toContain('MT_HY_MT3_DEVICE');
+  expect(stdout).toContain('MT_HY_MT3_URL');
 });
 
 test('--download handles --hy-mt3 --download, --download hy-mt3*, and regular Bergamot pairs', async () => {
   await mkdir(path.join(repoRoot, '.tmp'), { recursive: true });
   const tempRoot = await mkdtemp(path.join(repoRoot, '.tmp', 'hy-mt3-dl-'));
-  const prepared: Array<{ spec?: string | false; modelDir: string; offline?: boolean }> = [];
+  const prepared: Array<{ spec?: string | false; modelDir: string; offline?: boolean; device?: string; url?: string }> = [];
   const bergamotDownloads: Array<{ to: string; from: string }> = [];
 
   const adapter: HyMt3Adapter = {
@@ -204,7 +255,14 @@ test('--download handles --hy-mt3 --download, --download hy-mt3*, and regular Be
   };
 
   setHyMt3AdapterForTests(adapter);
-  setConfig({ modelDir: tempRoot, configDir: tempRoot, enableOfflineMode: true, hyMt3: false });
+  setConfig({
+    modelDir: tempRoot,
+    configDir: tempRoot,
+    enableOfflineMode: true,
+    hyMt3: false,
+    hyMt3Device: 'cuda',
+    hyMt3Url: 'https://mirror.example/hy-mt3',
+  });
 
   const records = {
     data: [
@@ -244,10 +302,26 @@ test('--download handles --hy-mt3 --download, --download hy-mt3*, and regular Be
     ).toBe(0);
 
     expect(prepared).toEqual([
-      { spec: '1.8b', modelDir: tempRoot, offline: true },
-      { spec: '1.8b', modelDir: tempRoot, offline: true },
-      { spec: '30b', modelDir: tempRoot, offline: true },
+      { spec: '1.8b', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
+      { spec: '1.8b', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
+      { spec: '30b', modelDir: tempRoot, offline: true, device: 'cuda', url: 'https://mirror.example/hy-mt3' },
     ]);
+    process.env.MT_CPU_ONLY = 'true';
+    expect(
+      await runDownloadCommand(
+        records,
+        async (to, from) => { bergamotDownloads.push({ to, from }); },
+        ['node', 'mtran', '--download', 'hy-mt3-7b']
+      )
+    ).toBe(0);
+    expect(prepared[3]).toEqual({
+      spec: '7b',
+      modelDir: tempRoot,
+      offline: true,
+      device: 'cpu',
+      url: 'https://mirror.example/hy-mt3',
+    });
+    delete process.env.MT_CPU_ONLY;
     expect(bergamotDownloads).toEqual([{ to: 'zh-Hans', from: 'en' }]);
 
     const logLines: string[] = [];
@@ -379,11 +453,12 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
     const hySingleCalls = [];
     const hyBatchCalls = [];
     const draftResults = [];
+    const seenEngineOptions = [];
     let currentDraftProvider;
     let cleanupCount = 0;
     let activeRuntime = null;
     let sharedEngine = null;
-    let sharedSpec = '';
+    let sharedKey = '';
 
     setHyMt3AdapterForTests({
       async prepareHyMt3Model(opts) {
@@ -392,12 +467,15 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       async getSharedHyMt3Engine(opts) {
         currentDraftProvider = opts?.draftProvider;
         const spec = String(opts?.spec || getConfig().hyMt3 || '1.8b');
-        if (sharedEngine && sharedSpec === spec) {
+        const device = String(opts?.device || getConfig().hyMt3Device || 'auto');
+        seenEngineOptions.push({ spec, device, url: opts?.url });
+        const nextKey = spec + ':' + device;
+        if (sharedEngine && sharedKey === nextKey) {
           return sharedEngine;
         }
         const runtime = {
-          provider: 'cpu',
-          runtime: 'native-llm',
+          provider: device === 'cuda' ? 'cuda' : 'cpu',
+          runtime: device === 'cuda' ? 'native-cuda' : 'native-llm',
           cpuThreads: 8,
           variant: spec,
           modelType: 'hunyuan-dense',
@@ -406,21 +484,22 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
           customOps: true,
           numLayers: 24,
           vocabSize: 128000,
+          device,
         };
         activeRuntime = runtime;
-        sharedSpec = spec;
+        sharedKey = nextKey;
         sharedEngine = {
           identity: 'hy-mt3-id-' + spec,
           backend: runtime,
           async translateAsync(fromLang, toLang, text, options) {
             const draft = currentDraftProvider ? await currentDraftProvider(fromLang, toLang, text) : undefined;
             draftResults.push({ fromLang, toLang, text, draft });
-            hySingleCalls.push({ spec, fromLang, toLang, text, html: Boolean(options?.html) });
+            hySingleCalls.push({ spec, device, fromLang, toLang, text, html: Boolean(options?.html) });
             await new Promise(resolve => setTimeout(resolve, 10));
             return '[hy:' + spec + ':' + fromLang + '->' + toLang + ':' + (options?.html ? 'html:' : '') + text + ']';
           },
           async translateBatchAsync(fromLang, toLang, texts, options) {
-            hyBatchCalls.push({ spec, fromLang, toLang, texts: [...texts], html: Boolean(options?.html) });
+            hyBatchCalls.push({ spec, device, fromLang, toLang, texts: [...texts], html: Boolean(options?.html) });
             return texts.map(t => '[hy:' + spec + ':' + fromLang + '->' + toLang + ':' + t + ']');
           },
           async destroy() {},
@@ -431,7 +510,7 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
         cleanupCount++;
         activeRuntime = null;
         sharedEngine = null;
-        sharedSpec = '';
+        sharedKey = '';
       },
       getSharedHyMt3RuntimeInfo() {
         return activeRuntime;
@@ -453,6 +532,8 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       fullwidthZhPunctuation: true,
       hyMt3: '1.8b',
       hyMt3MemLimit: 2048,
+      hyMt3Device: 'cuda',
+      hyMt3Url: 'https://custom.example/hy-mt3',
     });
 
     const service = await import('./src/services/engine.ts');
@@ -470,7 +551,10 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       const settingsJson = await settingsRes.json();
       assert.equal(settingsJson.config.server.hyMt3, '1.8b');
       assert.equal(settingsJson.config.server.hyMt3MemLimit, 2048);
-      assert.ok(settingsJson.engines.some(e => e.engine === 'hy-mt3' && e.runtime === 'native-llm'));
+      assert.equal(settingsJson.config.server.hyMt3Device, 'cuda');
+      assert.equal(settingsJson.config.server.hyMt3Url, 'https://custom.example/hy-mt3');
+      assert.ok(settingsJson.engines.some(e => e.engine === 'hy-mt3' && e.runtime === 'native-cuda'));
+      assert.deepEqual(seenEngineOptions[0], { spec: '1.8b', device: 'cuda', url: 'https://custom.example/hy-mt3' });
 
       // /languages returns 102 languages and 102*101 pairs
       const langsRes = await fetch(base + '/languages');
@@ -568,16 +652,18 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       const bergamotRes = await service.translateWithPivot('en', 'zh-Hans', 'Hello, world', false);
       assert.equal(bergamotRes, 'bergamot-draft:en->zh-Hans:Hello， world');
 
-      // /ui/api/settings/apply updates hyMt3 and hyMt3MemLimit cleanly
+      // /ui/api/settings/apply updates hyMt3, hyMt3MemLimit, hyMt3Device, and hyMt3Url cleanly
       const applyRes = await fetch(base + '/ui/api/settings/apply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ server: { hyMt3: '7b', hyMt3MemLimit: 4096 } }),
+        body: JSON.stringify({ server: { hyMt3: '7b', hyMt3MemLimit: 4096, hyMt3Device: 'cpu', hyMt3Url: 'https://next.example/hy-mt3' } }),
       });
       assert.equal(applyRes.status, 200);
       const applyJson = await applyRes.json();
       assert.equal(applyJson.config.server.hyMt3, '7b');
       assert.equal(applyJson.config.server.hyMt3MemLimit, 4096);
+      assert.equal(applyJson.config.server.hyMt3Device, 'cpu');
+      assert.equal(applyJson.config.server.hyMt3Url, 'https://next.example/hy-mt3');
 
       // In-flight deduplication for concurrent identical Hy-MT3 requests
       const beforeDedupCalls = hySingleCalls.length;
@@ -588,6 +674,13 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       assert.equal(d1, '[hy:7b:fr->de:Bonjour dedup]');
       assert.equal(d2, '[hy:7b:fr->de:Bonjour dedup]');
       assert.equal(hySingleCalls.length, beforeDedupCalls + 1);
+
+      // Device change isolates cache key cleanly
+      setConfig({ hyMt3Device: 'webgpu' });
+      const d3 = await service.translateWithPivot('fr', 'de', 'Bonjour dedup', false);
+      assert.equal(d3, '[hy:7b:fr->de:Bonjour dedup]');
+      assert.equal(hySingleCalls.length, beforeDedupCalls + 2);
+      assert.equal(hySingleCalls.at(-1).device, 'webgpu');
     } finally {
       await stop();
       assert.equal(cleanupCount, 1);

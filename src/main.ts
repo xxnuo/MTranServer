@@ -29,6 +29,8 @@ Options:
   --hy-mt3 [variant|path]  Enable Hy-MT3 LLM engine (default: false; bare flag uses 1.8b)
   --no-hy-mt3              Disable Hy-MT3 LLM engine
   --hy-mt3-mem-limit <mb>  Memory limit in MB for Hy-MT3 mmap experts (default: 0, unlimited)
+  --hy-mt3-device <mode>   Hy-MT3 device: auto, cpu, gpu, cuda, metal, webgpu, dml (default: auto)
+  --hy-mt3-url <url>       Base URL for pre-exported Hy-MT3 ONNX packages
   --api-token <token>      API access token
   --log-to-file            Enable logging to file (default: false)
   --log-requests           Log translation requests (default: false)
@@ -46,7 +48,7 @@ Environment Variables:
   MT_WORKERS_PER_LANGUAGE, MT_MAX_SENTENCE_LENGTH, MT_CACHE_SIZE, MT_API_TOKEN,
   MT_LOG_TO_FILE, MT_LOG_CONSOLE, MT_LOG_REQUESTS, MT_CHECK_UPDATE,
   MT_FULLWIDTH_ZH_PUNCTUATION, MT_FAST, MT_LEXICAL_SHORTLIST (alias of MT_FAST),
-  MT_HY_MT3, MT_HY_MT3_MEM_LIMIT,
+  MT_HY_MT3, MT_HY_MT3_MEM_LIMIT, MT_HY_MT3_DEVICE, MT_HY_MT3_URL,
   MT_NATIVE_SSRU (CPU default: enabled; set 0 to disable)
 `);
   process.exit(0);

@@ -1,4 +1,4 @@
-import { getConfig, parseHyMt3FromArgv } from '@/config/index.js';
+import { getConfig, getEffectiveHyMt3Device, parseHyMt3FromArgv } from '@/config/index.js';
 import { prepareHyMt3Model } from '@/hy-mt3-bridge.js';
 import * as logger from '@/logger/index.js';
 import { RecordsData } from '@/models';
@@ -77,6 +77,8 @@ export async function runDownloadCommand(
       spec,
       modelDir: config.modelDir,
       offline: config.enableOfflineMode,
+      device: getEffectiveHyMt3Device(config.hyMt3Device),
+      url: config.hyMt3Url || undefined,
     });
   }
 

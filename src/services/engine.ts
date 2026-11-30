@@ -4,7 +4,7 @@ import { readFileSync, statSync } from 'fs';
 import { access, readFile, readdir } from 'fs/promises';
 import * as coreEngine from '@/core/engine.js';
 import type { TranslationEngine } from '@/core/engine.js';
-import { getConfig, type Config } from '@/config/index.js';
+import { getConfig, getEffectiveHyMt3Device, type Config } from '@/config/index.js';
 import {
   cleanupSharedHyMt3Engine,
   getSharedHyMt3Engine,
@@ -125,8 +125,14 @@ function ensureHyMt3Engine(config: Config = getConfig()): Promise<HyMt3ServiceEn
     modelDir: config.modelDir,
     offline: config.enableOfflineMode,
     memLimitMb: config.hyMt3MemLimit,
+    device: getEffectiveHyMt3Device(config.hyMt3Device),
+    url: config.hyMt3Url || undefined,
     draftProvider: hyMt3DraftProvider,
   });
+}
+
+function getHyMt3CacheScope(hyMt3Engine: HyMt3ServiceEngine, config: Config): string {
+  return `hy-mt3:${hyMt3Engine.identity}:${config.hyMt3}:${getEffectiveHyMt3Device(config.hyMt3Device)}`;
 }
 
 function formatChinesePunctuation(text: string, toLang: string, isHTML: boolean, enabled: boolean): string {
@@ -324,7 +330,9 @@ export function warmupEngines(): Promise<void> {
         controller.signal.throwIfAborted();
         const after = getConfig();
         if (after.hyMt3 === current.hyMt3 && after.modelDir === current.modelDir
-          && after.hyMt3MemLimit === current.hyMt3MemLimit && after.enableOfflineMode === current.enableOfflineMode) {
+          && after.hyMt3MemLimit === current.hyMt3MemLimit && after.enableOfflineMode === current.enableOfflineMode
+          && getEffectiveHyMt3Device(after.hyMt3Device) === getEffectiveHyMt3Device(current.hyMt3Device)
+          && after.hyMt3Url === current.hyMt3Url) {
           return;
         }
       }
@@ -539,7 +547,7 @@ async function translateSingleLanguageText(
   const config = getConfig();
   if (config.hyMt3) {
     const hyMt3Engine = await ensureHyMt3Engine(config);
-    const cacheScope = `hy-mt3:${hyMt3Engine.identity}:${config.hyMt3}`;
+    const cacheScope = getHyMt3CacheScope(hyMt3Engine, config);
     return translateCachedText(
       hyMt3Engine,
       fromLang,
@@ -574,7 +582,7 @@ async function translateSingleLanguageBatch(
   const config = getConfig();
   if (config.hyMt3) {
     const hyMt3Engine = await ensureHyMt3Engine(config);
-    const cacheScope = `hy-mt3:${hyMt3Engine.identity}:${config.hyMt3}`;
+    const cacheScope = getHyMt3CacheScope(hyMt3Engine, config);
     return translateCachedBatch(
       hyMt3Engine,
       fromLang,

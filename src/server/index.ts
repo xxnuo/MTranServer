@@ -10,6 +10,7 @@ import {
   clearConfigFile,
   parseHyMt3Option,
   parseHyMt3MemLimitOption,
+  parseHyMt3DeviceOption,
 } from '@/config/index.js';
 import * as logger from '@/logger/index.js';
 import { initRecords } from '@/models/index.js';
@@ -73,6 +74,8 @@ export function getSettingsPayload() {
         fast: current.fast,
         hyMt3: current.hyMt3,
         hyMt3MemLimit: current.hyMt3MemLimit,
+        hyMt3Device: current.hyMt3Device,
+        hyMt3Url: current.hyMt3Url,
         modelDir: current.modelDir,
         configDir: current.configDir,
       },
@@ -107,6 +110,12 @@ function applyServerConfig(input: Record<string, unknown>) {
     hyMt3MemLimit: input.hyMt3MemLimit !== undefined
       ? parseHyMt3MemLimitOption(input.hyMt3MemLimit, current.hyMt3MemLimit)
       : current.hyMt3MemLimit,
+    hyMt3Device: input.hyMt3Device !== undefined
+      ? parseHyMt3DeviceOption(input.hyMt3Device)
+      : current.hyMt3Device,
+    hyMt3Url: input.hyMt3Url !== undefined
+      ? toString(input.hyMt3Url, current.hyMt3Url).trim()
+      : current.hyMt3Url,
     modelDir: toString(input.modelDir, current.modelDir),
     configDir: toString(input.configDir, current.configDir),
   };

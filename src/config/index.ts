@@ -2,6 +2,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+export type HyMt3Device = 'auto' | 'cpu' | 'gpu' | 'cuda' | 'metal' | 'webgpu' | 'dml';
+
+export const HY_MT3_DEVICES: readonly HyMt3Device[] = ['auto', 'cpu', 'gpu', 'cuda', 'metal', 'webgpu', 'dml'];
+
 export interface Config {
   logLevel: string;
   homeDir: string;
@@ -27,6 +31,8 @@ export interface Config {
   fullwidthZhPunctuation: boolean;
   hyMt3: string | false;
   hyMt3MemLimit: number;
+  hyMt3Device: HyMt3Device;
+  hyMt3Url: string;
 }
 
 let globalConfig: Config | null = null;
@@ -178,6 +184,32 @@ function getHyMt3(fileConfig: Partial<Config>): string | false {
   return parseHyMt3Option(fileConfig.hyMt3);
 }
 
+export function parseHyMt3DeviceOption(raw: unknown): HyMt3Device {
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if ((HY_MT3_DEVICES as readonly string[]).includes(normalized)) {
+      return normalized as HyMt3Device;
+    }
+  }
+  throw new Error(
+    `Invalid hyMt3Device "${String(raw)}". Expected one of: ${HY_MT3_DEVICES.join(', ')}`
+  );
+}
+
+export function getEffectiveHyMt3Device(device: HyMt3Device): HyMt3Device {
+  return process.env.MT_CPU_ONLY === 'true' ? 'cpu' : device;
+}
+
+function getHyMt3Device(fileConfig: Partial<Config>): HyMt3Device {
+  const flag = '--hy-mt3-device';
+  const index = process.argv.indexOf(flag);
+  const argument = index >= 0 ? (process.argv[index + 1] ?? '')
+    : process.argv.find(arg => arg.startsWith(`${flag}=`))?.slice(flag.length + 1);
+  const value = argument ?? process.env.MT_HY_MT3_DEVICE;
+  if (value !== undefined) return parseHyMt3DeviceOption(value);
+  return fileConfig.hyMt3Device === undefined ? 'auto' : parseHyMt3DeviceOption(fileConfig.hyMt3Device);
+}
+
 function getHyMt3MemLimit(fileConfig: Partial<Config>): number {
   const argVal = getArgValue('--hy-mt3-mem-limit');
   if (argVal !== null) {
@@ -209,6 +241,12 @@ function mergeConfig(current: Config, config: Partial<Config>): Config {
     hyMt3MemLimit: config.hyMt3MemLimit !== undefined
       ? parseHyMt3MemLimitOption(config.hyMt3MemLimit, current.hyMt3MemLimit)
       : current.hyMt3MemLimit,
+    hyMt3Device: config.hyMt3Device !== undefined
+      ? parseHyMt3DeviceOption(config.hyMt3Device)
+      : current.hyMt3Device,
+    hyMt3Url: config.hyMt3Url !== undefined
+      ? String(config.hyMt3Url).trim()
+      : current.hyMt3Url,
   });
 }
 
@@ -327,6 +365,13 @@ export function getConfig(): Config {
     cacheSize: getInt('--cache-size', 'MT_CACHE_SIZE', fileConfig.cacheSize ?? 1000),
     hyMt3: getHyMt3(fileConfig),
     hyMt3MemLimit: getHyMt3MemLimit(fileConfig),
+    hyMt3Device: getHyMt3Device(fileConfig),
+    hyMt3Url: getString(
+      '--hy-mt3-url',
+      'MT_HY_MT3_URL',
+      typeof fileConfig.hyMt3Url === 'string' ? fileConfig.hyMt3Url : '',
+      true
+    ).trim(),
   });
 
   return globalConfig;
