@@ -4,7 +4,7 @@ import path from 'node:path';
 import protobuf from 'protobufjs';
 import * as ort from 'onnxruntime-node';
 import * as backend from '../src/core/backend';
-import { TranslationEngine } from '../src/core/engine';
+import { GenerationLimitError, TranslationEngine } from '../src/core/engine';
 import { Tokenizer } from '../src/core/tokenizer';
 import { Shortlist, checksum, vocabularyInfo } from '../src/core/shortlist';
 import { Shortlist as ExperimentalShortlist } from '../scripts/onnx-shortlist/shortlist';
@@ -97,7 +97,7 @@ test.each([undefined, ['X', 'eos_id']])('legacy graph with inputNames %j skips l
   } finally { await engine.destroy(); }
 });
 
-test.each(['device lost', 'invalid output', 'no EOS'])('shortlist feeds cover short/long probes, requests and CPU fallback after %s, disposing all candidates', async failure => {
+test.each(['device lost', 'invalid output'])('shortlist feeds cover short/long probes, requests and CPU fallback after %s, disposing all candidates', async failure => {
   const model = await fixture(); tokenizers();
   let probing = true;
   const calls: Array<{ input: number[]; candidates: number[]; dispose: ReturnType<typeof spyOn> }> = [];
@@ -109,7 +109,7 @@ test.each(['device lost', 'invalid output', 'no EOS'])('shortlist feeds cover sh
     if (!probing && provider === 'webgpu' && failure === 'device lost') throw new Error(failure);
     const dispose = mock(() => {}); outputDisposals.push(dispose);
     const data = !probing && provider === 'webgpu' && failure === 'invalid output' ? Float32Array.of(42)
-      : probing || (provider === 'webgpu' && failure === 'no EOS') ? BigInt64Array.of(42n) : BigInt64Array.of(42n, 24n);
+      : probing ? BigInt64Array.of(42n) : BigInt64Array.of(42n, 24n);
     return { Y: { type:data instanceof BigInt64Array ? 'int64' : 'float32', dims:[data.length], data, dispose } };
   }) });
   const gpu = session('webgpu'), cpu = session('cpu');
@@ -136,6 +136,33 @@ test.each(['device lost', 'invalid output', 'no EOS'])('shortlist feeds cover sh
     for (const dispose of outputDisposals) expect(dispose).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0][1]).toMatchObject({ executionProviders: ['cpu'], intraOpNumThreads: 2 });
     expect(gpu.release).toHaveBeenCalledTimes(1);
+  } finally { await engine.destroy(); }
+});
+
+test('shortlist generation limit without EOS keeps accelerator without CPU fallback and disposes all candidates', async () => {
+  const model = await fixture(); tokenizers();
+  const calls: Array<{ candidates: number[]; dispose: ReturnType<typeof spyOn> }> = [];
+  const outputDisposals: Array<ReturnType<typeof mock>> = [];
+  const gpu = { inputNames: ['X', 'eos_id', 'candidate_ids'], release: mock(async () => {}), run: mock(async (feeds: any) => {
+    expect(feeds.candidate_ids.type).toBe('int64');
+    calls.push({ candidates: Array.from(feeds.candidate_ids.data, Number), dispose: spyOn(feeds.candidate_ids, 'dispose') });
+    const dispose = mock(() => {}); outputDisposals.push(dispose);
+    return { Y: { type: 'int64', dims: [1], data: BigInt64Array.of(42n), dispose } };
+  }) };
+  spyOn(backend, 'selectBackend').mockImplementation(async (_model, probe) => {
+    await probe(gpu as any, true); await probe(gpu as any);
+    return selection(gpu);
+  });
+  const create = spyOn(ort.InferenceSession, 'create');
+  const engine = new TranslationEngine();
+  try {
+    await engine.init(model);
+    await expect(engine.translateAsync('text')).rejects.toBeInstanceOf(GenerationLimitError);
+    expect(engine.backend?.provider).toBe('webgpu');
+    expect(create).not.toHaveBeenCalled();
+    expect(gpu.release).not.toHaveBeenCalled();
+    for (const call of calls) expect(call.dispose).toHaveBeenCalledTimes(1);
+    for (const dispose of outputDisposals) expect(dispose).toHaveBeenCalledTimes(1);
   } finally { await engine.destroy(); }
 });
 

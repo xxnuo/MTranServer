@@ -9,14 +9,55 @@ import type { ConvertedModel } from '../converter/cache.js';
 import { ensureNativeSsru } from '../converter/ssru-cache.js';
 import { createSession, selectBackend, type BackendInfo, type SessionTuning } from './backend.js';
 import * as logger from '../logger/index.js';
+import { isCJKCode } from '../utils/lang-alias.js';
+
+export class GenerationLimitError extends Error {
+  constructor() {
+    super('Translation exceeded generation limit');
+    this.name = 'GenerationLimitError';
+  }
+}
+
+interface GenerationRecovery {
+  remainingAttempts: number;
+  completed: Map<string, string>;
+}
+const MAX_RECOVERY_DEPTH = 6;
+const MAX_RECOVERY_ATTEMPTS = 64;
+const newGenerationRecovery = (): GenerationRecovery => ({ remainingAttempts: MAX_RECOVERY_ATTEMPTS, completed: new Map() });
 
 export interface TranslationOptions { sourceLang?: string; targetLang?: string; cacheSize?: number }
 export interface TranslateOptions { qualityScores?: boolean; alignment?: boolean; html?: boolean }
 export interface TranslationConfig { 'cpu-threads'?: number; 'max-length-break'?: number; 'max-concurrent-runs'?: number }
 const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
+const wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const recoverySegmenters = [sentenceSegmenter, wordSegmenter, graphemeSegmenter] as const;
 const littleEndian = endianness() === 'LE';
 const protectedSplitRe = /(\{\d+\}|\[\d+\]|\p{RI}\p{RI}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
 const protectedQuickRe = /\{\d+\}|\[\d+\]|\p{RI}|\p{Extended_Pictographic}/u;
+const translatableRe = /[\p{L}\p{M}]/u;
+
+function splitForRecovery(text: string): [string, string] | undefined {
+  const midpoint = text.length / 2;
+  const breakBoundaries: number[] = [];
+  for (const match of text.matchAll(/[\r\n\t]+/g)) {
+    const index = match.index > 0 ? match.index : match.index + match[0].length;
+    if (index > 0 && index < text.length) breakBoundaries.push(index);
+  }
+  if (breakBoundaries.length) {
+    const split = breakBoundaries.reduce((a, b) => Math.abs(a - midpoint) <= Math.abs(b - midpoint) ? a : b);
+    return [text.slice(0, split), text.slice(split)];
+  }
+  for (const segmenter of recoverySegmenters) {
+    const boundaries = [...segmenter.segment(text)]
+      .map(s => s.index).filter(index => index > 0 && index < text.length);
+    if (!boundaries.length) continue;
+    const split = boundaries.reduce((a, b) => Math.abs(a - midpoint) <= Math.abs(b - midpoint) ? a : b);
+    return [text.slice(0, split), text.slice(split)];
+  }
+}
+
 function splitSentences(content: string): string[] {
   const sentences = [...sentenceSegmenter.segment(content)].map(s => s.segment);
   if (sentences.length === 1) {
@@ -30,6 +71,7 @@ function splitSentences(content: string): string[] {
 }
 
 interface BatchLeaf {
+  content: string;
   inputIds: BigInt64Array;
   before: string;
   after: string;
@@ -82,7 +124,10 @@ export class TranslationEngine {
         : await Tokenizer.load(model.targetVocab);
       let shortlist: Promise<Shortlist> | undefined;
       const sampleIds = this.src.encode(Array.from(sampleText).slice(0, 512).join(''));
-      const inputs = [...new Set([Math.min(16, this.tokenLimit - 1), Math.min(32, this.tokenLimit - 1)])].map(length => {
+      const inputs = [...new Set([
+        Math.min(16, sampleIds.length, this.tokenLimit - 1),
+        Math.min(32, sampleIds.length, this.tokenLimit - 1),
+      ])].map(length => {
         const ids = sampleIds.slice(0, length);
         ids.push(this.src!.eos);
         return new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [ids.length]);
@@ -133,7 +178,7 @@ export class TranslationEngine {
               try {
                 try { await this.infer(native, fullInput, eos, true); }
                 catch (error) {
-                  if (!(error instanceof Error) || error.message !== 'Translation exceeded generation limit') throw error;
+                  if (!(error instanceof GenerationLimitError)) throw error;
                 }
               } finally { fullInput.dispose(); }
             }
@@ -182,7 +227,7 @@ export class TranslationEngine {
                     let requireEos = true;
                     try { await this.infer(selected.session, input, eos); }
                     catch (error) {
-                      if (!(error instanceof Error) || error.message !== 'Translation exceeded generation limit') throw error;
+                      if (!(error instanceof GenerationLimitError)) throw error;
                       requireEos = false;
                     }
                     // Full-sentence completion is checked against Fast; numeric differences need independent quality review.
@@ -341,7 +386,10 @@ export class TranslationEngine {
     // Protect placeholders and pictographs without asking the model to reproduce sentinel tokens.
     const protectedParts = text.split(protectedSplitRe);
     const translated: string[] = [];
-    for (let i = 0; i < protectedParts.length; i++) translated.push(i % 2 ? protectedParts[i] : await this.translatePlain(protectedParts[i]));
+    const recovery = newGenerationRecovery();
+    for (let i = 0; i < protectedParts.length; i++) {
+      translated.push(i % 2 ? protectedParts[i] : await this.translatePlain(protectedParts[i], true, recovery));
+    }
     return translated.join('');
   }
   private toInputIds(ids: number[]): BigInt64Array {
@@ -356,10 +404,40 @@ export class TranslationEngine {
     }
     return inputIds;
   }
-  private async translateBatchTexts(texts: string[]): Promise<string[]> {
+  private async recoverFragment(
+    content: string,
+    tokenCount: number,
+    recovery: GenerationRecovery,
+    recoveryDepth: number,
+    error: GenerationLimitError
+  ): Promise<string> {
+    const parts = recoveryDepth < MAX_RECOVERY_DEPTH && recovery.remainingAttempts > 0
+      ? splitForRecovery(content)
+      : undefined;
+    if (!parts) {
+      logger.warn(`Generation recovery exhausted: chars=${content.length}, depth=${recoveryDepth}, remaining=${recovery.remainingAttempts}`);
+      throw error;
+    }
+    if (recoveryDepth === 0) {
+      logger.warn(`Translation reached generation limit; retrying smaller fragments: chars=${content.length}, tokens=${tokenCount}`);
+    }
+    const left = await this.translatePlain(parts[0], false, recovery, recoveryDepth + 1);
+    const right = await this.translatePlain(parts[1], false, recovery, recoveryDepth + 1);
+    // Keep non-CJK words separated when splitting source text without spaces.
+    const separator = this.options.targetLang && !isCJKCode(this.options.targetLang)
+      && /[\p{L}\p{N}\p{Pe}\p{Pf}.!?;:。！？；：]$/u.test(left) && /^[\p{L}\p{N}]/u.test(right) ? ' ' : '';
+    const translated = left + separator + right;
+    recovery.completed.set(content, translated);
+    return translated;
+  }
+  private async translateBatchTexts(
+    texts: string[],
+    recovery = newGenerationRecovery(),
+    recoveryDepth = 0
+  ): Promise<string[]> {
     const leaves: BatchLeaf[] = [];
     const collectPlain = (text: string): (() => string) => {
-      if (!text) return () => text;
+      if (!text || !translatableRe.test(text)) return () => text;
       let before = '', content = text, after = '';
       const firstCode = text.charCodeAt(0), lastCode = text.charCodeAt(text.length - 1);
       if (firstCode <= 32 || lastCode <= 32 || firstCode >= 160 || lastCode >= 160) {
@@ -372,6 +450,8 @@ export class TranslationEngine {
           after = text.slice(start + trimmed.length);
         }
       }
+      const completed = recovery.completed.get(content);
+      if (completed !== undefined) return () => before + completed + after;
       const ids = content.length > this.tokenLimit ? undefined : this.src!.encode(content);
       if (!ids || ids.length + 1 > this.tokenLimit) {
         const sentences = splitSentences(content);
@@ -379,7 +459,7 @@ export class TranslationEngine {
         return () => before + getters.map(g => g()).join('') + after;
       }
       const leafIndex = leaves.length;
-      leaves.push({ inputIds: this.toInputIds(ids), before, after });
+      leaves.push({ content, inputIds: this.toInputIds(ids), before, after });
       return () => leaves[leafIndex].out!;
     };
     const collectText = (text: string): (() => string) => {
@@ -391,23 +471,46 @@ export class TranslationEngine {
     const getters = texts.map(collectText);
     if (leaves.length === 0) return getters.map(g => g());
     if (leaves.length === 1) {
-      const tokens = await this.runSingleWithFallback(leaves[0].inputIds);
-      leaves[0].out = leaves[0].before + this.dst!.decode(tokens) + leaves[0].after;
+      const leaf = leaves[0];
+      try {
+        const tokens = await this.runSingleWithFallback(leaf.inputIds);
+        const translated = this.dst!.decode(tokens);
+        recovery.completed.set(leaf.content, translated);
+        leaf.out = leaf.before + translated + leaf.after;
+      } catch (error) {
+        if (!(error instanceof GenerationLimitError)) throw error;
+        const translated = await this.recoverFragment(leaf.content, leaf.inputIds.length - 1, recovery, recoveryDepth, error);
+        leaf.out = leaf.before + translated + leaf.after;
+      }
       return getters.map(g => g());
     }
     const order = Array.from({ length: leaves.length }, (_, i) => i);
     order.sort((a, b) => leaves[a].inputIds.length - leaves[b].inputIds.length);
     const batchInputs: BigInt64Array[] = new Array(order.length);
     for (let i = 0; i < order.length; i++) batchInputs[i] = leaves[order[i]].inputIds;
-    const batchTokens = await this.runBatchWithFallback(batchInputs);
-    for (let i = 0; i < order.length; i++) {
-      const leaf = leaves[order[i]];
-      leaf.out = leaf.before + this.dst!.decode(batchTokens[i]) + leaf.after;
+    try {
+      const batchTokens = await this.runBatchWithFallback(batchInputs);
+      for (let i = 0; i < order.length; i++) {
+        const leaf = leaves[order[i]];
+        const translated = this.dst!.decode(batchTokens[i]);
+        recovery.completed.set(leaf.content, translated);
+        leaf.out = leaf.before + translated + leaf.after;
+      }
+    } catch (error) {
+      if (!(error instanceof GenerationLimitError)) throw error;
+      for (const leaf of leaves) {
+        leaf.out = leaf.before + await this.translatePlain(leaf.content, false, recovery, recoveryDepth) + leaf.after;
+      }
     }
     return getters.map(g => g());
   }
-  private async translatePlain(text: string, parallel = true): Promise<string> {
-    if (!text) return text;
+  private async translatePlain(
+    text: string,
+    parallel = true,
+    recovery = newGenerationRecovery(),
+    recoveryDepth = 0
+  ): Promise<string> {
+    if (!text || !translatableRe.test(text)) return text;
     let before = '', content = text, after = '';
     const firstCode = text.charCodeAt(0), lastCode = text.charCodeAt(text.length - 1);
     if (firstCode <= 32 || lastCode <= 32 || firstCode >= 160 || lastCode >= 160) {
@@ -420,6 +523,8 @@ export class TranslationEngine {
         after = text.slice(start + trimmed.length);
       }
     }
+    const completed = recovery.completed.get(content);
+    if (completed !== undefined) return before + completed + after;
     // Skip encoding the entire document when character count already exceeds tokenLimit.
     const ids = content.length > this.tokenLimit ? undefined : this.src!.encode(content);
     if (!ids || ids.length + 1 > this.tokenLimit) {
@@ -430,7 +535,7 @@ export class TranslationEngine {
       const sentences = splitSentences(content);
       await Promise.resolve();
       if (parallel && sentences.length > 1 && typeof this.session?.runBatch === 'function') {
-        const translated = await this.translateBatchTexts(sentences);
+        const translated = await this.translateBatchTexts(sentences, recovery, recoveryDepth);
         return before + translated.join('') + after;
       }
       const out: string[] = new Array(sentences.length);
@@ -441,17 +546,27 @@ export class TranslationEngine {
         while (!failed && next < sentences.length) {
           if (worker > 0 && this.running > 1) return;
           const index = next++;
-          try { out[index] = await this.translatePlain(sentences[index], false); }
+          try { out[index] = await this.translatePlain(sentences[index], false, recovery, recoveryDepth); }
           catch (error) { if (!failed) { failed = true; failure = error; } }
         }
       }));
       if (failed) throw failure;
       return before + out.join('') + after;
     }
-    const tokens = await this.runSingleWithFallback(this.toInputIds(ids));
-    return before + this.dst!.decode(tokens) + after;
+    if (recoveryDepth > 0 && recovery.remainingAttempts-- <= 0) throw new GenerationLimitError();
+    try {
+      const tokens = await this.runSingleWithFallback(this.toInputIds(ids));
+      const translated = this.dst!.decode(tokens);
+      recovery.completed.set(content, translated);
+      return before + translated + after;
+    } catch (error) {
+      if (!(error instanceof GenerationLimitError)) throw error;
+      const translated = await this.recoverFragment(content, ids.length, recovery, recoveryDepth, error);
+      return before + translated + after;
+    }
   }
   private async fallbackToStandardCpu(error: unknown): Promise<InferenceSession> {
+    if (error instanceof GenerationLimitError) throw error;
     if (!this.backend || (this.backend.provider === 'cpu' && !(error instanceof NativeRunError))) throw error;
     this.fallback ??= (async () => {
       const session = await createSession(this.modelPath, 'cpu', this.fallbackCpuThreads, this.fallbackCpuTuning);
@@ -586,7 +701,7 @@ export class TranslationEngine {
         if (hi !== 0 || lo < 0 || lo >= dstSize) throw invalid();
         if (end < 0 && lo === eosVal) end = i;
       }
-      if (end < 0 && requireEos) throw new Error('Translation exceeded generation limit');
+      if (end < 0 && requireEos) throw new GenerationLimitError();
       const length = end < 0 ? raw.length : end;
       const tokens = new Int32Array(length);
       for (let i = 0; i < length; i++) tokens[i] = v32[i * 2];
@@ -598,7 +713,7 @@ export class TranslationEngine {
       if (token < 0n || token >= size) throw invalid();
       if (end < 0 && token === eosId) end = i;
     }
-    if (end < 0 && requireEos) throw new Error('Translation exceeded generation limit');
+    if (end < 0 && requireEos) throw new GenerationLimitError();
     const length = end < 0 ? raw.length : end;
     const tokens = new Int32Array(length);
     for (let i = 0; i < length; i++) tokens[i] = Number(raw[i]);

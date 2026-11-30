@@ -2,7 +2,8 @@ import path from 'path';
 import { parseFragment } from 'parse5';
 import { readFileSync, statSync } from 'fs';
 import { access, readFile, readdir } from 'fs/promises';
-import { TranslationEngine } from '@/core/engine.js';
+import * as coreEngine from '@/core/engine.js';
+import type { TranslationEngine } from '@/core/engine.js';
 import { getConfig } from '@/config/index.js';
 import * as logger from '@/logger/index.js';
 import * as models from '@/models/index.js';
@@ -35,6 +36,12 @@ let warmupPromise: Promise<void> | undefined;
 let warmupController: AbortController | undefined;
 const zhCommaTest = /,/;
 const zhCommaGlobal = /,/g;
+
+function isGenerationLimitError(error: unknown): boolean {
+  return typeof coreEngine.GenerationLimitError === 'function'
+    ? error instanceof coreEngine.GenerationLimitError
+    : error instanceof Error && error.name === 'GenerationLimitError';
+}
 
 function readManifestIdentitySync(manifestPath: string): unknown {
   try {
@@ -152,7 +159,7 @@ async function getOrCreateSingleEngine(
             ? await models.prepareModel(toLang, fromLang, undefined, request.lexicalShortlist, true)
             : await models.prepareModel(toLang, fromLang, undefined, request.lexicalShortlist);
           signal?.throwIfAborted();
-          const engine = new TranslationEngine({ sourceLang: fromLang, targetLang: toLang });
+          const engine = new coreEngine.TranslationEngine({ sourceLang: fromLang, targetLang: toLang });
           try {
             await engine.init(model, {
               'max-length-break': config.maxSentenceLength,
@@ -569,6 +576,7 @@ export async function translateWithPivot(
           try {
             return await translateSegment(seg.language, toLang, seg.text, isHTML);
           } catch (error) {
+            if (isGenerationLimitError(error)) throw error;
             logger.error(`Failed to translate segment: ${error}`);
             return seg.text;
           }
@@ -621,6 +629,7 @@ async function translateLongText(
         try {
           return await translateSegment(fromLang, toLang, segment, false);
         } catch (error) {
+          if (isGenerationLimitError(error)) throw error;
           logger.error(`Failed to translate sentence ${i + 1}: ${error}`);
           return segment;
         }
