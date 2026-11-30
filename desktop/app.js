@@ -311,7 +311,7 @@ export async function startDesktop() {
   checkForUpdate();
 
   const getConfigResponse = async () => buildDesktopResponse();
-  const applyConfig = async (config) => {
+  const applyConfig = async (config, { deferRestart = false } = {}) => {
     const server = config?.server || {};
     const fast = typeof server.fast === 'boolean' ? server.fast
       : typeof server.lexicalShortlist === 'boolean' ? server.lexicalShortlist : undefined;
@@ -328,20 +328,26 @@ export async function startDesktop() {
       return buildDesktopResponse();
     }
     updateLocale(desktopConfig.locale);
-    const ok = await restartServer();
-    if (!ok) return buildDesktopResponse();
+    if (deferRestart) {
+      return { ...buildDesktopResponse(), restarting: true };
+    }
+    await restartServer();
     return buildDesktopResponse();
   };
-  const resetConfig = async () => {
+  const resetConfig = async ({ deferRestart = false } = {}) => {
     desktopConfig = await resetDesktopConfig();
     updateLocale(desktopConfig.locale);
-    const ok = await restartServer();
-    if (!ok) return buildDesktopResponse();
+    if (deferRestart) {
+      return { ...buildDesktopResponse(), restarting: true };
+    }
+    await restartServer();
     return buildDesktopResponse();
   };
-  const restartAndRespond = async () => {
-    const ok = await restartServer();
-    if (!ok) return buildDesktopResponse();
+  const restartAndRespond = async ({ deferRestart = false } = {}) => {
+    if (deferRestart) {
+      return { ...buildDesktopResponse(), restarting: true };
+    }
+    await restartServer();
     return buildDesktopResponse();
   };
 
@@ -349,7 +355,8 @@ export async function startDesktop() {
     getConfig: getConfigResponse,
     applyConfig,
     resetConfig,
-    restartServer: restartAndRespond
+    restartServer: restartAndRespond,
+    triggerRestart: () => restartServer()
   };
 
   registerIpcHandlers({

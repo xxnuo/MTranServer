@@ -50,39 +50,55 @@ export function getDefaultDesktopConfig() {
   };
 }
 
-function normalizeConfig(input) {
+function normalizeNumber(value, fallback, { min = 0, max = Infinity, integer = false } = {}) {
+  if (value === null || value === undefined || typeof value === 'boolean') return fallback;
+  if (typeof value === 'string' && !value.trim()) return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) return fallback;
+  if (integer && !Number.isSafeInteger(parsed)) return fallback;
+  return parsed;
+}
+
+function normalizeString(value, fallback, { allowEmpty = false } = {}) {
+  if (typeof value !== 'string') return fallback;
+  if (!allowEmpty && !value) return fallback;
+  return value;
+}
+
+function normalizeConfig(input, { strict = false } = {}) {
   const defaults = getDefaultDesktopConfig();
-  const server = input?.server || {};
+  const server = input?.server && typeof input.server === 'object' ? input.server : {};
   const workers = server.workersPerLanguage === undefined ? defaults.server.workersPerLanguage : server.workersPerLanguage;
-  const workersPerLanguage = typeof workers === 'string' && workers.trim() ? Number(workers) : workers;
-  if (!Number.isSafeInteger(workersPerLanguage) || workersPerLanguage < 0) {
+  const parsedWorkers = typeof workers === 'string' && workers.trim() ? Number(workers) : workers;
+  let workersPerLanguage;
+  if (Number.isSafeInteger(parsedWorkers) && parsedWorkers >= 0) {
+    workersPerLanguage = parsedWorkers;
+  } else if (strict) {
     throw new Error('workersPerLanguage must be a non-negative safe integer');
+  } else {
+    workersPerLanguage = defaults.server.workersPerLanguage;
   }
   return {
-    locale: input?.locale || defaults.locale,
+    locale: normalizeString(input?.locale, defaults.locale),
     server: {
-      host: server.host ?? defaults.server.host,
-      port: Number.isFinite(Number(server.port)) ? Number(server.port) : defaults.server.port,
-      logLevel: server.logLevel ?? defaults.server.logLevel,
+      host: normalizeString(server.host, defaults.server.host),
+      port: normalizeNumber(server.port, defaults.server.port, { min: 0, max: 65535, integer: true }),
+      logLevel: normalizeString(server.logLevel, defaults.server.logLevel),
       enableWebUI: typeof server.enableWebUI === 'boolean' ? server.enableWebUI : defaults.server.enableWebUI,
       enableOfflineMode: typeof server.enableOfflineMode === 'boolean' ? server.enableOfflineMode : defaults.server.enableOfflineMode,
-      workerIdleTimeout: Number.isFinite(Number(server.workerIdleTimeout))
-        ? Number(server.workerIdleTimeout)
-        : defaults.server.workerIdleTimeout,
+      workerIdleTimeout: normalizeNumber(server.workerIdleTimeout, defaults.server.workerIdleTimeout, { min: 0 }),
       workersPerLanguage,
-      apiToken: server.apiToken ?? defaults.server.apiToken,
-      logDir: server.logDir ?? defaults.server.logDir,
+      apiToken: normalizeString(server.apiToken, defaults.server.apiToken, { allowEmpty: true }),
+      logDir: normalizeString(server.logDir, defaults.server.logDir),
       logToFile: typeof server.logToFile === 'boolean' ? server.logToFile : defaults.server.logToFile,
       logConsole: typeof server.logConsole === 'boolean' ? server.logConsole : defaults.server.logConsole,
       logRequests: typeof server.logRequests === 'boolean' ? server.logRequests : defaults.server.logRequests,
-      maxSentenceLength: Number.isFinite(Number(server.maxSentenceLength))
-        ? Number(server.maxSentenceLength)
-        : defaults.server.maxSentenceLength,
+      maxSentenceLength: normalizeNumber(server.maxSentenceLength, defaults.server.maxSentenceLength, { min: 1 }),
       checkUpdate: typeof server.checkUpdate === 'boolean' ? server.checkUpdate : defaults.server.checkUpdate,
-      cacheSize: Number.isFinite(Number(server.cacheSize)) ? Number(server.cacheSize) : defaults.server.cacheSize,
+      cacheSize: normalizeNumber(server.cacheSize, defaults.server.cacheSize, { min: 0 }),
       fast: typeof server.fast === 'boolean' ? server.fast : server.lexicalShortlist === true,
-      modelDir: server.modelDir ?? defaults.server.modelDir,
-      configDir: server.configDir ?? defaults.server.configDir
+      modelDir: normalizeString(server.modelDir, defaults.server.modelDir),
+      configDir: normalizeString(server.configDir, defaults.server.configDir)
     }
   };
 }
@@ -123,7 +139,6 @@ export async function loadDesktopConfig() {
       } catch {
       }
     } else {
-      const currentDiff = getDiffConfig(normalizeConfig(parsed));
       const parsedKeys = Object.keys(parsed?.server || {});
       const defaultKeys = Object.keys(getDefaultDesktopConfig().server);
       const hasRemovedKeys = parsedKeys.some(k => !defaultKeys.includes(k));
@@ -140,7 +155,7 @@ export async function loadDesktopConfig() {
 }
 
 export async function saveDesktopConfig(config) {
-  const normalized = normalizeConfig(config);
+  const normalized = normalizeConfig(config, { strict: true });
   const diff = getDiffConfig(normalized);
   if (Object.keys(diff).length === 0) {
     try {

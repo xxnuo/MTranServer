@@ -75,6 +75,13 @@ async function computeFileHash(filePath: string): Promise<string> {
   return computeHash(data);
 }
 
+async function loadCachedRecords(recordsPath: string): Promise<RecordsData> {
+  const data = await fs.readFile(recordsPath, 'utf-8');
+  const records = JSON.parse(data);
+  if (!Array.isArray(records?.data)) throw new Error('Invalid cached model registry');
+  return records as RecordsData;
+}
+
 let recordsLoading: Promise<void> | undefined;
 export function initRecords(): Promise<void> {
   return recordsLoading ??= loadRecords().finally(() => { recordsLoading = undefined; });
@@ -89,12 +96,8 @@ async function loadRecords(): Promise<void> {
   if (config.enableOfflineMode) {
     logger.info('Offline mode enabled, records must be pre-downloaded');
     try {
-      const data = await fs.readFile(recordsPath, 'utf-8');
-      globalRecords = JSON.parse(data);
-      if (!Array.isArray(globalRecords?.data)) throw new Error('Invalid cached model registry');
-      if (globalRecords) {
-        logger.debug(`Loaded ${globalRecords.data.length} model records`);
-      }
+      globalRecords = await loadCachedRecords(recordsPath);
+      logger.debug(`Loaded ${globalRecords.data.length} model records`);
     } catch (err) {
       throw new Error(`Failed to load records in offline mode: ${err}`);
     }
@@ -119,6 +122,13 @@ async function loadRecords(): Promise<void> {
   } catch (err) {
     await fs.rm(downloadPath, { force: true });
     logger.warn(`Failed to download records.json: ${err}`);
+    try {
+      globalRecords = await loadCachedRecords(recordsPath);
+      logger.warn(`Falling back to cached records.json (${globalRecords.data.length} model records)`);
+      return;
+    } catch (cacheErr) {
+      logger.debug(`No usable cached records.json available: ${cacheErr}`);
+    }
     throw err;
   }
 }
