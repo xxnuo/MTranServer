@@ -1,0 +1,188 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+#include "../onnx-async/onnxruntime_c_api.h"
+
+// Creates an OrtCustomOpDomain ("com.mtran") registering the Hy-MT3 LLM ops:
+//   - HunyuanRoPEQKNorm
+//   - SwiGLU
+//   - ShortlistLmHeadQ4
+//   - MmapMoE
+// Caller owns the returned domain and releases it after all consuming sessions.
+OrtCustomOpDomain* createLlmDomain(const OrtApi* api);
+
+// Registers the 4 Hy-MT3 LLM ops onto an existing "com.mtran" OrtCustomOpDomain.
+OrtStatus* addLlmOpsToDomain(const OrtApi* api, OrtCustomOpDomain* domain);
+
+// Returns the active SIMD backend for Hy-MT3 LLM ops:
+// "avxvnni", "avx2", "neon", or "scalar".
+// Safe to call from baseline code before any ISA-specific TU is entered.
+const char* llmBackend() noexcept;
+
+namespace mtran::hy_mt3::ops {
+
+struct ParallelInvoker {
+  void* ctx = nullptr;
+  void (*run)(void* ctx, std::size_t total, void (*fn)(void* usr, std::size_t idx), void* usr) = nullptr;
+
+  template <typename Fn>
+  void parallelFor(std::size_t total, Fn&& fn) const {
+    if (total == 0) return;
+    if (!run || total == 1) {
+      for (std::size_t i = 0; i < total; ++i) fn(i);
+      return;
+    }
+    using FnType = std::remove_reference_t<Fn>;
+    struct Adapter {
+      FnType* f;
+      static void call(void* usr, std::size_t idx) {
+        (*static_cast<Adapter*>(usr)->f)(idx);
+      }
+    } adapter{&fn};
+    run(ctx, total, &Adapter::call, &adapter);
+  }
+};
+
+// 4096-byte binary header for MTMOE001 mapped MoE expert archives.
+struct MoeHeader {
+  char magic[8];
+  std::uint32_t version;
+  std::uint32_t numLayers;
+  std::uint32_t firstMoELayer;
+  std::uint32_t numExperts;
+  std::uint32_t topK;
+  std::uint32_t hiddenSize;
+  std::uint32_t moeInterSize;
+  std::uint32_t bits;
+  std::uint32_t blockSize;
+  float routeScale;
+  std::uint32_t flags;
+  std::uint8_t reserved[12];
+  std::uint64_t layerOffsets[504];
+};
+static_assert(sizeof(MoeHeader) == 4096, "MoeHeader must be exactly 4096 bytes");
+
+class MmapMoeArchive {
+ public:
+  MmapMoeArchive() = default;
+  ~MmapMoeArchive();
+  MmapMoeArchive(const MmapMoeArchive&) = delete;
+  MmapMoeArchive& operator=(const MmapMoeArchive&) = delete;
+
+  static std::shared_ptr<MmapMoeArchive> open(const std::string& path);
+
+  const MoeHeader& header() const noexcept { return header_; }
+  const std::uint8_t* base() const noexcept { return data_; }
+  std::size_t fileSize() const noexcept { return size_; }
+  std::size_t expertStride() const noexcept { return expert_stride_; }
+  std::size_t gateBytes() const noexcept { return gate_bytes_; }
+  std::size_t upBytes() const noexcept { return up_bytes_; }
+  std::size_t downBytes() const noexcept { return down_bytes_; }
+  std::size_t gateQBytes() const noexcept { return gate_q_bytes_; }
+  std::size_t upQBytes() const noexcept { return up_q_bytes_; }
+  std::size_t downQBytes() const noexcept { return down_q_bytes_; }
+
+  void adviseLayerDontNeed(std::size_t layer_idx) const noexcept;
+  void recordLayerAccess(std::size_t layer_idx, std::size_t mem_limit_mb) const;
+
+ private:
+  MoeHeader header_{};
+  const std::uint8_t* data_ = nullptr;
+  std::size_t size_ = 0;
+  std::size_t expert_stride_ = 0;
+  std::size_t gate_q_bytes_ = 0;
+  std::size_t gate_bytes_ = 0;
+  std::size_t up_q_bytes_ = 0;
+  std::size_t up_bytes_ = 0;
+  std::size_t down_q_bytes_ = 0;
+  std::size_t down_bytes_ = 0;
+  std::size_t layer_bytes_ = 0;
+
+#ifdef _WIN32
+  void* file_handle_ = nullptr;
+  void* map_handle_ = nullptr;
+#else
+  int fd_ = -1;
+#endif
+
+  mutable std::mutex lru_mutex_;
+  mutable std::vector<std::size_t> active_layers_;
+};
+
+class MmapMoeManager {
+ public:
+  static MmapMoeManager& instance();
+  std::shared_ptr<MmapMoeArchive> get(const std::string& path);
+
+ private:
+  MmapMoeManager() = default;
+  std::mutex mutex_;
+  std::unordered_map<std::string, std::weak_ptr<MmapMoeArchive>> cache_;
+};
+
+// Pure kernel entrypoints (also used directly by standalone C++ tests).
+void hunyuanRopeQkNorm(
+    const float* qkv,
+    const std::int64_t* pos_ids,
+    const float* cos_cache,
+    const float* sin_cache,
+    std::size_t max_pos,
+    const float* q_norm_weight,
+    const float* k_norm_weight,
+    std::size_t B,
+    std::size_t S,
+    std::size_t num_q_heads,
+    std::size_t num_kv_heads,
+    std::size_t head_dim,
+    float eps,
+    float* q_out,
+    float* k_out,
+    float* v_out,
+    const ParallelInvoker& par = {});
+
+void swiglu(
+    const float* gate_up,
+    std::size_t rows,
+    std::size_t inter,
+    float* out,
+    const ParallelInvoker& par = {});
+
+void shortlistLmHeadQ4(
+    const float* final_hidden,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    std::size_t B,
+    std::size_t S,
+    std::size_t H,
+    std::size_t V,
+    const std::int32_t* shortlist_ids,
+    std::size_t N_short,
+    const std::int32_t* penalized_ids,
+    std::size_t N_pen,
+    const std::int64_t* input_ids,
+    float repetition_penalty,
+    std::int64_t* next_tokens,
+    const ParallelInvoker& par = {});
+
+void mmapMoeForward(
+    const MmapMoeArchive& archive,
+    std::size_t layer_idx,
+    std::size_t top_k,
+    float route_scale,
+    const float* hidden,
+    std::size_t B,
+    std::size_t S,
+    const float* router_weight,
+    const float* expert_bias,
+    float* out,
+    std::size_t mem_limit_mb = 0,
+    const ParallelInvoker& par = {});
+
+}  // namespace mtran::hy_mt3::ops

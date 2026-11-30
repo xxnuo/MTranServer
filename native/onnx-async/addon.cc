@@ -6,6 +6,10 @@
 #include "../ssru/pcore_pool.h"
 #endif
 #endif
+#ifdef MTRAN_NATIVE_LLM
+#include "../hy-mt3/llm_ops.h"
+#include "../hy-mt3/llm_session.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -102,6 +106,10 @@ void fail(napi_env env, napi_deferred deferred, const char *message) noexcept {
 struct BatchTask;
 struct State;
 struct Job;
+#ifdef MTRAN_NATIVE_LLM
+struct LlmState;
+struct LlmJob;
+#endif
 struct Environment {
   napi_env env;
   napi_async_cleanup_hook_handle hook = nullptr;
@@ -110,6 +118,10 @@ struct Environment {
   bool cleanupInProgress = false;
   std::unordered_set<Job *> jobs;
   std::vector<std::weak_ptr<State>> states;
+#ifdef MTRAN_NATIVE_LLM
+  std::unordered_set<LlmJob *> llmJobs;
+  std::vector<std::weak_ptr<LlmState>> llmStates;
+#endif
 #ifdef MTRAN_NATIVE_SSRU
   napi_threadsafe_function tsfn = nullptr;
   bool tsfnRefd = false;
@@ -123,6 +135,38 @@ struct Environment {
   int32_t *control = nullptr;
 #endif
 };
+#ifdef MTRAN_NATIVE_LLM
+struct LlmState {
+  std::unique_ptr<mtran::hy_mt3::LlmSession> session;
+  bool closing = false;
+  size_t inflight = 0;
+  std::vector<napi_deferred> closers;
+  void release() noexcept {
+    if (session) {
+      session->close();
+      session.reset();
+    }
+  }
+  ~LlmState() noexcept { release(); }
+};
+struct LlmJob {
+  Environment *context = nullptr;
+  napi_deferred deferred = nullptr;
+  napi_async_work work = nullptr;
+  bool init = false;
+  bool accepted = false;
+  std::shared_ptr<LlmState> state;
+  std::basic_string<ORTCHAR_T> model, library;
+  mtran::hy_mt3::LlmSessionOptions options;
+  mtran::hy_mt3::LlmTranslateRequest req;
+  mtran::hy_mt3::LlmTranslateResult result;
+  char error[1024] = {};
+  void setError(const char *message) noexcept {
+    std::strncpy(error, message, sizeof(error) - 1);
+    error[sizeof(error) - 1] = '\0';
+  }
+};
+#endif
 #ifdef MTRAN_NATIVE_SSRU
 struct BatchTask {
   Environment *context = nullptr;
@@ -630,6 +674,10 @@ void waitAtExecute(Environment &context) noexcept {
 void finishTeardown(Environment *context) noexcept {
   if (!context->cleanupStarted || context->cleanupInProgress || !context->jobs.empty())
     return;
+#ifdef MTRAN_NATIVE_LLM
+  if (!context->llmJobs.empty())
+    return;
+#endif
 #ifdef MTRAN_NATIVE_SSRU
   if (context->tsfnFinalizePending || context->batchInflight != 0)
     return;
@@ -641,6 +689,15 @@ void finishTeardown(Environment *context) noexcept {
       state->release();
     }
   }
+#ifdef MTRAN_NATIVE_LLM
+  for (auto &weak : context->llmStates) {
+    if (auto state = weak.lock()) {
+      state->closing = true;
+      state->closers.clear();
+      state->release();
+    }
+  }
+#endif
   auto hook = context->hook;
   context->hook = nullptr;
   // Once removed, Node may finish destroying env; no more N-API calls follow.
@@ -663,6 +720,16 @@ void beginShutdown(Environment &context) noexcept {
   }
   for (auto *job : context.jobs)
     napi_cancel_async_work(context.env, job->work);
+#ifdef MTRAN_NATIVE_LLM
+  for (auto &weak : context.llmStates) {
+    if (auto state = weak.lock()) {
+      state->closing = true;
+      state->closers.clear();
+    }
+  }
+  for (auto *job : context.llmJobs)
+    napi_cancel_async_work(context.env, job->work);
+#endif
 #ifdef MTRAN_NATIVE_SSRU
   {
     std::lock_guard lock(context.completedMutex);
@@ -1262,6 +1329,437 @@ napi_value configureTest(napi_env env, napi_callback_info info) noexcept {
   return nullptr;
 }
 #endif
+#ifdef MTRAN_NATIVE_LLM
+struct LlmHolder {
+  napi_env owner;
+  std::shared_ptr<LlmState> state;
+};
+std::mutex llmHoldersMutex;
+std::unordered_set<LlmHolder *> llmHolders;
+
+std::shared_ptr<LlmState> getLlmState(napi_env env, napi_value value) {
+  void *pointer = nullptr;
+  checkNapi(napi_get_value_external(env, value, &pointer));
+  std::lock_guard lock(llmHoldersMutex);
+  auto *holder = static_cast<LlmHolder *>(pointer);
+  if (!llmHolders.contains(holder) || holder->owner != env)
+    throw std::runtime_error("Invalid LLM session handle or owner environment");
+  return holder->state;
+}
+
+void finalizeLlmHolder(napi_env, void *pointer, void *) noexcept {
+  auto *holder = static_cast<LlmHolder *>(pointer);
+  try {
+    std::lock_guard lock(llmHoldersMutex);
+    llmHolders.erase(holder);
+  } catch (...) {
+  }
+  holder->state->closing = true;
+  delete holder;
+}
+
+void finishLlmClose(Environment &context, LlmState &state) noexcept {
+  if (!state.closing || state.inflight)
+    return;
+  state.release();
+  if (!context.shuttingDown) {
+    for (auto deferred : state.closers) {
+      napi_value value = nullptr;
+      const auto status = napi_get_undefined(context.env, &value);
+      if (status == napi_ok)
+        reportStatus(context.env, napi_resolve_deferred(context.env, deferred, value),
+                     "Cannot resolve LLM close promise");
+      else
+        reportStatus(context.env, status, "Cannot complete LLM close");
+    }
+  }
+  state.closers.clear();
+}
+
+bool getOptionalProp(napi_env env, napi_value obj, const char *name, napi_value *out) {
+  bool has = false;
+  checkNapi(napi_has_named_property(env, obj, name, &has));
+  if (!has) return false;
+  napi_value val = nullptr;
+  checkNapi(napi_get_named_property(env, obj, name, &val));
+  napi_valuetype vt = napi_undefined;
+  checkNapi(napi_typeof(env, val, &vt));
+  if (vt == napi_undefined || vt == napi_null) return false;
+  *out = val;
+  return true;
+}
+
+int64_t readInt64Scalar(napi_env env, napi_value val, const char *label) {
+  napi_valuetype vt = napi_undefined;
+  checkNapi(napi_typeof(env, val, &vt));
+  if (vt == napi_bigint) {
+    int64_t out = 0;
+    bool lossless = false;
+    checkNapi(napi_get_value_bigint_int64(env, val, &out, &lossless));
+    if (!lossless) throw std::runtime_error(std::string(label) + " must fit in int64");
+    return out;
+  }
+  if (vt == napi_number) {
+    double d = 0.0;
+    checkNapi(napi_get_value_double(env, val, &d));
+    if (!std::isfinite(d) || std::floor(d) != d)
+      throw std::runtime_error(std::string(label) + " must be an integer");
+    return static_cast<int64_t>(d);
+  }
+  throw std::runtime_error(std::string(label) + " must be a number or bigint");
+}
+
+template <typename T>
+std::vector<T> readTokenVector(napi_env env, napi_value val, const char *label) {
+  bool is_ta = false;
+  checkNapi(napi_is_typedarray(env, val, &is_ta));
+  if (is_ta) {
+    napi_typedarray_type type;
+    size_t length = 0, offset = 0;
+    void *pointer = nullptr;
+    napi_value buffer = nullptr;
+    checkNapi(napi_get_typedarray_info(env, val, &type, &length, &pointer, &buffer, &offset));
+    if (length > 1000000) throw std::runtime_error(std::string(label) + " exceeds max length");
+    std::vector<T> out(length);
+    if (length == 0) return out;
+    if (!pointer) throw std::runtime_error(std::string(label) + " has null buffer");
+    if (type == napi_int32_array) {
+      const auto *src = static_cast<const int32_t *>(pointer);
+      for (size_t i = 0; i < length; ++i) {
+        if (src[i] < 0) throw std::runtime_error(std::string(label) + " contains negative token ID");
+        out[i] = static_cast<T>(src[i]);
+      }
+      return out;
+    }
+    if (type == napi_bigint64_array) {
+      const auto *src = static_cast<const int64_t *>(pointer);
+      for (size_t i = 0; i < length; ++i) {
+        if (src[i] < 0) throw std::runtime_error(std::string(label) + " contains negative token ID");
+        out[i] = static_cast<T>(src[i]);
+      }
+      return out;
+    }
+    throw std::runtime_error(std::string(label) + " must be Int32Array or BigInt64Array");
+  }
+  bool is_arr = false;
+  checkNapi(napi_is_array(env, val, &is_arr));
+  if (!is_arr) throw std::runtime_error(std::string(label) + " must be TypedArray or Array");
+  uint32_t length = 0;
+  checkNapi(napi_get_array_length(env, val, &length));
+  if (length > 1000000) throw std::runtime_error(std::string(label) + " exceeds max length");
+  std::vector<T> out(length);
+  for (uint32_t i = 0; i < length; ++i) {
+    napi_value el = nullptr;
+    checkNapi(napi_get_element(env, val, i, &el));
+    const int64_t v = readInt64Scalar(env, el, label);
+    if (v < 0) throw std::runtime_error(std::string(label) + " contains negative token ID");
+    out[i] = static_cast<T>(v);
+  }
+  return out;
+}
+
+bool buildInt32TypedArray(Environment &context, const std::vector<int32_t> &tokens, napi_value *out) {
+  napi_value buffer = nullptr;
+  void *pointer = nullptr;
+  if (!completionStatus(context,
+                        napi_create_arraybuffer(context.env, tokens.size() * sizeof(int32_t),
+                                                &pointer, &buffer)))
+    return false;
+  if (!tokens.empty())
+    std::memcpy(pointer, tokens.data(), tokens.size() * sizeof(int32_t));
+  checkNapi(napi_create_typedarray(context.env, napi_int32_array, tokens.size(), buffer, 0, out));
+  return true;
+}
+
+bool buildLlmResultObject(Environment &context, const mtran::hy_mt3::LlmTranslateResult &res, napi_value *out) {
+  napi_env env = context.env;
+  napi_value obj = nullptr;
+  if (!completionStatus(context, napi_create_object(env, &obj))) return false;
+  napi_value tokens_val = nullptr;
+  if (!buildInt32TypedArray(context, res.tokens, &tokens_val)) return false;
+  checkNapi(napi_set_named_property(env, obj, "tokens", tokens_val));
+
+  napi_value stats = nullptr;
+  checkNapi(napi_create_object(env, &stats));
+  auto setBool = [&](const char *k, bool v) {
+    napi_value b = nullptr;
+    checkNapi(napi_get_boolean(env, v, &b));
+    checkNapi(napi_set_named_property(env, stats, k, b));
+  };
+  auto setNum = [&](const char *k, double v) {
+    napi_value n = nullptr;
+    checkNapi(napi_create_double(env, v, &n));
+    checkNapi(napi_set_named_property(env, stats, k, n));
+  };
+  setBool("prefixHit", res.stats.prefixHit);
+  setNum("forwardCalls", static_cast<double>(res.stats.forwardCalls));
+  setNum("promptTokens", static_cast<double>(res.stats.promptTokens));
+  setNum("generatedTokens", static_cast<double>(res.stats.generatedTokens));
+  setNum("acceptedDraftTokens", static_cast<double>(res.stats.acceptedDraftTokens));
+  setNum("speculativeSteps", static_cast<double>(res.stats.speculativeSteps));
+  setNum("ttftMs", res.stats.ttftMs);
+  setNum("totalMs", res.stats.totalMs);
+  checkNapi(napi_set_named_property(env, obj, "stats", stats));
+  *out = obj;
+  return true;
+}
+
+void executeLlmWork(napi_env, void *data) noexcept {
+  auto &job = *static_cast<LlmJob *>(data);
+  auto &s = *job.state;
+  try {
+    if (job.init) {
+      s.session = std::make_unique<mtran::hy_mt3::LlmSession>();
+      s.session->init(job.model, job.library, job.options);
+    } else {
+      if (!s.session) throw std::runtime_error("LLM session is closed");
+      job.result = s.session->translate(job.req);
+    }
+  } catch (const std::exception &ex) {
+    job.setError(ex.what());
+  } catch (...) {
+    job.setError("Unknown native LLM execution failure");
+  }
+}
+
+void completeLlmWork(napi_env env, napi_status status, void *data) noexcept {
+  std::unique_ptr<LlmJob> job(static_cast<LlmJob *>(data));
+  auto *context = job->context;
+  context->llmJobs.erase(job.get());
+  auto &state = *job->state;
+  try {
+    if (status == napi_cancelled)
+      beginShutdown(*context);
+    if (!context->shuttingDown && env) {
+      if (status != napi_ok && !job->error[0])
+        job->setError("LLM async work cancelled");
+      if (job->error[0])
+        fail(env, job->deferred, job->error);
+      else if (job->init) {
+        auto holder = std::make_unique<LlmHolder>();
+        holder->owner = env;
+        holder->state = job->state;
+        napi_value value = nullptr;
+        {
+          std::lock_guard lock(llmHoldersMutex);
+          llmHolders.insert(holder.get());
+        }
+        auto result = napi_create_external(env, holder.get(), finalizeLlmHolder, nullptr, &value);
+        if (result != napi_ok) {
+          std::lock_guard lock(llmHoldersMutex);
+          llmHolders.erase(holder.get());
+        }
+        if (completionStatus(*context, result)) {
+          holder.release();
+          completionStatus(*context, napi_resolve_deferred(env, job->deferred, value));
+        }
+      } else {
+        napi_value value = nullptr;
+        if (buildLlmResultObject(*context, job->result, &value))
+          completionStatus(*context, napi_resolve_deferred(env, job->deferred, value));
+      }
+    }
+  } catch (const std::exception &error) {
+    if (!context->shuttingDown && env)
+      fail(env, job->deferred, error.what());
+  } catch (...) {
+    if (!context->shuttingDown && env)
+      fail(env, job->deferred, "Unknown LLM completion failure");
+  }
+  if (job->accepted) {
+    state.inflight--;
+    finishLlmClose(*context, state);
+  }
+  napi_delete_async_work(context->env, job->work);
+  job->work = nullptr;
+  job.reset();
+  finishTeardown(context);
+}
+
+void queueLlmWork(std::unique_ptr<LlmJob> &job) {
+  auto &context = *job->context;
+  napi_value name = nullptr;
+  checkNapi(napi_create_string_utf8(context.env, job->init ? "ort:llm_init" : "ort:llm_translate",
+                                    NAPI_AUTO_LENGTH, &name));
+  checkNapi(napi_create_async_work(context.env, nullptr, name, executeLlmWork, completeLlmWork,
+                                    job.get(), &job->work));
+  try {
+    context.llmJobs.insert(job.get());
+    checkNapi(napi_queue_async_work(context.env, job->work));
+  } catch (...) {
+    context.llmJobs.erase(job.get());
+    napi_delete_async_work(context.env, job->work);
+    job->work = nullptr;
+    throw;
+  }
+  job.release();
+}
+
+enum class LlmOp { Init, Translate, Close };
+napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
+  napi_deferred deferred = nullptr;
+  napi_value promise = nullptr;
+  Environment *context = nullptr;
+  std::shared_ptr<LlmState> state;
+  bool accepted = false;
+  try {
+    size_t count = 3;
+    napi_value args[3] = {};
+    void *data = nullptr;
+    checkNapi(napi_get_cb_info(env, info, &count, args, nullptr, &data));
+    context = static_cast<Environment *>(data);
+    if (context->shuttingDown)
+      return nullptr;
+    napi_deferred created = nullptr;
+    napi_value value = nullptr;
+    checkNapi(napi_create_promise(env, &created, &value));
+    deferred = created;
+    promise = value;
+
+    if (op == LlmOp::Close) {
+      if (count != 1) throw std::runtime_error("llmClose(handle)");
+      state = getLlmState(env, args[0]);
+      state->closers.push_back(deferred);
+      state->closing = true;
+      finishLlmClose(*context, *state);
+    } else if (op == LlmOp::Init) {
+      if (count != 2 && count != 3)
+        throw std::runtime_error("llmInit(modelPath, ortLibraryPath, options?)");
+      auto job = std::make_unique<LlmJob>();
+      job->context = context;
+      job->deferred = deferred;
+      job->init = true;
+      job->state = std::make_shared<LlmState>();
+      job->model = readPath(env, args[0]);
+      job->library = readPath(env, args[1]);
+      if (count == 3) {
+        napi_valuetype vt = napi_undefined;
+        checkNapi(napi_typeof(env, args[2], &vt));
+        if (vt != napi_undefined && vt != napi_null) {
+          if (vt != napi_object) throw std::runtime_error("llmInit options must be an object");
+          napi_value prop = nullptr;
+          if (getOptionalProp(env, args[2], "numLayers", &prop))
+            job->options.numLayers = static_cast<int>(readInt64Scalar(env, prop, "numLayers"));
+          if (getOptionalProp(env, args[2], "numKvHeads", &prop))
+            job->options.numKvHeads = static_cast<int>(readInt64Scalar(env, prop, "numKvHeads"));
+          if (getOptionalProp(env, args[2], "headDim", &prop))
+            job->options.headDim = static_cast<int>(readInt64Scalar(env, prop, "headDim"));
+          if (getOptionalProp(env, args[2], "maxSeqLen", &prop)) {
+            const int64_t v = readInt64Scalar(env, prop, "maxSeqLen");
+            if (v <= 0) throw std::runtime_error("maxSeqLen must be > 0");
+            job->options.maxSeqLen = static_cast<int>(v);
+          }
+          if (getOptionalProp(env, args[2], "intraOpThreads", &prop)) {
+            const int64_t v = readInt64Scalar(env, prop, "intraOpThreads");
+            if (v < 0) throw std::runtime_error("intraOpThreads must be >= 0");
+            job->options.intraOpThreads = static_cast<int>(v);
+          }
+          if (getOptionalProp(env, args[2], "interOpThreads", &prop)) {
+            const int64_t v = readInt64Scalar(env, prop, "interOpThreads");
+            if (v < 0) throw std::runtime_error("interOpThreads must be >= 0");
+            job->options.interOpThreads = static_cast<int>(v);
+          }
+          if (getOptionalProp(env, args[2], "useLutGemm", &prop)) {
+            bool b = true;
+            checkNapi(napi_get_value_bool(env, prop, &b));
+            job->options.useLutGemm = b;
+          }
+          if (getOptionalProp(env, args[2], "prefixCacheCapacity", &prop)) {
+            const int64_t v = readInt64Scalar(env, prop, "prefixCacheCapacity");
+            if (v < 0) throw std::runtime_error("prefixCacheCapacity must be >= 0");
+            job->options.prefixCacheCapacity = static_cast<size_t>(v);
+          }
+          if (getOptionalProp(env, args[2], "memLimitMb", &prop)) {
+            const int64_t v = readInt64Scalar(env, prop, "memLimitMb");
+            if (v < 0) throw std::runtime_error("memLimitMb must be >= 0");
+            job->options.memLimitMb = static_cast<size_t>(v);
+          }
+        }
+      }
+      std::erase_if(context->llmStates, [](const auto &p) { return p.expired(); });
+      context->llmStates.emplace_back(job->state);
+      queueLlmWork(job);
+    } else {
+      if (count != 2) throw std::runtime_error("llmTranslate(handle, request)");
+      state = getLlmState(env, args[0]);
+      if (state->closing) throw std::runtime_error("LLM session is closing or closed");
+      napi_valuetype vt = napi_undefined;
+      checkNapi(napi_typeof(env, args[1], &vt));
+      if (vt != napi_object) throw std::runtime_error("llmTranslate request must be an object");
+
+      auto job = std::make_unique<LlmJob>();
+      job->context = context;
+      job->deferred = deferred;
+      job->state = state;
+
+      napi_value prop = nullptr;
+      if (getOptionalProp(env, args[1], "prefixIds", &prop))
+        job->req.prefixIds = readTokenVector<int64_t>(env, prop, "prefixIds");
+      if (getOptionalProp(env, args[1], "suffixIds", &prop))
+        job->req.suffixIds = readTokenVector<int64_t>(env, prop, "suffixIds");
+      if (job->req.prefixIds.empty() && job->req.suffixIds.empty())
+        throw std::runtime_error("llmTranslate requires non-empty prefixIds or suffixIds");
+      if (getOptionalProp(env, args[1], "shortlistIds", &prop))
+        job->req.shortlistIds = readTokenVector<int32_t>(env, prop, "shortlistIds");
+      if (getOptionalProp(env, args[1], "penalizedIds", &prop))
+        job->req.penalizedIds = readTokenVector<int32_t>(env, prop, "penalizedIds");
+      if (!getOptionalProp(env, args[1], "eosTokenId", &prop))
+        throw std::runtime_error("llmTranslate requires eosTokenId");
+      job->req.eosTokenId = readInt64Scalar(env, prop, "eosTokenId");
+      if (job->req.eosTokenId < 0) throw std::runtime_error("eosTokenId must be >= 0");
+      if (getOptionalProp(env, args[1], "stopTokenIds", &prop))
+        job->req.stopTokenIds = readTokenVector<int64_t>(env, prop, "stopTokenIds");
+      if (getOptionalProp(env, args[1], "maxNewTokens", &prop)) {
+        const int64_t v = readInt64Scalar(env, prop, "maxNewTokens");
+        if (v < 0) throw std::runtime_error("maxNewTokens must be >= 0");
+        job->req.maxNewTokens = static_cast<size_t>(v);
+      }
+      if (getOptionalProp(env, args[1], "draftIds", &prop))
+        job->req.draftIds = readTokenVector<int64_t>(env, prop, "draftIds");
+      if (getOptionalProp(env, args[1], "ngramSpeculative", &prop)) {
+        bool b = true;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->req.ngramSpeculative = b;
+      }
+      if (getOptionalProp(env, args[1], "specDraftLen", &prop)) {
+        const int64_t v = readInt64Scalar(env, prop, "specDraftLen");
+        if (v < 0) throw std::runtime_error("specDraftLen must be >= 0");
+        job->req.specDraftLen = static_cast<size_t>(v);
+      }
+
+      state->inflight++;
+      accepted = true;
+      job->accepted = true;
+      queueLlmWork(job);
+    }
+  } catch (const std::exception &error) {
+    if (accepted) {
+      state->inflight--;
+      finishLlmClose(*context, *state);
+    }
+    if (!context || !context->shuttingDown)
+      fail(env, deferred, error.what());
+  } catch (...) {
+    if (accepted) {
+      state->inflight--;
+      finishLlmClose(*context, *state);
+    }
+    if (!context || !context->shuttingDown)
+      fail(env, deferred, "Unknown native LLM callback failure");
+  }
+  return promise;
+}
+
+napi_value llmInit(napi_env env, napi_callback_info info) noexcept {
+  return invokeLlm(env, info, LlmOp::Init);
+}
+napi_value llmTranslate(napi_env env, napi_callback_info info) noexcept {
+  return invokeLlm(env, info, LlmOp::Translate);
+}
+napi_value llmClose(napi_env env, napi_callback_info info) noexcept {
+  return invokeLlm(env, info, LlmOp::Close);
+}
+#endif
 napi_value registerModule(napi_env env, napi_value exports) noexcept {
   try {
     auto context = std::make_unique<Environment>();
@@ -1273,6 +1771,11 @@ napi_value registerModule(napi_env env, napi_value exports) noexcept {
         {"run", nullptr, run, nullptr, nullptr, nullptr, napi_default, owned},
         {"runBatch", nullptr, runBatch, nullptr, nullptr, nullptr, napi_default, owned},
         {"close", nullptr, close, nullptr, nullptr, nullptr, napi_default, owned},
+#ifdef MTRAN_NATIVE_LLM
+        {"llmInit", nullptr, llmInit, nullptr, nullptr, nullptr, napi_default, owned},
+        {"llmTranslate", nullptr, llmTranslate, nullptr, nullptr, nullptr, napi_default, owned},
+        {"llmClose", nullptr, llmClose, nullptr, nullptr, nullptr, napi_default, owned},
+#endif
 #ifdef ONNX_ASYNC_TEST
         {"_testConfigure", nullptr, configureTest, nullptr, nullptr, nullptr, napi_default, owned},
 #endif
@@ -1285,6 +1788,14 @@ napi_value registerModule(napi_env env, napi_value exports) noexcept {
     napi_value backend = nullptr;
     checkNapi(napi_create_string_utf8(env, ssruBackend(), NAPI_AUTO_LENGTH, &backend));
     checkNapi(napi_set_named_property(env, exports, "ssruBackend", backend));
+#endif
+#ifdef MTRAN_NATIVE_LLM
+    napi_value llmVersion = nullptr;
+    checkNapi(napi_create_uint32(env, 1, &llmVersion));
+    checkNapi(napi_set_named_property(env, exports, "llmVersion", llmVersion));
+    napi_value llmBackendVal = nullptr;
+    checkNapi(napi_create_string_utf8(env, llmBackend(), NAPI_AUTO_LENGTH, &llmBackendVal));
+    checkNapi(napi_set_named_property(env, exports, "llmBackend", llmBackendVal));
 #endif
     return exports;
   } catch (const std::exception &error) {

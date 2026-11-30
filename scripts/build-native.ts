@@ -112,6 +112,56 @@ export function buildNative(): string | null {
       if (result.status === 0) packed.push(windows ? '/DMTRAN_SSRU_PACKED' : '-DMTRAN_SSRU_PACKED', object, ...vnni, ...avx512);
       else console.warn(`[native] Packed compilation unavailable; retaining InvokeOp: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
     }
+    const llm: string[] = [];
+    {
+      const llmAvx2: string[] = [];
+      const llmVnni: string[] = [];
+      const hyMt3Dir = path.join(root, 'native/hy-mt3');
+      if (arch === 'x64') {
+        {
+          const object = path.join(buildDirectory, windows ? 'llm-ops-avx2.obj' : 'llm-ops-avx2.o');
+          const source = path.join(hyMt3Dir, 'llm_ops_avx2.cc');
+          const result = spawnSync(compiler, windows ? [
+            '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
+            '/DMTRAN_LLM_HAVE_AVX2',
+            ...target,
+            ...(/clang-cl(?:\.exe)?$/i.test(compiler) ? ['/clang:-mavx2', '/clang:-mfma'] : ['/arch:AVX2']),
+            '/c', source, `/Fo${object}`,
+          ] : [
+            '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
+            '-DMTRAN_LLM_HAVE_AVX2', ...target, '-mavx2', '-mfma', '-c', source, '-o', object,
+          ], { encoding: 'utf8', env });
+          if (result.status === 0) llmAvx2.push(object);
+          else console.warn(`[native] LLM AVX2 compilation unavailable; retaining scalar/NEON: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
+        }
+        if (!windows || /clang-cl(?:\.exe)?$/i.test(compiler)) {
+          const object = path.join(buildDirectory, windows ? 'llm-ops-vnni.obj' : 'llm-ops-vnni.o');
+          const source = path.join(hyMt3Dir, 'llm_ops_vnni.cc');
+          const result = spawnSync(compiler, windows ? [
+            '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
+            '/DMTRAN_LLM_HAVE_VNNI',
+            ...target, '/clang:-mavx2', '/clang:-mavxvnni', '/clang:-mfma', '/c', source, `/Fo${object}`,
+          ] : [
+            '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
+            '-DMTRAN_LLM_HAVE_VNNI', ...target, '-mavx2', '-mavxvnni', '-mfma', '-c', source, '-o', object,
+          ], { encoding: 'utf8', env });
+          if (result.status === 0) llmVnni.push(object);
+          else console.warn(`[native] LLM VNNI compilation unavailable; retaining AVX2/scalar: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
+        }
+      }
+      const llmDefines = [
+        windows ? '/DMTRAN_NATIVE_LLM' : '-DMTRAN_NATIVE_LLM',
+        ...(llmAvx2.length ? [windows ? '/DMTRAN_LLM_HAVE_AVX2' : '-DMTRAN_LLM_HAVE_AVX2'] : []),
+        ...(llmVnni.length ? [windows ? '/DMTRAN_LLM_HAVE_VNNI' : '-DMTRAN_LLM_HAVE_VNNI'] : []),
+      ];
+      llm.push(
+        ...llmDefines,
+        path.join(hyMt3Dir, 'llm_ops.cc'),
+        path.join(hyMt3Dir, 'llm_session.cc'),
+        ...llmAvx2,
+        ...llmVnni,
+      );
+    }
     const sources = [
       path.join(native, 'addon.cc'),
       path.join(native, 'ssru_op.cc'),
@@ -124,14 +174,14 @@ export function buildNative(): string | null {
       '/nologo', '/std:c++20', '/O2', '/W4', '/EHsc', '/MD', '/LD', '/utf-8', '/fp:precise',
       '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', '/DBUILDING_NODE_EXTENSION', '/DMTRAN_NATIVE_SSRU',
       '/I', include, '/I', native,
-      ...target, ...sources, ...packed, `/Fo${buildDirectory}${path.sep}`,
+      ...target, ...sources, ...packed, ...llm, `/Fo${buildDirectory}${path.sep}`,
       '/link', `/OUT:${temporary}`, `/IMPLIB:${path.join(buildDirectory, 'addon.lib')}`,
       `/MACHINE:${arch === 'arm64' ? 'ARM64' : 'X64'}`, nodeLibrary!, 'delayimp.lib', '/DELAYLOAD:node.exe',
     ] : [
       '-std=c++20', '-O3', '-Wall', '-Wextra', '-shared', '-fPIC', '-pthread', '-ffp-contract=off',
       ...target,
       '-I', include, '-I', native, '-DMTRAN_NATIVE_SSRU', ...sources,
-      ...packed,
+      ...packed, ...llm,
       ...(process.platform === 'darwin' ? ['-undefined', 'dynamic_lookup'] : ['-ldl']),
       '-o', temporary,
     ], { encoding: 'utf8', env });

@@ -1,0 +1,155 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "../onnx-async/onnxruntime_c_api.h"
+
+namespace mtran::hy_mt3 {
+
+struct LlmSessionOptions {
+  int numLayers = 0;               // 0 = auto-detect from past_key_* inputs
+  int numKvHeads = 0;              // 0 = auto-detect from past_key_0 shape (fallback 4)
+  int headDim = 0;                 // 0 = auto-detect from past_key_0 shape (fallback 128)
+  int maxSeqLen = 2048;            // initial KV cache length (auto-grows when symbolic)
+  int intraOpThreads = 0;          // 0 = auto heuristic
+  int interOpThreads = 1;
+  bool useLutGemm = true;          // mlas.use_lut_gemm = "1" when true
+  std::size_t prefixCacheCapacity = 16;
+  std::size_t memLimitMb = 0;
+};
+
+struct LlmTranslateRequest {
+  std::vector<std::int64_t> prefixIds;
+  std::vector<std::int64_t> suffixIds;
+  std::vector<std::int32_t> shortlistIds;
+  std::vector<std::int32_t> penalizedIds;
+  std::int64_t eosTokenId = 0;
+  std::vector<std::int64_t> stopTokenIds;
+  std::size_t maxNewTokens = 1024;
+  std::vector<std::int64_t> draftIds;
+  bool ngramSpeculative = true;
+  std::size_t specDraftLen = 4;
+};
+
+struct LlmTranslateStats {
+  bool prefixHit = false;
+  std::size_t forwardCalls = 0;
+  std::size_t promptTokens = 0;
+  std::size_t generatedTokens = 0;
+  std::size_t acceptedDraftTokens = 0;
+  std::size_t speculativeSteps = 0;
+  double ttftMs = 0.0;
+  double totalMs = 0.0;
+};
+
+struct LlmTranslateResult {
+  std::vector<std::int32_t> tokens;
+  LlmTranslateStats stats;
+};
+
+class LlmSession {
+ public:
+  LlmSession() = default;
+  ~LlmSession() noexcept;
+  LlmSession(const LlmSession&) = delete;
+  LlmSession& operator=(const LlmSession&) = delete;
+
+  void init(
+      const std::basic_string<ORTCHAR_T>& modelPath,
+      const std::basic_string<ORTCHAR_T>& ortLibraryPath,
+      const LlmSessionOptions& options = {});
+
+  LlmTranslateResult translate(const LlmTranslateRequest& req);
+  void close() noexcept;
+
+  std::size_t numLayers() const noexcept { return num_layers_; }
+  std::size_t numKvHeads() const noexcept { return num_kv_heads_; }
+  std::size_t headDim() const noexcept { return head_dim_; }
+  std::size_t kvCapacity() const noexcept { return kv_capacity_; }
+  int intraOpThreads() const noexcept { return intra_op_threads_; }
+
+ private:
+  struct PrefixEntry {
+    std::uint64_t hash = 0;
+    std::vector<std::int64_t> prefixIds;
+    std::size_t numLayers = 0;
+    std::size_t numKvHeads = 0;
+    std::size_t headDim = 0;
+    // Per layer: [numKvHeads, prefixLen, headDim] packed contiguously per head.
+    std::vector<std::vector<float>> keys;
+    std::vector<std::vector<float>> values;
+  };
+
+  void check(OrtStatus* status);
+  void closeLocked() noexcept;
+  void ensureKvCapacity(std::size_t needed_seq_len);
+  void bindStaticKv();
+  void runStep(
+      const std::int64_t* input_ids,
+      const std::int64_t* pos_ids,
+      std::size_t S,
+      std::int32_t total_seqlen,
+      const std::int32_t* shortlist_ids,
+      std::size_t N_short,
+      const std::int32_t* penalized_ids,
+      std::size_t N_pen,
+      std::int64_t* out_next_tokens);
+
+  const PrefixEntry* lookupPrefix(const std::vector<std::int64_t>& prefixIds, std::uint64_t hash);
+  void insertPrefix(PrefixEntry&& entry);
+  void restorePrefixToKv(const PrefixEntry& entry);
+  PrefixEntry capturePrefixFromKv(const std::vector<std::int64_t>& prefixIds, std::uint64_t hash) const;
+
+#ifdef _WIN32
+  void* lib_ = nullptr;
+#else
+  void* lib_ = nullptr;
+#endif
+  const OrtApi* api_ = nullptr;
+  OrtEnv* env_ = nullptr;
+  OrtCustomOpDomain* domain_ = nullptr;
+  OrtSession* session_ = nullptr;
+  OrtIoBinding* io_binding_ = nullptr;
+  OrtMemoryInfo* memory_ = nullptr;
+
+  std::size_t num_layers_ = 0;
+  std::size_t num_kv_heads_ = 4;
+  std::size_t head_dim_ = 128;
+  std::size_t kv_capacity_ = 2048;
+  bool kv_dynamic_seq_ = true;
+  int intra_op_threads_ = 1;
+
+  bool has_input_ids_ = false;
+  bool has_pos_ids_ = false;
+  bool has_seqlens_k_ = false;
+  bool has_total_seqlen_ = false;
+  bool has_shortlist_ids_ = false;
+  bool has_penalized_ids_ = false;
+  bool has_next_tokens_ = false;
+
+  std::vector<std::string> past_key_names_;
+  std::vector<std::string> past_value_names_;
+  std::vector<std::string> present_key_names_;
+  std::vector<std::string> present_value_names_;
+
+  std::vector<std::vector<float>> key_caches_;
+  std::vector<std::vector<float>> value_caches_;
+  std::vector<OrtValue*> key_vals_;
+  std::vector<OrtValue*> value_vals_;
+
+  std::vector<std::int64_t> next_tokens_buf_;
+
+  std::size_t prefix_cache_capacity_ = 16;
+  std::list<PrefixEntry> prefix_lru_;
+
+  std::mutex exec_mutex_;
+};
+
+}  // namespace mtran::hy_mt3
