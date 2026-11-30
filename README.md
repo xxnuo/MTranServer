@@ -107,7 +107,7 @@ GPU 配置会按实测选择后端，并保留 CPU 回退。
 | `/imme` | POST | [沉浸式翻译](https://immersivetranslate.com/) | `http://localhost:8989/imme` |
 | `/kiss` | POST | [简约翻译](https://github.com/fishjar/kiss-translator) | `http://localhost:8989/kiss` |
 | `/deepl` | POST | 支持 DeepL API v2 的客户端 | `http://localhost:8989/deepl` |
-| `/deeplx` | POST | 支持 DeepLX 的客户端 | `http://localhost:8989/deeplx` |
+| `/deeplx` | POST | 支持 DeepLX 的客户端 | `http://localhost:8989/deeplx`（也支持 `/deeplx/translate`、`/{token}/translate`、`/deeplx/{token}/translate`） |
 | `/hcfy` | POST | [划词翻译](https://github.com/Selection-Translator/crx-selection-translate) | `http://localhost:8989/hcfy` |
 | `/google/language/translate/v2` | POST | 支持 Google Translate API v2 的客户端 | `http://localhost:8989/google/language/translate/v2` |
 | `/google/translate_a/single` | GET | 支持 Google 网页翻译的客户端 | `http://localhost:8989/google/translate_a/single` |
@@ -119,7 +119,8 @@ GPU 配置会按实测选择后端，并保留 CPU 回退。
 | 沉浸式翻译 | URL 改为 `http://localhost:8989/imme?token=你的令牌` |
 | 简约翻译 | URL 仍是 `/kiss`，`KEY` 填令牌 |
 | DeepL | `DeepL-Auth-Key` 或 `Bearer` |
-| DeepLX、划词翻译 | URL 的 `token` 参数，或 `Bearer` |
+| DeepLX | 路径 `/{token}/translate`、`/deeplx/{token}/translate`，或 URL 的 `token` 参数 / `Bearer` |
+| 划词翻译 | URL 的 `token` 参数，或 `Bearer` |
 | Google Translate API | `key` 参数，或 `Bearer` |
 
 ### 其他项目

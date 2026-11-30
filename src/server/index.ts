@@ -9,6 +9,7 @@ import { cleanupAllEngines, getEngineRuntimes, warmupEngines } from '@/services/
 import { cleanupLegacyBin } from '@/assets/index.js';
 import { requestId, errorHandler, cors, requestLogger } from '@/middleware/index.js';
 import { RegisterRoutes } from '@/generated/routes.js';
+import { handleDeeplxTranslate } from '@/controllers/plugins/deeplx.controller.js';
 import swaggerDocument from '@/generated/swagger.json';
 import { uiStatic } from '@/middleware/ui.js';
 import { swaggerStatic } from '@/middleware/swagger.js';
@@ -291,6 +292,24 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
   });
 
   RegisterRoutes(app);
+
+  const handleDeeplxRoute = (withPathToken: boolean) => async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rawToken = withPathToken ? req.params.token : undefined;
+      const pathToken = Array.isArray(rawToken) ? rawToken[0] : rawToken;
+      const authorization = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+      const q = req.query as Record<string, unknown>;
+      const tokenQuery = typeof q.token === 'string' ? q.token : undefined;
+      const result = await handleDeeplxTranslate(req.body, { pathToken, authorization, tokenQuery });
+      res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  app.post('/deeplx/translate', handleDeeplxRoute(false));
+  app.post('/deeplx/:token/translate', handleDeeplxRoute(true));
+  app.post('/:token/translate', handleDeeplxRoute(true));
 
   app.use('/ui', (req: Request, res: Response, next: NextFunction) => {
     if (req.originalUrl === '/ui') {
