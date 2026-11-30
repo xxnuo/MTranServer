@@ -580,6 +580,15 @@ std::vector<int64_t> readTokens(napi_env env, napi_value value) {
       throw std::runtime_error("Negative token ID");
   return result;
 }
+std::vector<int64_t> readCandidates(napi_env env, napi_value value, size_t inputCount) {
+  if (inputCount == 3)
+    return readTokens(env, value);
+  napi_valuetype type;
+  checkNapi(napi_typeof(env, value, &type));
+  if (type != napi_null)
+    throw std::runtime_error("Standard graph requires null candidates");
+  return {};
+}
 struct Job {
   Environment *context = nullptr;
   napi_deferred deferred = nullptr;
@@ -708,6 +717,19 @@ bool buildBigInt64TypedArray(Environment &context, const std::vector<int64_t> &t
   checkNapi(napi_create_typedarray(context.env, napi_bigint64_array, tokens.size(), buffer, 0, out));
   return true;
 }
+void resolveBigInt64Batch(Environment &context, napi_deferred deferred,
+                          const std::vector<std::vector<int64_t>> &outputs) {
+  napi_value arr = nullptr;
+  if (!completionStatus(context, napi_create_array_with_length(context.env, outputs.size(), &arr)))
+    return;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    napi_value item = nullptr;
+    if (!buildBigInt64TypedArray(context, outputs[i], &item))
+      return;
+    checkNapi(napi_set_element(context.env, arr, static_cast<uint32_t>(i), item));
+  }
+  completionStatus(context, napi_resolve_deferred(context.env, deferred, arr));
+}
 #ifdef MTRAN_NATIVE_SSRU
 void tsfnFinalize(napi_env, void *finalize_data, void *) noexcept {
   auto *context = static_cast<Environment *>(finalize_data);
@@ -732,20 +754,7 @@ void flushCompletedBatch(napi_env env, napi_value, void *ctx, void *) noexcept {
           if (buildBigInt64TypedArray(*context, task->outputs[0], &val))
             completionStatus(*context, napi_resolve_deferred(env, task->deferred, val));
         } else {
-          napi_value arr = nullptr;
-          if (completionStatus(*context, napi_create_array_with_length(env, task->outputs.size(), &arr))) {
-            bool ok = true;
-            for (size_t i = 0; i < task->outputs.size(); ++i) {
-              napi_value item = nullptr;
-              if (!buildBigInt64TypedArray(*context, task->outputs[i], &item)) {
-                ok = false;
-                break;
-              }
-              checkNapi(napi_set_element(env, arr, static_cast<uint32_t>(i), item));
-            }
-            if (ok)
-              completionStatus(*context, napi_resolve_deferred(env, task->deferred, arr));
-          }
+          resolveBigInt64Batch(*context, task->deferred, task->outputs);
         }
       }
     } catch (const std::exception &err) {
@@ -929,20 +938,7 @@ void completeWork(napi_env env, napi_status status, void *data) noexcept {
           completionStatus(*context, napi_resolve_deferred(env, job->deferred, value));
         }
       } else if (job->batchFallback) {
-        napi_value arr = nullptr;
-        if (completionStatus(*context, napi_create_array_with_length(env, job->batchOutputs.size(), &arr))) {
-          bool ok = true;
-          for (size_t i = 0; i < job->batchOutputs.size(); ++i) {
-            napi_value item = nullptr;
-            if (!buildBigInt64TypedArray(*context, job->batchOutputs[i], &item)) {
-              ok = false;
-              break;
-            }
-            checkNapi(napi_set_element(env, arr, static_cast<uint32_t>(i), item));
-          }
-          if (ok)
-            completionStatus(*context, napi_resolve_deferred(env, job->deferred, arr));
-        }
+        resolveBigInt64Batch(*context, job->deferred, job->batchOutputs);
       } else {
         napi_value value = nullptr;
         if (buildBigInt64TypedArray(*context, job->result, &value))
@@ -1119,14 +1115,7 @@ napi_value invoke(napi_env env, napi_callback_info info, Operation operation) no
         checkNapi(napi_get_element(env, args[1], i, &xEl));
         checkNapi(napi_get_element(env, args[2], i, &cEl));
         batchX[i] = readTokens(env, xEl);
-        if (state->inputCount == 3) {
-          batchC[i] = readTokens(env, cEl);
-        } else {
-          napi_valuetype type;
-          checkNapi(napi_typeof(env, cEl, &type));
-          if (type != napi_null)
-            throw std::runtime_error("Standard graph requires null candidates");
-        }
+        batchC[i] = readCandidates(env, cEl, state->inputCount);
       }
 #ifdef MTRAN_NATIVE_SSRU
       if (state->translateKernel) {
@@ -1154,62 +1143,63 @@ napi_value invoke(napi_env env, napi_callback_info info, Operation operation) no
       accepted = true;
       job->accepted = true;
       queueWork(job);
-    } else {
+    } else if (operation == Operation::Init) {
+      if (count != 2 && count != 3)
+        throw std::runtime_error("init(modelPath, ortLibraryPath, cpuThreads?)");
       auto job = std::make_unique<Job>();
       job->context = context;
       job->deferred = deferred;
-      if (operation == Operation::Init) {
-        if (count != 2 && count != 3)
-          throw std::runtime_error("init(modelPath, ortLibraryPath, cpuThreads?)");
-        job->init = true;
-        job->state = std::make_shared<State>();
-        if (count == 3) {
-          double threads;
-          checkNapi(napi_get_value_double(env, args[2], &threads));
-          if (!std::isfinite(threads) || threads < 0 || threads > std::numeric_limits<int>::max() || std::floor(threads) != threads)
-            throw std::runtime_error("cpuThreads must be a non-negative integer");
-          job->state->cpuThreads = static_cast<int>(threads);
-        }
-        job->model = readPath(env, args[0]);
-        job->library = readPath(env, args[1]);
-        std::erase_if(context->states, [](const auto &previous) { return previous.expired(); });
-        context->states.emplace_back(job->state);
-      } else {
-        if (count != 4)
-          throw std::runtime_error("run(handle, X, candidates, eos)");
-        state = getState(env, args[0]);
-        if (state->closing)
-          throw std::runtime_error("Session is closing or closed");
-        job->state = state;
-        job->x = readTokens(env, args[1]);
-        if (state->inputCount == 3) job->candidates = readTokens(env, args[2]);
-        else {
-          napi_valuetype type;
-          checkNapi(napi_typeof(env, args[2], &type));
-          if (type != napi_null) throw std::runtime_error("Standard graph requires null candidates");
-        }
-        bool lossless = false;
-        checkNapi(napi_get_value_bigint_int64(env, args[3], &job->eos, &lossless));
-        if (!lossless || job->eos < 0)
-          throw std::runtime_error("Invalid eos int64");
-#ifdef MTRAN_NATIVE_SSRU
-        if (state->translateKernel) {
-          auto task = std::make_unique<BatchTask>();
-          task->context = context;
-          task->deferred = deferred;
-          task->state = state;
-          task->isBatch = false;
-          task->xs.push_back(std::move(job->x));
-          task->cs.push_back(std::move(job->candidates));
-          task->eos = job->eos;
-          enqueueBatchTask(*context, *state, std::move(task));
-          return promise;
-        }
-#endif
-        state->inflight++;
-        accepted = true;
-        job->accepted = true;
+      job->init = true;
+      job->state = std::make_shared<State>();
+      if (count == 3) {
+        double threads;
+        checkNapi(napi_get_value_double(env, args[2], &threads));
+        if (!std::isfinite(threads) || threads < 0 || threads > std::numeric_limits<int>::max() || std::floor(threads) != threads)
+          throw std::runtime_error("cpuThreads must be a non-negative integer");
+        job->state->cpuThreads = static_cast<int>(threads);
       }
+      job->model = readPath(env, args[0]);
+      job->library = readPath(env, args[1]);
+      std::erase_if(context->states, [](const auto &previous) { return previous.expired(); });
+      context->states.emplace_back(job->state);
+      queueWork(job);
+    } else {
+      if (count != 4)
+        throw std::runtime_error("run(handle, X, candidates, eos)");
+      state = getState(env, args[0]);
+      if (state->closing)
+        throw std::runtime_error("Session is closing or closed");
+      auto xVec = readTokens(env, args[1]);
+      auto cVec = readCandidates(env, args[2], state->inputCount);
+      bool lossless = false;
+      int64_t eos = 0;
+      checkNapi(napi_get_value_bigint_int64(env, args[3], &eos, &lossless));
+      if (!lossless || eos < 0)
+        throw std::runtime_error("Invalid eos int64");
+#ifdef MTRAN_NATIVE_SSRU
+      if (state->translateKernel) {
+        auto task = std::make_unique<BatchTask>();
+        task->context = context;
+        task->deferred = deferred;
+        task->state = state;
+        task->isBatch = false;
+        task->xs.push_back(std::move(xVec));
+        task->cs.push_back(std::move(cVec));
+        task->eos = eos;
+        enqueueBatchTask(*context, *state, std::move(task));
+        return promise;
+      }
+#endif
+      auto job = std::make_unique<Job>();
+      job->context = context;
+      job->deferred = deferred;
+      job->state = state;
+      job->x = std::move(xVec);
+      job->candidates = std::move(cVec);
+      job->eos = eos;
+      state->inflight++;
+      accepted = true;
+      job->accepted = true;
       queueWork(job);
     }
   } catch (const std::exception &error) {

@@ -1,26 +1,16 @@
 #include "encoder.h"
+#include "common.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <unordered_map>
 
 #ifdef MTRAN_SSRU_PACKED
 #include "ops.h"
 #include "packed.h"
 #include "pcore_pool.h"
-#endif
-
-#if defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <arm64_neon.h>
-#else
-#include <arm_neon.h>
-#endif
 #endif
 
 #ifdef _MSC_VER
@@ -30,119 +20,10 @@
 namespace mtran::ssru {
 namespace {
 
-#ifdef MTRAN_SSRU_PACKED
-constexpr std::size_t kPosTableMaxPos = 512;
-
-#if defined(__linux__) && defined(__aarch64__)
-constexpr bool kUseFusedBias = true;
-#else
-constexpr bool kUseFusedBias = false;
-#endif
-#endif
-
-std::size_t multiply(std::size_t a, std::size_t b) {
-  if (b && a > std::numeric_limits<std::size_t>::max() / b)
-    throw std::invalid_argument("SSRU tensor size overflow");
-  return a * b;
-}
-
-void validateView(const TensorView& tensor, const char* name) {
-  std::size_t size = 1;
-  for (auto dim : tensor.shape) {
-    if (dim <= 0 || static_cast<std::uint64_t>(dim) > std::numeric_limits<std::size_t>::max())
-      throw std::invalid_argument(std::string("SSRU invalid shape: ") + name);
-    size = multiply(size, static_cast<std::size_t>(dim));
-  }
-  if (!tensor.data || size != tensor.size)
-    throw std::invalid_argument(std::string("SSRU invalid storage: ") + name);
-}
-
-void validateInt8View(const Int8TensorView& tensor, const char* name) {
-  std::size_t size = 1;
-  for (auto dim : tensor.shape) {
-    if (dim <= 0 || static_cast<std::uint64_t>(dim) > std::numeric_limits<std::size_t>::max())
-      throw std::invalid_argument(std::string("SSRU invalid shape: ") + name);
-    size = multiply(size, static_cast<std::size_t>(dim));
-  }
-  if (!tensor.data || size != tensor.size)
-    throw std::invalid_argument(std::string("SSRU invalid storage: ") + name);
-  if (!std::isfinite(tensor.scale) || tensor.scale < 0.0f)
-    throw std::invalid_argument(std::string("SSRU invalid scale: ") + name);
-}
-
-void finite(const float* data, std::size_t size, const char* name) {
-  std::size_t i = 0;
-#if defined(__x86_64__) || defined(_M_X64)
-  const __m128i mask = _mm_set1_epi32(0x7f800000);
-  __m128i b0 = _mm_setzero_si128(), b1 = _mm_setzero_si128();
-  for (; i + 8 <= size; i += 8) {
-    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 4));
-    b0 = _mm_or_si128(b0, _mm_cmpeq_epi32(_mm_and_si128(v0, mask), mask));
-    b1 = _mm_or_si128(b1, _mm_cmpeq_epi32(_mm_and_si128(v1, mask), mask));
-  }
-  if (_mm_movemask_epi8(_mm_or_si128(b0, b1)) != 0)
-    throw std::runtime_error(std::string("SSRU nonfinite value: ") + name);
-#elif defined(__aarch64__) || defined(_M_ARM64)
-  const uint32x4_t mask = vdupq_n_u32(0x7f800000u);
-  uint32x4_t b0 = vdupq_n_u32(0), b1 = vdupq_n_u32(0);
-  for (; i + 8 <= size; i += 8) {
-    const uint32x4_t v0 = vreinterpretq_u32_f32(vld1q_f32(data + i));
-    const uint32x4_t v1 = vreinterpretq_u32_f32(vld1q_f32(data + i + 4));
-    b0 = vorrq_u32(b0, vceqq_u32(vandq_u32(v0, mask), mask));
-    b1 = vorrq_u32(b1, vceqq_u32(vandq_u32(v1, mask), mask));
-  }
-  if (vmaxvq_u32(vorrq_u32(b0, b1)) != 0)
-    throw std::runtime_error(std::string("SSRU nonfinite value: ") + name);
-#endif
-  for (; i < size; ++i) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &data[i], sizeof(bits));
-    if ((bits & 0x7f800000u) == 0x7f800000u)
-      throw std::runtime_error(std::string("SSRU nonfinite value: ") + name);
-  }
-}
-
-void normalizeRow(float* x, std::size_t dim, const float* scale, const float* bias) {
-  float mean = 0;
-  for (std::size_t i = 0; i < dim; ++i) mean += x[i];
-  mean /= static_cast<float>(dim);
-  float variance = 0;
-  for (std::size_t i = 0; i < dim; ++i) {
-    const float delta = x[i] - mean;
-    variance += delta * delta;
-  }
-  variance /= static_cast<float>(dim);
-  if (!std::isfinite(mean) || !std::isfinite(variance))
-    throw std::runtime_error("SSRU normalization overflow");
-  const float inverse = 1.0f / std::sqrt(variance + 1e-6f);
-  for (std::size_t i = 0; i < dim; ++i)
-    x[i] = ((x[i] - mean) * inverse) * scale[i] + bias[i];
-  finite(x, dim, "normalization");
-}
-
-void scalarLinearRows(const Matrix& fp, const Int8TensorView& q8, const float* bias,
-                      const float* input, std::size_t rows, float* output) {
-  const std::size_t in_dim = q8.data ? static_cast<std::size_t>(q8.shape[0]) : fp.rows;
-  const std::size_t out_dim = q8.data ? static_cast<std::size_t>(q8.shape[1]) : fp.cols;
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float* x = input + r * in_dim;
-    float* y = output + r * out_dim;
-    for (std::size_t c = 0; c < out_dim; ++c) {
-      float sum = 0.0f;
-      if (q8.data) {
-        const float s = q8.scale;
-        for (std::size_t k = 0; k < in_dim; ++k)
-          sum += x[k] * (static_cast<float>(q8.data[k * out_dim + c]) * s);
-      } else {
-        for (std::size_t k = 0; k < in_dim; ++k)
-          sum += x[k] * fp.data[k * out_dim + c];
-      }
-      y[c] = bias ? (sum + bias[c]) : sum;
-    }
-  }
-  finite(output, multiply(rows, out_dim), "encoder scalar linear");
-}
+using detail::finite;
+using detail::multiply;
+using detail::normalize;
+using detail::scalarLinearRows;
 
 void scalarSelfAttention(const float* q, const float* k, const float* v,
                          std::size_t seq_len, std::size_t heads, std::size_t head_dim,
@@ -264,12 +145,7 @@ void EncodedBatch::populate_requests(std::vector<Request>& requests) const {
 #ifdef MTRAN_SSRU_PACKED
 namespace {
 
-struct PackedLinear {
-  std::unique_ptr<packed::Weight> weight;
-  const float* extra_bias = nullptr;
-  std::size_t rows = 0;
-  std::size_t cols = 0;
-};
+using PackedLinear = detail::PackedMat;
 
 struct PackedEncoderLayer {
   PackedLinear q, k, v, o;
@@ -279,61 +155,6 @@ struct PackedEncoderLayer {
   const float* ffn_ln_scale = nullptr;
   const float* ffn_ln_bias = nullptr;
 };
-
-void addExtraBiasSlice(const float* bias, std::size_t rows, std::size_t stride,
-                       std::size_t col_begin, std::size_t col_end, bool relu,
-                       float* out) {
-  for (std::size_t r = 0; r < rows; ++r) {
-    float* row = out + r * stride;
-    if (relu) {
-      for (std::size_t c = col_begin; c < col_end; ++c)
-        row[c] = std::max(0.0f, row[c] + bias[c]);
-    } else if (bias) {
-      for (std::size_t c = col_begin; c < col_end; ++c)
-        row[c] += bias[c];
-    }
-  }
-}
-
-void runMultiplySlice(const PackedLinear& pl,
-                      const std::uint8_t* a_q,
-                      const float* a_scales,
-                      const std::uint8_t* a_zps,
-                      std::size_t rows,
-                      float* out,
-                      std::size_t out_stride,
-                      float* out_maxs,
-                      bool relu,
-                      std::size_t col_begin,
-                      std::size_t col_end) {
-  if (relu && !pl.extra_bias) {
-    pl.weight->multiplyBatchReluMinMax(a_q, a_scales, a_zps, rows, out, out_stride,
-                                       out_maxs, col_begin, col_end);
-    return;
-  }
-  if (pl.extra_bias && kUseFusedBias && col_begin == 0 && col_end == pl.cols &&
-      reinterpret_cast<std::uintptr_t>(a_q) % 32 == 0) {
-    for (std::size_t r = 0; r < rows; ++r) {
-      pl.weight->multiply(a_q + r * pl.rows, 1, a_scales[r], a_zps[r],
-                          out + r * out_stride, pl.extra_bias, nullptr);
-      if (relu) {
-        float* row = out + r * out_stride;
-        float mx = 0.0f;
-        for (std::size_t c = 0; c < pl.cols; ++c) {
-          const float v = std::max(0.0f, row[c]);
-          row[c] = v;
-          if (v > mx) mx = v;
-        }
-        if (out_maxs) out_maxs[r] = mx;
-      }
-    }
-    return;
-  }
-  pl.weight->multiplyBatch(a_q, a_scales, a_zps, rows, out, out_stride, col_begin, col_end);
-  if (pl.extra_bias || relu) {
-    addExtraBiasSlice(pl.extra_bias, rows, out_stride, col_begin, col_end, relu, out);
-  }
-}
 
 }  // namespace
 
@@ -363,77 +184,17 @@ Encoder::Encoder(EncoderConfig config,
   multiply(config.enc_depth, dim);
   multiply(config.dec_depth, dim);
 
-  std::unordered_map<std::string, const TensorView*> fp_names;
-  std::unordered_map<std::string, const Int8TensorView*> i8_names;
-  for (const auto& w : weights) {
-    if (!fp_names.emplace(w.name, &w.tensor).second)
-      throw std::invalid_argument("SSRU duplicate weight: " + w.name);
-  }
-  for (const auto& w : int8_weights) {
-    if (fp_names.count(w.name) || !i8_names.emplace(w.name, &w.tensor).second)
-      throw std::invalid_argument("SSRU duplicate weight: " + w.name);
-  }
-
-  const auto get_fp = [&](const std::string& name) -> const TensorView& {
-    const auto it = fp_names.find(name);
-    if (it == fp_names.end())
-      throw std::invalid_argument("SSRU missing weight: " + name);
-    validateView(*it->second, name.c_str());
-    return *it->second;
-  };
-  const auto vector = [&](const std::string& name, std::size_t width) -> const float* {
-    const auto& t = get_fp(name);
-    if (t.shape != std::vector<std::int64_t>{static_cast<std::int64_t>(width)} &&
-        t.shape != std::vector<std::int64_t>{1, static_cast<std::int64_t>(width)})
-      throw std::invalid_argument("SSRU invalid vector: " + name);
-    finite(t.data, t.size, name.c_str());
-    return t.data;
-  };
+  const detail::WeightRegistry reg(weights, int8_weights);
   const auto linear = [&](const std::string& name, const std::string& bias,
                           std::size_t input, std::size_t output = 0) -> Linear {
-    const auto i8_it = i8_names.find(name);
-    if (i8_it != i8_names.end()) {
-      const auto& t = *i8_it->second;
-      validateInt8View(t, name.c_str());
-      if (t.shape.size() != 2 || t.shape[0] != static_cast<std::int64_t>(input) ||
-          (output && t.shape[1] != static_cast<std::int64_t>(output)))
-        throw std::invalid_argument("SSRU invalid matrix: " + name);
-      const auto cols = static_cast<std::size_t>(t.shape[1]);
-      return Linear{Matrix{name, nullptr, input, cols}, t,
-                    bias.empty() ? nullptr : vector(bias, cols)};
-    }
-    const auto& t = get_fp(name);
-    if (t.shape.size() != 2 || t.shape[0] != static_cast<std::int64_t>(input) ||
-        (output && t.shape[1] != static_cast<std::int64_t>(output)))
-      throw std::invalid_argument("SSRU invalid matrix: " + name);
-    finite(t.data, t.size, name.c_str());
-    const auto cols = static_cast<std::size_t>(t.shape[1]);
-    return Linear{Matrix{name, t.data, input, cols}, Int8TensorView{},
-                  bias.empty() ? nullptr : vector(bias, cols)};
+    return detail::loadLinear<Linear>(reg, name, bias, input, output);
   };
   const auto norm = [&](const std::string& prefix) -> Norm {
-    return Norm{vector(prefix + "_scale", dim), vector(prefix + "_bias", dim)};
+    return Norm{reg.vector(prefix + "_scale", dim), reg.vector(prefix + "_bias", dim)};
   };
 
-  const std::string emb_name =
-      (i8_names.count("Wemb") || fp_names.count("Wemb")) ? "Wemb" : "encoder_Wemb";
-  if (const auto i8_emb = i8_names.find(emb_name); i8_emb != i8_names.end()) {
-    validateInt8View(*i8_emb->second, emb_name.c_str());
-    int8_embedding_ = *i8_emb->second;
-    if (int8_embedding_.shape.size() != 2 ||
-        int8_embedding_.shape[1] != static_cast<std::int64_t>(dim) ||
-        int8_embedding_.shape[0] < 2)
-      throw std::invalid_argument("SSRU invalid source embedding");
-    vocab_size_ = static_cast<std::size_t>(int8_embedding_.shape[0]);
-  } else {
-    embedding_ = get_fp(emb_name);
-    if (embedding_.shape.size() != 2 ||
-        embedding_.shape[1] != static_cast<std::int64_t>(dim) ||
-        embedding_.shape[0] < 2)
-      throw std::invalid_argument("SSRU invalid source embedding");
-    finite(embedding_.data, embedding_.size, "encoder embedding");
-    vocab_size_ = static_cast<std::size_t>(embedding_.shape[0]);
-  }
+  reg.loadEmbedding("Wemb", "encoder_Wemb", dim, "SSRU invalid source embedding",
+                    "encoder embedding", embedding_, int8_embedding_, vocab_size_);
 
   max_ffn_width_ = dim;
   layers_.reserve(config.enc_depth);
@@ -466,21 +227,7 @@ Encoder::Encoder(EncoderConfig config,
     context_kv_.push_back(std::move(kv));
   }
 
-  frequency_.resize(dim);
-  offset_.resize(dim);
-  if (fp_names.count("position_frequency") || fp_names.count("position_offset")) {
-    const auto* frequency = vector("position_frequency", dim);
-    const auto* offset = vector("position_offset", dim);
-    std::copy_n(frequency, dim, frequency_.data());
-    std::copy_n(offset, dim, offset_.data());
-  } else {
-    const auto half = dim / 2;
-    const double pi = std::acos(-1.0);
-    for (std::size_t i = 0; i < dim; ++i) {
-      frequency_[i] = static_cast<float>(std::pow(1e-4, static_cast<double>(i % half) / (half - 1)));
-      offset_[i] = static_cast<float>((i / half) * pi / 2);
-    }
-  }
+  reg.loadPositionConstants(dim, frequency_, offset_);
 
 #ifdef MTRAN_SSRU_PACKED
   if (packed::backend() != nullptr && dim >= 32 && dim % 32 == 0) {
@@ -496,33 +243,18 @@ Encoder::Encoder(EncoderConfig config,
       if (!all_packable) break;
     }
     if (all_packable) {
-      const auto packMat = [](const Linear& l) -> PackedLinear {
-        PackedLinear pl;
-        pl.rows = l.weight.rows;
-        pl.cols = l.weight.cols;
-        if (l.int8_weight.data) {
-          pl.weight = std::make_unique<packed::Weight>(packed::Weight::packInt8(
-              l.int8_weight.data, l.int8_weight.scale, pl.rows, pl.cols,
-              kUseFusedBias ? l.bias : nullptr, kUseFusedBias ? nullptr : l.bias, true));
-          pl.extra_bias = nullptr;
-        } else {
-          pl.weight = std::make_unique<packed::Weight>(l.weight.data, pl.rows, pl.cols);
-          pl.extra_bias = l.bias;
-        }
-        return pl;
-      };
       std::vector<PackedEncoderLayer> packed_layers;
       packed_layers.reserve(layers_.size());
       for (const auto& l : layers_) {
         PackedEncoderLayer pl;
-        pl.q = packMat(l.q);
-        pl.k = packMat(l.k);
-        pl.v = packMat(l.v);
-        pl.o = packMat(l.o);
+        pl.q = detail::packLinearMat(l.q);
+        pl.k = detail::packLinearMat(l.k);
+        pl.v = detail::packLinearMat(l.v);
+        pl.o = detail::packLinearMat(l.o);
         pl.self_ln_scale = l.self_norm.scale;
         pl.self_ln_bias = l.self_norm.bias;
         pl.ffn.reserve(l.ffn.size());
-        for (const auto& f : l.ffn) pl.ffn.push_back(packMat(f));
+        for (const auto& f : l.ffn) pl.ffn.push_back(detail::packLinearMat(f));
         pl.ffn_ln_scale = l.ffn_norm.scale;
         pl.ffn_ln_bias = l.ffn_norm.bias;
         packed_layers.push_back(std::move(pl));
@@ -530,11 +262,11 @@ Encoder::Encoder(EncoderConfig config,
       std::vector<PackedLinear> packed_kvs;
       packed_kvs.reserve(context_kv_.size() * 2);
       for (const auto& kv : context_kv_) {
-        packed_kvs.push_back(packMat(kv.k));
-        packed_kvs.push_back(packMat(kv.v));
+        packed_kvs.push_back(detail::packLinearMat(kv.k));
+        packed_kvs.push_back(detail::packLinearMat(kv.v));
       }
       native_ = std::make_unique<NativeState>(
-          ops::PosTable::create(frequency_.data(), offset_.data(), dim, kPosTableMaxPos),
+          ops::PosTable::create(frequency_.data(), offset_.data(), dim, detail::kPosTableMaxPos),
           std::move(packed_layers), std::move(packed_kvs));
     }
   }
@@ -684,10 +416,10 @@ void Encoder::encodeBatch(const std::int64_t* const* inputs,
           const std::size_t cb = (chunks * tid) / nt;
           const std::size_t ce = (chunks * (tid + 1)) / nt;
           if (cb < ce) {
-            runMultiplySlice(pl, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
-                             total_tokens, dst, pl.cols,
-                             s.relu_maxs.data() + tid * total_tokens,
-                             relu, cb * 32, ce * 32);
+            detail::runMultiplySlice(pl, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
+                                     total_tokens, dst, pl.cols,
+                                     s.relu_maxs.data() + tid * total_tokens,
+                                     relu, cb * 32, ce * 32);
           }
         };
 
@@ -710,7 +442,7 @@ void Encoder::encodeBatch(const std::int64_t* const* inputs,
             const std::size_t p = t - out.offsets_[cur_b];
             const auto tok = static_cast<std::size_t>(inputs[cur_b][p]);
             float* dst = s.x.data() + t * dim;
-            if (p < kPosTableMaxPos) {
+            if (p < detail::kPosTableMaxPos) {
               if (int8_embedding_.data) {
                 native_->pos_table.addScaledEmbedInt8(
                     int8_embedding_.data + tok * dim, int8_embedding_.scale, emb_scale, p, dst);
@@ -754,9 +486,9 @@ void Encoder::encodeBatch(const std::int64_t* const* inputs,
             const std::size_t lb = std::max(qgb, mb);
             const std::size_t le = std::min(qge, me);
             if (lb < le) {
-              runMultiplySlice(*qkv_mats[m], s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
-                               total_tokens, qkv_outs[m], dim, nullptr, false,
-                               (lb - mb) * 32, (le - mb) * 32);
+              detail::runMultiplySlice(*qkv_mats[m], s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
+                                       total_tokens, qkv_outs[m], dim, nullptr, false,
+                                       (lb - mb) * 32, (le - mb) * 32);
             }
           }
           if (!syncBarrier()) { cancel_guard.done = true; return; }
@@ -808,9 +540,9 @@ void Encoder::encodeBatch(const std::int64_t* const* inputs,
           const std::size_t lb = std::max(kgb, mb);
           const std::size_t le = std::min(kge, me);
           if (lb < le) {
-            runMultiplySlice(native_->kv_mats[m], s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
-                             total_tokens, s.kv_proj.data() + m * total_dim, dim,
-                             nullptr, false, (lb - mb) * 32, (le - mb) * 32);
+            detail::runMultiplySlice(native_->kv_mats[m], s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
+                                     total_tokens, s.kv_proj.data() + m * total_dim, dim,
+                                     nullptr, false, (lb - mb) * 32, (le - mb) * 32);
           }
         }
         if (!syncBarrier()) { cancel_guard.done = true; return; }
@@ -863,13 +595,14 @@ void Encoder::encodeBatch(const std::int64_t* const* inputs,
     finite(s.x.data(), total_dim, "encoder embedding");
 
     const float attention_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
+    const char* linear_tag = "encoder scalar linear";
     for (const auto& layer : layers_) {
       scalarLinearRows(layer.q.weight, layer.q.int8_weight, layer.q.bias,
-                       s.x.data(), total_tokens, s.q.data());
+                       s.x.data(), total_tokens, s.q.data(), linear_tag);
       scalarLinearRows(layer.k.weight, layer.k.int8_weight, layer.k.bias,
-                       s.x.data(), total_tokens, s.k.data());
+                       s.x.data(), total_tokens, s.k.data(), linear_tag);
       scalarLinearRows(layer.v.weight, layer.v.int8_weight, layer.v.bias,
-                       s.x.data(), total_tokens, s.v.data());
+                       s.x.data(), total_tokens, s.v.data(), linear_tag);
       for (std::size_t b = 0; b < batch_size; ++b) {
         const std::size_t off = out.offsets_[b] * dim;
         scalarSelfAttention(s.q.data() + off, s.k.data() + off, s.v.data() + off,
@@ -878,17 +611,17 @@ void Encoder::encodeBatch(const std::int64_t* const* inputs,
       }
       finite(s.attn.data(), total_dim, "encoder attention");
       scalarLinearRows(layer.o.weight, layer.o.int8_weight, layer.o.bias,
-                       s.attn.data(), total_tokens, s.proj.data());
+                       s.attn.data(), total_tokens, s.proj.data(), linear_tag);
       for (std::size_t i = 0; i < total_dim; ++i) s.x[i] += s.proj[i];
       for (std::size_t t = 0; t < total_tokens; ++t)
-        normalizeRow(s.x.data() + t * dim, dim, layer.self_norm.scale, layer.self_norm.bias);
+        normalize(s.x.data() + t * dim, dim, layer.self_norm.scale, layer.self_norm.bias);
 
       const float* ffn_in = s.x.data();
       for (std::size_t j = 0; j < layer.ffn.size(); ++j) {
         const bool has_relu = (j + 1 < layer.ffn.size());
         float* ffn_out = has_relu ? (j % 2 ? s.ffn_b.data() : s.ffn_a.data()) : s.proj.data();
         scalarLinearRows(layer.ffn[j].weight, layer.ffn[j].int8_weight, layer.ffn[j].bias,
-                         ffn_in, total_tokens, ffn_out);
+                         ffn_in, total_tokens, ffn_out, linear_tag);
         if (has_relu) {
           const std::size_t count = multiply(total_tokens, layer.ffn[j].weight.cols);
           for (std::size_t i = 0; i < count; ++i) ffn_out[i] = std::max(0.0f, ffn_out[i]);
@@ -897,16 +630,16 @@ void Encoder::encodeBatch(const std::int64_t* const* inputs,
       }
       for (std::size_t i = 0; i < total_dim; ++i) s.x[i] += ffn_in[i];
       for (std::size_t t = 0; t < total_tokens; ++t)
-        normalizeRow(s.x.data() + t * dim, dim, layer.ffn_norm.scale, layer.ffn_norm.bias);
+        normalize(s.x.data() + t * dim, dim, layer.ffn_norm.scale, layer.ffn_norm.bias);
     }
 
     for (std::size_t d = 0; d < dec_depth; ++d) {
       float* k_dst = s.kv_proj.data() + (2 * d) * total_dim;
       float* v_dst = s.kv_proj.data() + (2 * d + 1) * total_dim;
       scalarLinearRows(context_kv_[d].k.weight, context_kv_[d].k.int8_weight,
-                       context_kv_[d].k.bias, s.x.data(), total_tokens, k_dst);
+                       context_kv_[d].k.bias, s.x.data(), total_tokens, k_dst, linear_tag);
       scalarLinearRows(context_kv_[d].v.weight, context_kv_[d].v.int8_weight,
-                       context_kv_[d].v.bias, s.x.data(), total_tokens, v_dst);
+                       context_kv_[d].v.bias, s.x.data(), total_tokens, v_dst, linear_tag);
       for (std::size_t b = 0; b < batch_size; ++b) {
         const std::size_t off = out.offsets_[b];
         transposeKV(k_dst + off * dim, heads, head_dim, lengths[b], false,

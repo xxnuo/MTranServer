@@ -1,4 +1,5 @@
 #include "ssru.h"
+#include "common.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,7 +7,6 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
 
 #ifdef MTRAN_SSRU_PACKED
 #include "ops.h"
@@ -14,15 +14,6 @@
 #include "pcore_pool.h"
 #endif
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <arm64_neon.h>
-#else
-#include <arm_neon.h>
-#endif
-#endif
 #ifdef _MSC_VER
 #pragma fp_contract(off)
 #endif
@@ -30,96 +21,10 @@
 namespace mtran::ssru {
 namespace {
 
-#ifdef MTRAN_SSRU_PACKED
-constexpr std::size_t kPosTableMaxPos = 512;
-
-#if defined(__linux__) && defined(__aarch64__)
-constexpr bool kUseFusedBias = true;
-#else
-constexpr bool kUseFusedBias = false;
-#endif
-#endif
-
-std::size_t multiply(std::size_t a, std::size_t b) {
-  if (b && a > std::numeric_limits<std::size_t>::max() / b)
-    throw std::invalid_argument("SSRU tensor size overflow");
-  return a * b;
-}
-
-void validate(const TensorView& tensor, const char* name) {
-  std::size_t size = 1;
-  for (auto dim : tensor.shape) {
-    if (dim <= 0 || static_cast<std::uint64_t>(dim) > std::numeric_limits<std::size_t>::max())
-      throw std::invalid_argument(std::string("SSRU invalid shape: ") + name);
-    size = multiply(size, static_cast<std::size_t>(dim));
-  }
-  if (!tensor.data || size != tensor.size)
-    throw std::invalid_argument(std::string("SSRU invalid storage: ") + name);
-}
-
-void validateInt8(const Int8TensorView& tensor, const char* name) {
-  std::size_t size = 1;
-  for (auto dim : tensor.shape) {
-    if (dim <= 0 || static_cast<std::uint64_t>(dim) > std::numeric_limits<std::size_t>::max())
-      throw std::invalid_argument(std::string("SSRU invalid shape: ") + name);
-    size = multiply(size, static_cast<std::size_t>(dim));
-  }
-  if (!tensor.data || size != tensor.size)
-    throw std::invalid_argument(std::string("SSRU invalid storage: ") + name);
-  if (!std::isfinite(tensor.scale) || tensor.scale < 0.0f)
-    throw std::invalid_argument(std::string("SSRU invalid scale: ") + name);
-}
-
-void finite(const float* data, std::size_t size, const char* name) {
-  std::size_t i = 0;
-#if defined(__x86_64__) || defined(_M_X64)
-  const __m128i mask = _mm_set1_epi32(0x7f800000);
-  __m128i b0 = _mm_setzero_si128(), b1 = _mm_setzero_si128();
-  for (; i + 8 <= size; i += 8) {
-    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 4));
-    b0 = _mm_or_si128(b0, _mm_cmpeq_epi32(_mm_and_si128(v0, mask), mask));
-    b1 = _mm_or_si128(b1, _mm_cmpeq_epi32(_mm_and_si128(v1, mask), mask));
-  }
-  if (_mm_movemask_epi8(_mm_or_si128(b0, b1)) != 0)
-    throw std::runtime_error(std::string("SSRU nonfinite value: ") + name);
-#elif defined(__aarch64__) || defined(_M_ARM64)
-  const uint32x4_t mask = vdupq_n_u32(0x7f800000u);
-  uint32x4_t b0 = vdupq_n_u32(0), b1 = vdupq_n_u32(0);
-  for (; i + 8 <= size; i += 8) {
-    const uint32x4_t v0 = vreinterpretq_u32_f32(vld1q_f32(data + i));
-    const uint32x4_t v1 = vreinterpretq_u32_f32(vld1q_f32(data + i + 4));
-    b0 = vorrq_u32(b0, vceqq_u32(vandq_u32(v0, mask), mask));
-    b1 = vorrq_u32(b1, vceqq_u32(vandq_u32(v1, mask), mask));
-  }
-  if (vmaxvq_u32(vorrq_u32(b0, b1)) != 0)
-    throw std::runtime_error(std::string("SSRU nonfinite value: ") + name);
-#endif
-  for (; i < size; ++i) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &data[i], sizeof(bits));
-    if ((bits & 0x7f800000u) == 0x7f800000u)
-      throw std::runtime_error(std::string("SSRU nonfinite value: ") + name);
-  }
-}
-
-void normalize(float* x, std::size_t dim, const float* scale, const float* bias) {
-  float mean = 0;
-  for (std::size_t i = 0; i < dim; ++i) mean += x[i];
-  mean /= static_cast<float>(dim);
-  float variance = 0;
-  for (std::size_t i = 0; i < dim; ++i) {
-    const float delta = x[i] - mean;
-    variance += delta * delta;
-  }
-  variance /= static_cast<float>(dim);
-  if (!std::isfinite(mean) || !std::isfinite(variance))
-    throw std::runtime_error("SSRU normalization overflow");
-  const float inverse = 1.0f / std::sqrt(variance + 1e-6f);
-  for (std::size_t i = 0; i < dim; ++i)
-    x[i] = ((x[i] - mean) * inverse) * scale[i] + bias[i];
-  finite(x, dim, "normalization");
-}
+using detail::finite;
+using detail::multiply;
+using detail::normalize;
+using detail::validate;
 
 float readEmbedValue(const TensorView& fp_emb, const Int8TensorView& i8_emb,
                      std::size_t token, std::size_t col, std::size_t dim) noexcept {
@@ -128,36 +33,38 @@ float readEmbedValue(const TensorView& fp_emb, const Int8TensorView& i8_emb,
   return fp_emb.data[token * dim + col];
 }
 
-void scalarLinearBatch(const Matrix& fp, const Int8TensorView& q8, const float* bias,
-                       const float* input, std::size_t rows, float* output) {
-  const std::size_t in_dim = q8.data ? static_cast<std::size_t>(q8.shape[0]) : fp.rows;
-  const std::size_t out_dim = q8.data ? static_cast<std::size_t>(q8.shape[1]) : fp.cols;
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float* x = input + r * in_dim;
-    float* y = output + r * out_dim;
-    for (std::size_t c = 0; c < out_dim; ++c) {
+void scalarCrossAttention(const float* query, const float* keys, const float* values,
+                          std::size_t heads, std::size_t head_dim,
+                          std::size_t source_length, float attn_scale,
+                          float* scores, float* context) {
+  for (std::size_t head = 0; head < heads; ++head) {
+    for (std::size_t s = 0; s < source_length; ++s) {
+      float score = 0.0f;
+      for (std::size_t k = 0; k < head_dim; ++k)
+        score += query[head * head_dim + k] * keys[(head * head_dim + k) * source_length + s];
+      scores[s] = score * attn_scale;
+    }
+    finite(scores, source_length, "attention scores");
+    const float maximum =
+        *std::max_element(scores, scores + static_cast<std::ptrdiff_t>(source_length));
+    float total = 0.0f;
+    for (std::size_t s = 0; s < source_length; ++s) {
+      scores[s] = std::exp(scores[s] - maximum);
+      total += scores[s];
+    }
+    if (!std::isfinite(total) || total <= 0.0f) throw std::runtime_error("SSRU invalid softmax");
+    for (std::size_t s = 0; s < source_length; ++s) scores[s] /= total;
+    for (std::size_t k = 0; k < head_dim; ++k) {
       float sum = 0.0f;
-      if (q8.data) {
-        const float ws = q8.scale;
-        for (std::size_t k = 0; k < in_dim; ++k)
-          sum += x[k] * (static_cast<float>(q8.data[k * out_dim + c]) * ws);
-      } else {
-        for (std::size_t k = 0; k < in_dim; ++k)
-          sum += x[k] * fp.data[k * out_dim + c];
-      }
-      y[c] = bias ? (sum + bias[c]) : sum;
+      for (std::size_t s = 0; s < source_length; ++s)
+        sum += scores[s] * values[(head * source_length + s) * head_dim + k];
+      context[head * head_dim + k] = sum;
     }
   }
-  finite(output, multiply(rows, out_dim), "decoder scalar linear");
 }
 
 #ifdef MTRAN_SSRU_PACKED
-struct PackedDecMat {
-  std::unique_ptr<packed::Weight> weight;
-  const float* extra_bias = nullptr;
-  std::size_t rows = 0;
-  std::size_t cols = 0;
-};
+using PackedDecMat = detail::PackedMat;
 
 struct PackedDecLayer {
   PackedDecMat gate, gate_step0, state;
@@ -170,67 +77,7 @@ struct PackedDecLayer {
   const float* ffn_ln_scale = nullptr;
   const float* ffn_ln_bias = nullptr;
 };
-
-void addDecExtraBiasSlice(const float* bias, std::size_t rows, std::size_t stride,
-                          std::size_t col_begin, std::size_t col_end, bool relu,
-                          float* out) {
-  for (std::size_t r = 0; r < rows; ++r) {
-    float* row = out + r * stride;
-    if (relu) {
-      for (std::size_t c = col_begin; c < col_end; ++c)
-        row[c] = std::max(0.0f, row[c] + bias[c]);
-    } else if (bias) {
-      for (std::size_t c = col_begin; c < col_end; ++c)
-        row[c] += bias[c];
-    }
-  }
-}
-
-void runDecMultiplySlice(const PackedDecMat& pl,
-                         const std::uint8_t* a_q,
-                         const float* a_scales,
-                         const std::uint8_t* a_zps,
-                         std::size_t rows,
-                         float* out,
-                         std::size_t out_stride,
-                         float* out_maxs,
-                         bool relu,
-                         std::size_t col_begin,
-                         std::size_t col_end) {
-  if (relu && !pl.extra_bias) {
-    pl.weight->multiplyBatchReluMinMax(a_q, a_scales, a_zps, rows, out, out_stride,
-                                       out_maxs, col_begin, col_end);
-    return;
-  }
-  if (pl.extra_bias && kUseFusedBias && col_begin == 0 && col_end == pl.cols &&
-      reinterpret_cast<std::uintptr_t>(a_q) % 32 == 0) {
-    for (std::size_t r = 0; r < rows; ++r) {
-      pl.weight->multiply(a_q + r * pl.rows, 1, a_scales[r], a_zps[r],
-                          out + r * out_stride, pl.extra_bias, nullptr);
-      if (relu) {
-        float* row = out + r * out_stride;
-        float mx = 0.0f;
-        for (std::size_t c = 0; c < pl.cols; ++c) {
-          const float v = std::max(0.0f, row[c]);
-          row[c] = v;
-          if (v > mx) mx = v;
-        }
-        if (out_maxs) out_maxs[r] = mx;
-      }
-    }
-    return;
-  }
-  pl.weight->multiplyBatch(a_q, a_scales, a_zps, rows, out, out_stride, col_begin, col_end);
-  if (pl.extra_bias || relu) {
-    addDecExtraBiasSlice(pl.extra_bias, rows, out_stride, col_begin, col_end, relu, out);
-  }
-}
 #endif
-
-struct CandPair {
-  std::int64_t id;
-  std::uint32_t bit;
-};
 
 }  // namespace
 
@@ -241,16 +88,13 @@ struct BatchWorkspace::Scratch {
   std::vector<std::int64_t> slot_prev_token, chosen_tokens;
   std::vector<Request> slot_reqs, refill_reqs;
   std::vector<BatchResult> slot_results;
-  std::vector<CandPair> union_pairs;
-  std::vector<std::int64_t> union_ids;
-  std::vector<std::uint32_t> slot_masks;
 #ifdef MTRAN_SSRU_PACKED
   packed::Workspace packed_ws;
   std::vector<std::unique_ptr<packed::Workspace>> shard_ws;
   std::vector<std::size_t> shard_idxs;
   std::vector<float> shard_logits;
   std::vector<std::uint8_t> a_q, a_zps;
-  std::vector<float> a_scales, relu_maxs, tls_relu_maxs, norm_mins, norm_maxs;
+  std::vector<float> a_scales, relu_maxs, norm_mins, norm_maxs;
   packed::FullVocabQ4::BatchScratch q4_batch_ws;
 #endif
 };
@@ -321,72 +165,17 @@ Decoder::Decoder(Config config, const std::vector<NamedTensor>& weights,
       !config.depth || !config.ffn_depth || dim > static_cast<std::size_t>(INT64_MAX))
     throw std::invalid_argument("SSRU invalid configuration");
   multiply(config.depth, dim);
-  std::unordered_map<std::string, const TensorView*> names;
-  std::unordered_map<std::string, const Int8TensorView*> i8_names;
-  for (const auto& weight : weights)
-    if (!names.emplace(weight.name, &weight.tensor).second)
-      throw std::invalid_argument("SSRU duplicate weight: " + weight.name);
-  for (const auto& weight : int8_weights)
-    if (names.count(weight.name) || !i8_names.emplace(weight.name, &weight.tensor).second)
-      throw std::invalid_argument("SSRU duplicate weight: " + weight.name);
-  const auto get = [&](const std::string& name) -> const TensorView& {
-    const auto it = names.find(name);
-    if (it == names.end()) throw std::invalid_argument("SSRU missing weight: " + name);
-    validate(*it->second, name.c_str());
-    return *it->second;
-  };
-  const auto vector = [&](const std::string& name, std::size_t width) {
-    const auto& t = get(name);
-    if (t.shape != std::vector<std::int64_t>{static_cast<std::int64_t>(width)} &&
-        t.shape != std::vector<std::int64_t>{1, static_cast<std::int64_t>(width)})
-      throw std::invalid_argument("SSRU invalid vector: " + name);
-    finite(t.data, t.size, name.c_str());
-    return t.data;
-  };
+  const detail::WeightRegistry reg(weights, int8_weights);
   const auto linear = [&](const std::string& name, const std::string& bias,
-                          std::size_t input, std::size_t output = 0) {
-    if (const auto i8_it = i8_names.find(name); i8_it != i8_names.end()) {
-      const auto& t = *i8_it->second;
-      validateInt8(t, name.c_str());
-      if (t.shape.size() != 2 || t.shape[0] != static_cast<std::int64_t>(input) ||
-          (output && t.shape[1] != static_cast<std::int64_t>(output)))
-        throw std::invalid_argument("SSRU invalid matrix: " + name);
-      const auto cols = static_cast<std::size_t>(t.shape[1]);
-      return Linear{Matrix{name, nullptr, input, cols}, t,
-                    bias.empty() ? nullptr : vector(bias, cols)};
-    }
-    const auto& t = get(name);
-    if (t.shape.size() != 2 || t.shape[0] != static_cast<std::int64_t>(input) ||
-        (output && t.shape[1] != static_cast<std::int64_t>(output)))
-      throw std::invalid_argument("SSRU invalid matrix: " + name);
-    finite(t.data, t.size, name.c_str());
-    const auto cols = static_cast<std::size_t>(t.shape[1]);
-    return Linear{Matrix{name, t.data, input, cols}, Int8TensorView{},
-                  bias.empty() ? nullptr : vector(bias, cols)};
+                          std::size_t input, std::size_t output = 0) -> Linear {
+    return detail::loadLinear<Linear>(reg, name, bias, input, output);
   };
-  const auto norm = [&](const std::string& prefix) {
-    return Norm{vector(prefix + "_scale", dim), vector(prefix + "_bias", dim)};
+  const auto norm = [&](const std::string& prefix) -> Norm {
+    return Norm{reg.vector(prefix + "_scale", dim), reg.vector(prefix + "_bias", dim)};
   };
-  const std::string emb_name =
-      (i8_names.count("Wemb") || names.count("Wemb")) ? "Wemb" : "decoder_Wemb";
-  if (const auto i8_it = i8_names.find(emb_name); i8_it != i8_names.end()) {
-    validateInt8(*i8_it->second, emb_name.c_str());
-    int8_embedding_ = *i8_it->second;
-    if (int8_embedding_.shape.size() != 2 ||
-        int8_embedding_.shape[1] != static_cast<std::int64_t>(dim) ||
-        int8_embedding_.shape[0] < 2)
-      throw std::invalid_argument("SSRU invalid target embedding");
-    vocab_size_ = static_cast<std::size_t>(int8_embedding_.shape[0]);
-  } else {
-    embedding_ = get(emb_name);
-    if (embedding_.shape.size() != 2 ||
-        embedding_.shape[1] != static_cast<std::int64_t>(dim) ||
-        embedding_.shape[0] < 2)
-      throw std::invalid_argument("SSRU invalid target embedding");
-    finite(embedding_.data, embedding_.size, "embedding");
-    vocab_size_ = static_cast<std::size_t>(embedding_.shape[0]);
-  }
-  const auto& bias = get("decoder_ff_logit_out_b");
+  reg.loadEmbedding("Wemb", "decoder_Wemb", dim, "SSRU invalid target embedding",
+                    "embedding", embedding_, int8_embedding_, vocab_size_);
+  const auto& bias = reg.getFp("decoder_ff_logit_out_b");
   const auto vocab = static_cast<std::int64_t>(vocab_size_);
   if (bias.shape != std::vector<std::int64_t>{vocab} &&
       bias.shape != std::vector<std::int64_t>{1, vocab})
@@ -416,21 +205,7 @@ Decoder::Decoder(Config config, const std::vector<NamedTensor>& weights,
     layer.ffn_norm = norm(p + "_ffn_ffn_ln");
     layers_.push_back(std::move(layer));
   }
-  frequency_.resize(dim);
-  offset_.resize(dim);
-  if (names.count("position_frequency") || names.count("position_offset")) {
-    const auto* frequency = vector("position_frequency", dim);
-    const auto* offset = vector("position_offset", dim);
-    std::copy_n(frequency, dim, frequency_.data());
-    std::copy_n(offset, dim, offset_.data());
-  } else {
-    const auto half = dim / 2;
-    const double pi = std::acos(-1.0);
-    for (std::size_t i = 0; i < dim; ++i) {
-      frequency_[i] = static_cast<float>(std::pow(1e-4, static_cast<double>(i % half) / (half - 1)));
-      offset_[i] = static_cast<float>((i / half) * pi / 2);
-    }
-  }
+  reg.loadPositionConstants(dim, frequency_, offset_);
 
 #ifdef MTRAN_SSRU_PACKED
   if (packed::backend() != nullptr && dim >= 32 && dim % 32 == 0 && vocab_size_ >= 9) {
@@ -446,45 +221,29 @@ Decoder::Decoder(Config config, const std::vector<NamedTensor>& weights,
       if (!all_packable) break;
     }
     if (all_packable) {
-      const auto packMat = [](const Linear& l, bool force_separate) -> PackedDecMat {
-        PackedDecMat pm;
-        pm.rows = l.weight.rows;
-        pm.cols = l.weight.cols;
-        const bool fuse = kUseFusedBias && !force_separate;
-        if (l.int8_weight.data) {
-          pm.weight = std::make_unique<packed::Weight>(packed::Weight::packInt8(
-              l.int8_weight.data, l.int8_weight.scale, pm.rows, pm.cols,
-              fuse ? l.bias : nullptr, fuse ? nullptr : l.bias, true));
-          pm.extra_bias = nullptr;
-        } else {
-          pm.weight = std::make_unique<packed::Weight>(l.weight.data, pm.rows, pm.cols);
-          pm.extra_bias = l.bias;
-        }
-        return pm;
-      };
       std::vector<PackedDecLayer> packed_layers;
       packed_layers.reserve(layers_.size());
       for (std::size_t li = 0; li < layers_.size(); ++li) {
         const auto& l = layers_[li];
         PackedDecLayer pl;
-        pl.gate = packMat(l.gate, false);
-        if (kUseFusedBias && li == 0) pl.gate_step0 = packMat(l.gate, true);
-        pl.state = packMat(l.state, false);
+        pl.gate = detail::packLinearMat(l.gate, false);
+        if (detail::kUseFusedBias && li == 0) pl.gate_step0 = detail::packLinearMat(l.gate, true);
+        pl.state = detail::packLinearMat(l.state, false);
         pl.rnn_ln_scale = l.rnn_norm.scale;
         pl.rnn_ln_bias = l.rnn_norm.bias;
-        pl.query = packMat(l.query, false);
-        if (kUseFusedBias && li == 0) pl.query_step0 = packMat(l.query, true);
-        pl.attn = packMat(l.attention, false);
+        pl.query = detail::packLinearMat(l.query, false);
+        if (detail::kUseFusedBias && li == 0) pl.query_step0 = detail::packLinearMat(l.query, true);
+        pl.attn = detail::packLinearMat(l.attention, false);
         pl.attn_ln_scale = l.attention_norm.scale;
         pl.attn_ln_bias = l.attention_norm.bias;
         pl.ffn.reserve(l.ffn.size());
-        for (const auto& f : l.ffn) pl.ffn.push_back(packMat(f, false));
+        for (const auto& f : l.ffn) pl.ffn.push_back(detail::packLinearMat(f, false));
         pl.ffn_ln_scale = l.ffn_norm.scale;
         pl.ffn_ln_bias = l.ffn_norm.bias;
         packed_layers.push_back(std::move(pl));
       }
       native_ = std::make_unique<NativeState>(
-          ops::PosTable::create(frequency_.data(), offset_.data(), dim, kPosTableMaxPos),
+          ops::PosTable::create(frequency_.data(), offset_.data(), dim, detail::kPosTableMaxPos),
           std::move(packed_layers), embedding_, int8_embedding_, output_bias_,
           vocab_size_, dim);
     }
@@ -624,28 +383,8 @@ void Decoder::decode(const Request& r, LinearBackend backend, Workspace& w, Math
         const auto* keys = r.keys[layer_index].data;
         const auto* values = r.values[layer_index].data;
         if (math.attention) math.attention(math.context,w.query_.data(),keys,values,config_.heads,head_dim,r.source_length,w.context_.data());
-        else {
-        for (std::size_t head = 0; head < config_.heads; ++head) {
-          for (std::size_t s = 0; s < r.source_length; ++s) {
-            float score = 0;
-            for (std::size_t k = 0; k < head_dim; ++k)
-              score += w.query_[head * head_dim + k] * keys[(head * head_dim + k) * r.source_length + s];
-            w.scores_[s] = score * attention_scale;
-          }
-          finite(w.scores_.data(), r.source_length, "attention scores");
-          const float maximum = *std::max_element(w.scores_.begin(), w.scores_.end());
-          float total = 0;
-          for (auto& score : w.scores_) { score = std::exp(score - maximum); total += score; }
-          if (!std::isfinite(total) || total <= 0) throw std::runtime_error("SSRU invalid softmax");
-          for (auto& score : w.scores_) score /= total;
-          for (std::size_t k = 0; k < head_dim; ++k) {
-            float sum = 0;
-            for (std::size_t s = 0; s < r.source_length; ++s)
-              sum += w.scores_[s] * values[(head * r.source_length + s) * head_dim + k];
-            w.context_[head * head_dim + k] = sum;
-          }
-        }
-        }
+        else scalarCrossAttention(w.query_.data(), keys, values, config_.heads, head_dim,
+                                  r.source_length, attention_scale, w.scores_.data(), w.context_.data());
         finite(w.context_.data(), dim, "attention context");
         linear(layer.attention, w.context_.data(), w.output_.data());
         for (std::size_t j = 0; j < dim; ++j) w.x_[j] += w.output_[j];
@@ -867,7 +606,6 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
 
     const float emb_scale = static_cast<float>(std::sqrt(static_cast<double>(dim)));
     const float attn_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
-    bool shortlist_union_dirty = true;
 
     std::size_t pcore_phys = 1;
     std::size_t max_step_threads = 1;
@@ -882,9 +620,9 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
     }
 #else
     (void)max_threads;
-#endif
     (void)pcore_phys;
     (void)q4_threads;
+#endif
     const std::size_t score_threads = max_step_threads;
     s.scores.resize(multiply(score_threads, max_src_len));
 
@@ -909,7 +647,6 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
         for (std::size_t l = 0; l < depth; ++l) {
           std::fill_n(s.cells.data() + l * cap_dim + slot * dim, dim, 0.0f);
         }
-        shortlist_union_dirty = true;
       }
       const std::size_t needed_scores = multiply(score_threads, max_src_len);
       if (s.scores.size() < needed_scores) s.scores.resize(needed_scores);
@@ -938,7 +675,6 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
         const bool hit_max = (s.slot_pos[m] >= s.slot_loop_max[m]);
         if (hit_eos) s.slot_results[m].ended_with_eos = true;
         if (hit_eos || hit_max) {
-          shortlist_union_dirty = true;
           clearSlotReq(s.slot_reqs[m]);
           retireSlot(req_idx, m);
           if (next_req < initial_count) {
@@ -1011,7 +747,6 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
 
       const std::size_t q_chunks = dim / 32;
       const std::size_t rnn_chunks = 2 * q_chunks;
-      (void)shortlist_union_dirty;
 
       while (active > 0) {
         if (active == 1 && active_submitted &&
@@ -1035,7 +770,6 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
           if (s.slot_reqs[m].candidate_count == 0) any_full = true;
           else any_short = true;
         }
-        const bool shortlist_only = (!any_full && any_short);
         const bool fuse_q4_in_team = (any_full && !any_short && step_threads == q4_threads);
         if (fuse_q4_in_team && !q4_scratch_reserved) {
           native_->getFullVocab().reserveBatchScratch(s.q4_batch_ws, b_cap, max_step_threads);
@@ -1061,9 +795,9 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
               const std::size_t cb = (chunks * tid) / subteam;
               const std::size_t ce = (chunks * (tid + 1)) / subteam;
               if (cb < ce) {
-                runDecMultiplySlice(pm, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
-                                    active, dst, pm.cols, s.relu_maxs.data() + tid * active,
-                                    relu, cb * 32, ce * 32);
+                detail::runMultiplySlice(pm, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
+                                         active, dst, pm.cols, s.relu_maxs.data() + tid * active,
+                                         relu, cb * 32, ce * 32);
               }
             }
             return subteam;
@@ -1077,7 +811,7 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
               native_->pos_table.addScaledEmbed(nullptr, 0.0f, 0, dst);
             } else {
               const auto tok = static_cast<std::size_t>(s.slot_prev_token[m]);
-              if (pos < kPosTableMaxPos) {
+              if (pos < detail::kPosTableMaxPos) {
                 if (int8_embedding_.data) {
                   native_->pos_table.addScaledEmbedInt8(
                       int8_embedding_.data + tok * dim, int8_embedding_.scale, emb_scale, pos, dst);
@@ -1101,8 +835,8 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
           // 2. Decoder layers.
           for (std::size_t li = 0; li < depth; ++li) {
             const auto& pl = native_->layers[li];
-            const bool use_step0_all = (kUseFusedBias && li == 0 && all_pos0);
-            const bool use_step0_mixed = (kUseFusedBias && li == 0 && any_pos0 && !all_pos0);
+            const bool use_step0_all = (detail::kUseFusedBias && li == 0 && all_pos0);
+            const bool use_step0_mixed = (detail::kUseFusedBias && li == 0 && any_pos0 && !all_pos0);
 
             // 2a. SSRU recurrent gate + state sharing one activation quantization.
             const PackedDecMat& gate_mat = use_step0_all ? pl.gate_step0 : pl.gate;
@@ -1112,14 +846,14 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
               const std::size_t ge = (rnn_chunks * (tid + 1)) / r_sub;
               if (gb < q_chunks) {
                 const std::size_t le = std::min(ge, q_chunks);
-                runDecMultiplySlice(gate_mat, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
-                                    active, s.gate.data(), dim, nullptr, false, gb * 32, le * 32);
+                detail::runMultiplySlice(gate_mat, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
+                                         active, s.gate.data(), dim, nullptr, false, gb * 32, le * 32);
               }
               if (ge > q_chunks) {
                 const std::size_t lb = std::max(gb, q_chunks) - q_chunks;
                 const std::size_t le = ge - q_chunks;
-                runDecMultiplySlice(pl.state, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
-                                    active, s.update.data(), dim, nullptr, false, lb * 32, le * 32);
+                detail::runMultiplySlice(pl.state, s.a_q.data(), s.a_scales.data(), s.a_zps.data(),
+                                         active, s.update.data(), dim, nullptr, false, lb * 32, le * 32);
               }
             }
             if (use_step0_mixed) {
@@ -1127,9 +861,9 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
               if (tid == 0) {
                 for (std::size_t m = 0; m < active; ++m) {
                   if (s.slot_pos[m] == 0) {
-                    runDecMultiplySlice(pl.gate_step0, s.a_q.data() + m * dim, &s.a_scales[m],
-                                        &s.a_zps[m], 1, s.gate.data() + m * dim, dim,
-                                        nullptr, false, 0, dim);
+                    detail::runMultiplySlice(pl.gate_step0, s.a_q.data() + m * dim, &s.a_scales[m],
+                                             &s.a_zps[m], 1, s.gate.data() + m * dim, dim,
+                                             nullptr, false, 0, dim);
                   }
                 }
               }
@@ -1158,9 +892,9 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
               if (tid == 0) {
                 for (std::size_t m = 0; m < active; ++m) {
                   if (s.slot_pos[m] == 0) {
-                    runDecMultiplySlice(pl.query_step0, s.a_q.data() + m * dim, &s.a_scales[m],
-                                        &s.a_zps[m], 1, s.query.data() + m * dim, dim,
-                                        nullptr, false, 0, dim);
+                    detail::runMultiplySlice(pl.query_step0, s.a_q.data() + m * dim, &s.a_scales[m],
+                                             &s.a_zps[m], 1, s.query.data() + m * dim, dim,
+                                             nullptr, false, 0, dim);
                   }
                 }
               }
@@ -1323,9 +1057,7 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
         // FullVocabQ4 uses up to q4_threads (P-cores + HT siblings) cleanly outside the layer team
         // when not fused inside the team (e.g., active < 4 or mixed full/shortlist batch).
         if (any_full && !fuse_q4_in_team) {
-          if (shortlist_only) {
-            // Unreachable, keeps structure explicit.
-          } else if (!any_short) {
+          if (!any_short) {
             native_->getFullVocab().argMaxBatch(s.x.data(), active, dim,
                                                 s.chosen_tokens.data(), q4_threads);
           } else {
@@ -1347,7 +1079,6 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
     (void)max_threads;
     (void)active_submitted;
 #endif
-    (void)shortlist_union_dirty;
 
     // Scalar / LinearBackend continuous-batching fallback.
     if (s.scores.size() < max_src_len) s.scores.resize(max_src_len);
@@ -1369,8 +1100,9 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
         }
         return;
       }
-      scalarLinearBatch(l.weight, l.int8_weight, l.bias,
-                        input + m * l.weight.rows, 1, output + m * l.weight.cols);
+      detail::scalarLinearRows(l.weight, l.int8_weight, l.bias,
+                               input + m * l.weight.rows, 1, output + m * l.weight.cols,
+                               "decoder scalar linear");
     };
 
     while (active > 0) {
@@ -1434,29 +1166,8 @@ void Decoder::decodeBatchImpl(const Request* initial_requests, std::size_t initi
             math.attention(math.context, q_row, keys, values, heads, head_dim,
                            req.source_length, ctx_row);
           } else {
-            for (std::size_t h = 0; h < heads; ++h) {
-              for (std::size_t sp = 0; sp < req.source_length; ++sp) {
-                float score = 0.0f;
-                for (std::size_t k = 0; k < head_dim; ++k)
-                  score += q_row[h * head_dim + k] * keys[(h * head_dim + k) * req.source_length + sp];
-                s.scores[sp] = score * attn_scale;
-              }
-              finite(s.scores.data(), req.source_length, "attention scores");
-              const float mx = *std::max_element(s.scores.begin(), s.scores.begin() + static_cast<std::ptrdiff_t>(req.source_length));
-              float total = 0.0f;
-              for (std::size_t sp = 0; sp < req.source_length; ++sp) {
-                s.scores[sp] = std::exp(s.scores[sp] - mx);
-                total += s.scores[sp];
-              }
-              if (!std::isfinite(total) || total <= 0.0f) throw std::runtime_error("SSRU invalid softmax");
-              for (std::size_t sp = 0; sp < req.source_length; ++sp) s.scores[sp] /= total;
-              for (std::size_t k = 0; k < head_dim; ++k) {
-                float sum = 0.0f;
-                for (std::size_t sp = 0; sp < req.source_length; ++sp)
-                  sum += s.scores[sp] * values[(h * req.source_length + sp) * head_dim + k];
-                ctx_row[h * head_dim + k] = sum;
-              }
-            }
+            scalarCrossAttention(q_row, keys, values, heads, head_dim, req.source_length,
+                                 attn_scale, s.scores.data(), ctx_row);
           }
           finite(ctx_row, dim, "attention context");
 

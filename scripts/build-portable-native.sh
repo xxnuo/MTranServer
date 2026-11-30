@@ -50,7 +50,7 @@ vnni=()
 c++ --version | head -n 1
 if [[ $arch == x64 ]]; then
   # Only isolated TUs enable VNNI/AVX-512 VNNI (no LTO); packed.cc performs runtime CPU dispatch.
-  c++ "${common[@]}" -mavx2 -mavxvnni -mfma -isystem native/ssru/third_party/xsimd/include \
+  c++ "${common[@]}" -mavx2 -mavxvnni -mfma \
     -c native/ssru/packed_vnni.cc -o "$build/packed-vnni.o"
   vnni=(-DMTRAN_SSRU_HAVE_VNNI)
   packed+=("$build/packed-vnni.o")

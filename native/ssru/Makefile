@@ -5,7 +5,7 @@ TEST_FLAGS = -std=c++20 -Wall -Wextra -Werror -Wpedantic -ffp-contract=off -pthr
 SOURCES = ssru.cc ssru_test.cc
 OUTPUT = .tmp
 
-.PHONY: test sanitize packed-test packed-sanitize packed-vnni-test packed-vnni-sanitize ops-test ops-sanitize
+.PHONY: test sanitize packed-test packed-sanitize packed-vnni-test packed-vnni-sanitize ops-test ops-sanitize encoder-test encoder-sanitize
 
 $(OUTPUT):
 	mkdir -p $(OUTPUT)
@@ -36,10 +36,16 @@ ops-test: $(OUTPUT)/ops-test
 ops-sanitize: $(OUTPUT)/ops-sanitize
 	./$(OUTPUT)/ops-sanitize
 
-$(OUTPUT)/ssru-test: $(SOURCES) ssru.h Makefile | $(OUTPUT)
+encoder-test: $(OUTPUT)/encoder-test
+	./$(OUTPUT)/encoder-test
+
+encoder-sanitize: $(OUTPUT)/encoder-sanitize
+	./$(OUTPUT)/encoder-sanitize
+
+$(OUTPUT)/ssru-test: $(SOURCES) ssru.h common.h Makefile | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-$(OUTPUT)/ssru-test-sanitize: $(SOURCES) ssru.h Makefile | $(OUTPUT)
+$(OUTPUT)/ssru-test-sanitize: $(SOURCES) ssru.h common.h Makefile | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer $(SOURCES) $(LDFLAGS) -o $@
 
 $(OUTPUT)/pcore_pool.o: pcore_pool.cc pcore_pool.h Makefile | $(OUTPUT)
@@ -61,16 +67,16 @@ $(OUTPUT)/packed-test-no-vnni-sanitize: packed.cc packed_test.cc packed.h kleidi
 	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_SSRU_NO_VNNI -DMTRAN_SSRU_NO_DOTPROD -fsanitize=address,undefined -fno-omit-frame-pointer packed.cc packed_test.cc $(OUTPUT)/pcore_pool-sanitize.o $(LDFLAGS) -o $@
 
 $(OUTPUT)/packed-vnni.o: packed_vnni.cc packed.h Makefile | $(OUTPUT)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -Wno-unused-parameter -mavx2 -mavxvnni -mfma -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -mavx2 -mavxvnni -mfma -c $< -o $@
 
 $(OUTPUT)/packed-vnni-sanitize.o: packed_vnni.cc packed.h Makefile | $(OUTPUT)
-	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -Wno-unused-parameter -mavx2 -mavxvnni -mfma -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -mavx2 -mavxvnni -mfma -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
 
 $(OUTPUT)/packed-avx512vnni.o: packed_avx512vnni.cc packed.h Makefile | $(OUTPUT)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -Wno-unused-parameter -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -c $< -o $@
 
 $(OUTPUT)/packed-avx512vnni-sanitize.o: packed_avx512vnni.cc packed.h Makefile | $(OUTPUT)
-	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -Wno-unused-parameter -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
 
 $(OUTPUT)/packed-vnni-test: packed.cc packed_test.cc packed.h kleidi.h pcore_pool.h Makefile $(OUTPUT)/pcore_pool.o $(OUTPUT)/packed-vnni.o $(OUTPUT)/packed-avx512vnni.o | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_SSRU_HAVE_VNNI -DMTRAN_SSRU_HAVE_AVX512VNNI packed.cc packed_test.cc $(OUTPUT)/pcore_pool.o $(OUTPUT)/packed-vnni.o $(OUTPUT)/packed-avx512vnni.o $(LDFLAGS) -o $@
@@ -83,3 +89,9 @@ $(OUTPUT)/ops-test: pcore_pool.cc ops.cc ops_test.cc pcore_pool.h ops.h Makefile
 
 $(OUTPUT)/ops-sanitize: pcore_pool.cc ops.cc ops_test.cc pcore_pool.h ops.h Makefile | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer pcore_pool.cc ops.cc ops_test.cc $(LDFLAGS) -o $@
+
+$(OUTPUT)/encoder-test: pcore_pool.cc ops.cc packed.cc ssru.cc encoder.cc encoder_test.cc pcore_pool.h ops.h packed.h ssru.h encoder.h common.h Makefile | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_SSRU_PACKED pcore_pool.cc ops.cc packed.cc ssru.cc encoder.cc encoder_test.cc $(LDFLAGS) -o $@
+
+$(OUTPUT)/encoder-sanitize: pcore_pool.cc ops.cc packed.cc ssru.cc encoder.cc encoder_test.cc pcore_pool.h ops.h packed.h ssru.h encoder.h common.h Makefile | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_SSRU_PACKED -fsanitize=address,undefined -fno-omit-frame-pointer pcore_pool.cc ops.cc packed.cc ssru.cc encoder.cc encoder_test.cc $(LDFLAGS) -o $@

@@ -32,14 +32,13 @@ test.skipIf(!supported)('packed SSRU exact and ORT-saturating goldens with basel
       writeFileSync(probe, '');
       if (spawnSync(compiler, ['-mavx2', '-mavxvnni', '-mfma', '-c', probe, '-o', path.join(directory, 'probe.o')], { stdio: 'ignore' }).status === 0) {
         const object = path.join(directory, 'vnni.o');
-        run([...common, '-Wno-unused-parameter', '-mavx2', '-mavxvnni', '-mfma',
-          '-I', path.join(root, 'native/ssru/third_party/xsimd/include'),
+        run([...common, '-mavx2', '-mavxvnni', '-mfma',
           '-c', path.join(root, 'native/ssru/packed_vnni.cc'), '-o', object]);
         vnni.push(object);
       }
       if (spawnSync(compiler, ['-mavx512f', '-mavx512bw', '-mavx512dq', '-mavx512vl', '-mavx512vnni', '-mfma', '-c', probe, '-o', path.join(directory, 'probe512.o')], { stdio: 'ignore' }).status === 0) {
         const object = path.join(directory, 'avx512.o');
-        run([...common, '-Wno-unused-parameter', '-mavx512f', '-mavx512bw', '-mavx512dq', '-mavx512vl', '-mavx512vnni', '-mfma',
+        run([...common, '-mavx512f', '-mavx512bw', '-mavx512dq', '-mavx512vl', '-mavx512vnni', '-mfma',
           '-c', path.join(root, 'native/ssru/packed_avx512vnni.cc'), '-o', object]);
         avx512.push(object);
       }

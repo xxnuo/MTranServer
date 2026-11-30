@@ -63,17 +63,16 @@ export function buildNative(): string | null {
       const vnni: string[] = [];
       const avx512: string[] = [];
       if (arch === 'x64' && (!windows || /clang-cl(?:\.exe)?$/i.test(compiler))) {
-        const include = path.join(root, 'native/ssru/third_party/xsimd/include');
         {
           const object = path.join(buildDirectory, windows ? 'packed-vnni.obj' : 'packed-vnni.o');
           const source = path.join(root, 'native/ssru/packed_vnni.cc');
           // Preserve VNNI kernel in its own TU (no cross-TU LTO); failure keeps exact AVX2.
           const result = spawnSync(compiler, windows ? [
             '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
-            ...target, '/clang:-mavx2', '/clang:-mavxvnni', '/clang:-mfma', '/I', include, '/c', source, `/Fo${object}`,
+            ...target, '/clang:-mavx2', '/clang:-mavxvnni', '/clang:-mfma', '/c', source, `/Fo${object}`,
           ] : [
             '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
-            ...target, '-mavx2', '-mavxvnni', '-mfma', '-I', include, '-c', source, '-o', object,
+            ...target, '-mavx2', '-mavxvnni', '-mfma', '-c', source, '-o', object,
           ], { encoding: 'utf8', env });
           if (result.status === 0) vnni.push(object);
           else console.warn(`[native] VNNI compilation unavailable; retaining exact AVX2: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);

@@ -66,6 +66,46 @@ void* data(const OrtApi* api, const OrtValue* value) {
   check(api, api->GetTensorMutableData(const_cast<OrtValue*>(value), &raw));
   return raw;
 }
+struct TokenInputs {
+  const int64_t* x = nullptr;
+  size_t x_len = 0;
+  int64_t eos = 0;
+  const int64_t* cand = nullptr;
+  size_t cand_len = 0;
+};
+const OrtValue* getInputTensor(const OrtApi* api, OrtKernelContext* context, size_t index) {
+  const OrtValue* value = nullptr;
+  check(api, api->KernelContext_GetInput(context, index, &value));
+  if (!value) throw std::runtime_error("Missing SSRU input");
+  return value;
+}
+TokenInputs readTokenInputs(const OrtApi* api, OrtKernelContext* context, size_t expectedCount) {
+  size_t count = 0;
+  check(api, api->KernelContext_GetInputCount(context, &count));
+  if (count != expectedCount) throw std::runtime_error("SSRU runtime input count mismatch");
+  const auto* x = getInputTensor(api, context, 0);
+  const auto* eos = getInputTensor(api, context, 1);
+  const auto* candidates = getInputTensor(api, context, 2);
+  const auto xs = shape(api, x), es = shape(api, eos), cs = shape(api, candidates);
+  if (xs.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || xs.dims.size() != 1 || xs.size == 0 ||
+      es.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || es.dims != std::vector<int64_t>{1} ||
+      cs.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || cs.dims.size() != 1)
+    throw std::runtime_error("Invalid SSRU token input shape");
+  TokenInputs in;
+  in.x = static_cast<const int64_t*>(data(api, x));
+  in.x_len = xs.size;
+  in.eos = *static_cast<const int64_t*>(data(api, eos));
+  in.cand = cs.size ? static_cast<const int64_t*>(data(api, candidates)) : nullptr;
+  in.cand_len = cs.size;
+  return in;
+}
+void writeTokenOutput(const OrtApi* api, OrtKernelContext* context, const std::vector<int64_t>& tokens) {
+  const int64_t dims[] = {static_cast<int64_t>(tokens.size())};
+  OrtValue* result = nullptr;
+  check(api, api->KernelContext_GetOutput(context, 0, dims, 1, &result));
+  if (!tokens.empty())
+    std::memcpy(data(api, result), tokens.data(), tokens.size() * sizeof(int64_t));
+}
 mtran::ssru::TensorView floatView(const OrtApi* api, const OrtValue* value) {
   auto s = shape(api, value);
   if (s.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) throw std::runtime_error("SSRU invalid tensor type: expected float tensor");
@@ -509,22 +549,18 @@ struct Kernel {
     check(k.api,k.api->InvokeOp(v.context,k.mm,vi,2,vo,1));
   }
   void compute(OrtKernelContext* context) {
-    size_t count;
-    check(api, api->KernelContext_GetInputCount(context, &count));
-    if (count != inputCount) throw std::runtime_error("SSRU runtime input count mismatch");
-    const auto get = [&](size_t index) { const OrtValue* value = nullptr; check(api, api->KernelContext_GetInput(context, index, &value)); if (!value) throw std::runtime_error("Missing SSRU input"); return value; };
-    const auto* x = get(0); const auto* eos = get(1); const auto* candidates = get(2);
-    const auto xs = shape(api, x), es = shape(api, eos), cs = shape(api, candidates);
-    if (xs.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || xs.dims.size() != 1 || xs.size == 0 ||
-        es.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || es.dims != std::vector<int64_t>{1} ||
-        cs.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || cs.dims.size() != 1) throw std::runtime_error("Invalid SSRU token input shape");
+    const auto in = readTokenInputs(api, context, inputCount);
     mtran::ssru::Request request;
-    request.source_length = xs.size;
-    request.eos_id = *static_cast<const int64_t*>(data(api, eos));
-    request.candidate_ids = cs.size ? static_cast<const int64_t*>(data(api, candidates)) : nullptr; request.candidate_count = cs.size;
+    request.source_length = in.x_len;
+    request.eos_id = in.eos;
+    request.candidate_ids = in.cand;
+    request.candidate_count = in.cand_len;
     const auto& cfg = decoder->config();
     const auto depth = cfg.depth;
-    for (size_t i = 0; i < depth; ++i) { request.keys.push_back(floatView(api, get(3 + i))); request.values.push_back(floatView(api, get(3 + depth + i))); }
+    for (size_t i = 0; i < depth; ++i) {
+      request.keys.push_back(floatView(api, getInputTensor(api, context, 3 + i)));
+      request.values.push_back(floatView(api, getInputTensor(api, context, 3 + depth + i)));
+    }
     struct ThreadScratch {
       mtran::ssru::Workspace workspace;
       Invocation invocation;
@@ -581,14 +617,14 @@ struct Kernel {
     } guard{invocation, activeRuns};
     mtran::ssru::LinearBackend backend{&invocation, linear};
 #ifdef MTRAN_SSRU_PACKED
-    if (cs.size > 0 && shortlist) {
+    if (in.cand_len > 0 && shortlist) {
       backend.argmax_shortlist = [](void* raw, const float* x_vec, size_t, const float*, const float*,
                                     const int64_t* cids, size_t ccount) {
         auto& inv = *static_cast<Invocation*>(raw);
         if (!inv.workspace) inv.workspace = std::make_unique<mtran::ssru::packed::Workspace>();
         return inv.kernel->shortlist->argmax(x_vec, cids, ccount, *inv.workspace, true);
       };
-    } else if (cs.size == 0 && fullVocab) {
+    } else if (in.cand_len == 0 && fullVocab) {
       backend.argmax_full = [](void* raw, const float* x_vec, size_t) {
         auto& inv = *static_cast<Invocation*>(raw);
         if (!inv.workspace) inv.workspace = std::make_unique<mtran::ssru::packed::Workspace>();
@@ -600,10 +636,7 @@ struct Kernel {
     backend.matmul_pair = linearPair;
     decoder->decode(request, backend, workspace,
                     {&invocation, normalizeAligned, sigmoidAligned, sinAligned, attentionAligned});
-    const auto& tokens = workspace.tokens();
-    const int64_t dims[] = {static_cast<int64_t>(tokens.size())}; OrtValue* result = nullptr;
-    check(api, api->KernelContext_GetOutput(context, 0, dims, 1, &result));
-    std::memcpy(data(api, result), tokens.data(), tokens.size() * sizeof(int64_t));
+    writeTokenOutput(api, context, workspace.tokens());
   }
 };
 
@@ -1121,31 +1154,9 @@ struct TranslateKernel final : public mtran::onnx_async::SsruTranslateKernel {
   }
 
   void compute(OrtKernelContext* context) {
-    size_t count = 0;
-    check(api, api->KernelContext_GetInputCount(context, &count));
-    if (count != inputCount) throw std::runtime_error("SSRU runtime input count mismatch");
-    const auto get = [&](size_t index) {
-      const OrtValue* value = nullptr;
-      check(api, api->KernelContext_GetInput(context, index, &value));
-      if (!value) throw std::runtime_error("Missing SSRU input");
-      return value;
-    };
-    const auto* x = get(0);
-    const auto* eos = get(1);
-    const auto* candidates = get(2);
-    const auto xs = shape(api, x), es = shape(api, eos), cs = shape(api, candidates);
-    if (xs.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || xs.dims.size() != 1 || xs.size == 0 ||
-        es.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || es.dims != std::vector<int64_t>{1} ||
-        cs.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 || cs.dims.size() != 1)
-      throw std::runtime_error("Invalid SSRU token input shape");
-    if (!candInput && cs.size != 0)
+    const auto in = readTokenInputs(api, context, inputCount);
+    if (!candInput && in.cand_len != 0)
       throw std::runtime_error("Standard graph requires empty candidates");
-
-    const int64_t* xPtr = static_cast<const int64_t*>(data(api, x));
-    const size_t xLen = xs.size;
-    const int64_t eosVal = *static_cast<const int64_t*>(data(api, eos));
-    const int64_t* candPtr = cs.size ? static_cast<const int64_t*>(data(api, candidates)) : nullptr;
-    const size_t candLen = cs.size;
 
     activeRuns.fetch_add(1, std::memory_order_relaxed);
     struct ActiveGuard {
@@ -1162,13 +1173,9 @@ struct TranslateKernel final : public mtran::onnx_async::SsruTranslateKernel {
 #endif
 
     std::vector<std::vector<std::int64_t>> outVecs;
-    translateBatch(&xPtr, &xLen, candInput ? &candPtr : nullptr,
-                   candInput ? &candLen : nullptr, 1, eosVal, outVecs, maxThreads);
-    const auto& tokens = outVecs[0];
-    const int64_t dims[] = {static_cast<int64_t>(tokens.size())};
-    OrtValue* result = nullptr;
-    check(api, api->KernelContext_GetOutput(context, 0, dims, 1, &result));
-    std::memcpy(data(api, result), tokens.data(), tokens.size() * sizeof(int64_t));
+    translateBatch(&in.x, &in.x_len, candInput ? &in.cand : nullptr,
+                   candInput ? &in.cand_len : nullptr, 1, in.eos, outVecs, maxThreads);
+    writeTokenOutput(api, context, outVecs[0]);
   }
 };
 
