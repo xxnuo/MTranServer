@@ -105,19 +105,36 @@ export function buildHyMt3Vulkan(required = false): string | null {
   const stagingDir = `${outputDir}.hy-mt3-build-${process.pid}`;
 
   try {
-    const shaderCompiler = findShaderCompiler();
-    if (!shaderCompiler) {
-      throw new Error('glslc / glslangValidator not found (install shaderc or glslang-tools)');
+    const shaderDir = path.join(root, 'native/hy-mt3/vulkan_shaders');
+    const emitHeader = process.env.HY_MT3_VULKAN_EMIT_HEADER?.trim();
+    if (emitHeader) {
+      const shaderCompiler = findShaderCompiler();
+      if (!shaderCompiler) {
+        throw new Error('glslc / glslangValidator not found (install shaderc or glslang-tools)');
+      }
+      mkdirSync(path.dirname(emitHeader), { recursive: true });
+      compileShadersToHeader(shaderCompiler, shaderDir, emitHeader);
+      console.log(`[hy-mt3-vulkan] Emitted ${emitHeader}`);
+      return emitHeader;
     }
+
     const cxx = findCompiler();
     if (!cxx) {
       throw new Error('C++ compiler (g++/clang++) not found');
     }
 
     mkdirSync(stagingDir, { recursive: true });
-    const shaderDir = path.join(root, 'native/hy-mt3/vulkan_shaders');
     const spvHeader = path.join(stagingDir, 'vulkan_shaders_spv.h');
-    compileShadersToHeader(shaderCompiler, shaderDir, spvHeader);
+    const prebuiltHeader = process.env.HY_MT3_VULKAN_PREBUILT_HEADER?.trim();
+    if (prebuiltHeader) {
+      writeFileSync(spvHeader, readFileSync(prebuiltHeader));
+    } else {
+      const shaderCompiler = findShaderCompiler();
+      if (!shaderCompiler) {
+        throw new Error('glslc / glslangValidator not found (install shaderc or glslang-tools)');
+      }
+      compileShadersToHeader(shaderCompiler, shaderDir, spvHeader);
+    }
 
     const stagedBin = path.join(stagingDir, workerName);
     const source = path.join(root, 'native/hy-mt3/vulkan_llm.cc');

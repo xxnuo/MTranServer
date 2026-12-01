@@ -39,7 +39,7 @@ COPY native/hy-mt3 ./native/hy-mt3
 RUN bun scripts/build-native.ts && \
     node -e 'const a=require("./dist/onnx-async-linux-"+process.arch+".node"); if(a.ssruVersion!==1||a.llmVersion!==1) process.exit(1)'
 
-FROM node:22-bookworm AS vulkan-builder
+FROM debian:trixie-slim AS spirv-builder
 ARG DEBIAN_MIRROR
 RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && apt-get update && apt-get install -y --no-install-recommends \
@@ -48,8 +48,16 @@ RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/
 WORKDIR /native
 COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
 COPY scripts/build-hy-mt3-vulkan.ts ./scripts/build-hy-mt3-vulkan.ts
+COPY native/hy-mt3/vulkan_shaders ./native/hy-mt3/vulkan_shaders
+RUN HY_MT3_VULKAN_EMIT_HEADER=/native/vulkan_shaders_spv.h bun scripts/build-hy-mt3-vulkan.ts
+
+FROM node:22-bookworm AS vulkan-builder
+WORKDIR /native
+COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=spirv-builder /native/vulkan_shaders_spv.h ./vulkan_shaders_spv.h
+COPY scripts/build-hy-mt3-vulkan.ts ./scripts/build-hy-mt3-vulkan.ts
 COPY native/hy-mt3 ./native/hy-mt3
-RUN HY_MT3_VULKAN_SKIP_CHECK=1 bun scripts/build-hy-mt3-vulkan.ts && test -x /native/dist/vulkan/hy-mt3-vulkan-worker
+RUN HY_MT3_VULKAN_PREBUILT_HEADER=/native/vulkan_shaders_spv.h HY_MT3_VULKAN_SKIP_CHECK=1 bun scripts/build-hy-mt3-vulkan.ts && test -x /native/dist/vulkan/hy-mt3-vulkan-worker
 
 FROM node:22-bookworm-slim AS runtime
 ARG DEBIAN_MIRROR
