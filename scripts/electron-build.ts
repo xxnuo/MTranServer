@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'child_process'
+import { execFileSync, spawn, spawnSync } from 'child_process'
 import { createRequire } from 'node:module'
 import path from 'path'
 import fs from 'fs'
@@ -57,6 +57,14 @@ async function main() {
   // Build for Node (bundles dependencies, produces dist/main.js and dist/desktop.js)
   console.log('Building for Node with Bun...')
   await run(bunBin, ['run', 'build:node'])
+
+  const releaseCudaWorker = process.env.MTRAN_DESKTOP_CUDA_WORKER
+  const cudaWorker = `hy-mt3-cuda-worker${node.platform === 'win32' ? '.exe' : ''}`
+  if (releaseCudaWorker) {
+    assert.deepEqual(targets, [`${node.platform}-${node.arch}`], 'The release CUDA worker must match the desktop target')
+    fs.mkdirSync('dist/cuda', { recursive: true })
+    fs.copyFileSync(releaseCudaWorker, path.join('dist/cuda', cudaWorker))
+  }
 
   for (const target of targets) {
     const addon = path.join(root, 'dist', `onnx-async-${target}.node`)
@@ -139,6 +147,16 @@ async function main() {
 
   console.log('Building Electron app...')
   await run('node', args, { env })
+  if (releaseCudaWorker) {
+    const platform = node.platform === 'win32' ? 'win' : 'linux'
+    const unpacked = `${platform}${node.arch === 'arm64' ? '-arm64' : ''}-unpacked`
+    const packagedWorker = path.join(root, pkg.build.directories.output, unpacked, 'resources/app/dist/cuda', cudaWorker)
+    const probe = spawnSync(packagedWorker, ['--check'], { encoding: 'utf8', timeout: 30_000 })
+    assert(probe.status === 0 && probe.stdout.startsWith('GPU_RUNTIME_OK') ||
+      probe.status === 1 && probe.stderr.includes('No CUDA device available'),
+    `Packaged CUDA worker cannot start: ${probe.error?.message ?? probe.stderr ?? probe.status}`)
+    console.log(`Packaged ${cudaWorker}: ${fs.statSync(packagedWorker).size} bytes`)
+  }
 }
 
 if (import.meta.main) main().catch((e) => {

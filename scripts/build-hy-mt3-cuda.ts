@@ -51,6 +51,11 @@ function detectCudaArchFlags(): string[] {
     }
     return flags;
   }
+  if (process.env.HY_MT3_CUDA_SKIP_CHECK === '1') {
+    return ['75', '80', '86', '87', '89', '90', '100', '110', '120', '121'].map(
+      cap => `-gencode=arch=compute_${cap},code=sm_${cap}`,
+    );
+  }
   const smi = spawnSync('nvidia-smi', ['--query-gpu=compute_cap', '--format=csv,noheader'], {
     encoding: 'utf8',
   });
@@ -84,8 +89,9 @@ export function buildHyMt3Cuda(required = false): string | null {
 
     const compile = spawnSync(
       nvcc,
-      ['-O3', '-std=c++17', ...archFlags, source, '-o', stagedBin],
-      { encoding: 'utf8', timeout: 180_000 }
+      ['-O3', '-std=c++17', '--cudart=static',
+        ...(process.platform === 'win32' ? ['-Xcompiler=/MT'] : []), ...archFlags, source, '-o', stagedBin],
+      { encoding: 'utf8', timeout: 600_000 }
     );
     if (compile.status !== 0) {
       throw new Error(compile.error?.message || compile.stderr.trim() || compile.stdout.trim() || 'nvcc compilation failed');

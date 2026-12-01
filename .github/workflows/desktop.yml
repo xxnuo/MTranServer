@@ -116,6 +116,12 @@ jobs:
           echo "Syncing version to ${VERSION}"
           bun run bump ${VERSION}
 
+      - name: Prepare desktop CUDA worker
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        uses: ./.github/actions/prepare-desktop-cuda
+        with:
+          arch: ${{ matrix.arch }}
+
       - name: Build Desktop
         run: bun run build:electron -- --${{ matrix.arch }}
 
