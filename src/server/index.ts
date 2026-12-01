@@ -426,7 +426,6 @@ export async function startServer({ handleSignals = true, signal, warmup = false
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeIdleConnections?.();
-        server.closeAllConnections?.();
       });
       await cleanupAllEngines();
     } finally {

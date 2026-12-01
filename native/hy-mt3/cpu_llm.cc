@@ -20,6 +20,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
 #endif
 
 #if defined(__linux__)
@@ -35,7 +37,11 @@ inline void cpuPause() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
   _mm_pause();
 #elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER) && !defined(__clang__)
+  __yield();
+#else
   asm volatile("yield" ::: "memory");
+#endif
 #else
   std::this_thread::yield();
 #endif

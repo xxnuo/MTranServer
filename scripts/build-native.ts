@@ -187,7 +187,8 @@ export function buildNative(): string | null {
       '-o', temporary,
     ], { encoding: 'utf8', env });
     if (result.status !== 0) {
-      return fallback(`Compilation failed: ${result.error?.message || result.stderr.trim() || result.stdout.trim() || `exit ${result.status}`}`);
+      const diagnostics = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join('\n');
+      return fallback(`Compilation failed: ${result.error?.message || diagnostics || `exit ${result.status}`}`);
     }
     renameSync(temporary, output);
     console.log(`[native] Built ${path.relative(root, output)}`);

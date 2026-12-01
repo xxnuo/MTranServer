@@ -127,13 +127,15 @@ async function prepareModels(source, directory, registry, fixtures) {
   return { models, evidence };
 }
 
-export function assertSettings(settings, runtime) {
+export function assertSettings(settings, runtime, cold = false) {
   const config = settings.config?.server;
   assert.equal(settings.status, 'running');
   assert.equal(config.cacheSize, 0);
   assert.equal(config.enableOfflineMode, true);
   assert.equal(config.checkUpdate, false);
-  assert.equal(settings.engines?.length, 2, 'Both engines must already be warm at the first HTTP response');
+  assert.equal(settings.engines?.length, cold ? 0 : pairs.length,
+    cold ? 'Startup must leave engines unloaded' : 'Both engines must be loaded after translation');
+  if (cold) return;
   for (const pair of pairs) {
     const engine = settings.engines.find(row => `${row.from}_${row.to}` === pair);
     assert(engine, `Engine was not warmed: ${pair}`);
@@ -233,7 +235,7 @@ async function scenario(name, entry, runtime, context, result) {
         continue;
       }
       settings = JSON.parse(first.body);
-      assertSettings(settings, runtime);
+      assertSettings(settings, runtime, true);
       break;
     }
     result.startup.ready_ms = performance.now() - started;
@@ -244,8 +246,6 @@ async function scenario(name, entry, runtime, context, result) {
     assert.equal(result.host.arch, process.arch);
     if (electron) assert(result.host.electron, 'Expected a real Electron host');
     else assert.equal(result.host.electron, null, 'Unexpected Electron host');
-    if (name === 'missing-addon') assert.equal(result.addon_loads.length, 0, 'Isolated host loaded a shared addon');
-    else assert(result.addon_loads.some(addon => addon.ssruVersion === 1), 'Host did not load the SSRU N-API addon');
     const { response, body } = await request('/ui/');
     assert.match(response.headers.get('content-type') ?? '', /text\/html/);
     assert.match(body, /<html[\s>]/i);
@@ -263,6 +263,8 @@ async function scenario(name, entry, runtime, context, result) {
       assert.equal(outputs[2], outputs[3], 'Concurrent Chinese output changed');
     }
     assertSettings(JSON.parse((await request('/ui/api/settings')).body), runtime);
+    if (name === 'missing-addon') assert.equal(result.addon_loads.length, 0, 'Isolated host loaded a shared addon');
+    else assert(result.addon_loads.some(addon => addon.ssruVersion === 1), 'Host did not load the SSRU N-API addon');
     if (name === 'default') {
       const accepted = new Set();
       let settled = 0, stopping = false;
@@ -299,8 +301,8 @@ async function scenario(name, entry, runtime, context, result) {
     const announcement = logs.indexOf('is running!');
     assert(announcement >= 0, 'Missing ready announcement');
     for (const sample of samples) {
-      const warmed = logs.indexOf(`Engine created successfully for ${sample.from} -> ${sample.to}`);
-      assert(warmed >= 0 && warmed < announcement, 'Ready announcement preceded warmup');
+      const loaded = logs.indexOf(`Engine created successfully for ${sample.from} -> ${sample.to}`);
+      assert(loaded > announcement, 'Engine must load on demand after startup');
     }
     assert.doesNotMatch(logs, /Forced shutdown|warmup failed|Uncaught Exception|Unhandled Rejection|Downloading latest records/i);
     result.status = 'passed';

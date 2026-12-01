@@ -18,11 +18,13 @@ test('CLI accepts Unicode/space paths and rejects ambiguous or invalid options',
   for (const value of ['0', '-1', 'NaN', '1.5', '2147483648']) assert.throws(() => options([`--timeout-ms=${value}`]));
 });
 
-test('first settings response requires both warm engines and the exact runtime', () => {
+test('settings show unloaded engines at startup and both exact runtimes after translation', () => {
   const settings = { status: 'running', config: { server: { cacheSize: 0, enableOfflineMode: true, checkUpdate: false } },
     engines: [{ from: 'en', to: 'zh-Hans', provider: 'cpu', runtime: 'native-ssru' },
       { from: 'zh-Hans', to: 'en', provider: 'cpu', runtime: 'native-ssru' }] };
   assertSettings(settings, 'native-ssru');
+  assertSettings({ ...settings, engines: [] }, 'native-ssru', true);
+  assert.throws(() => assertSettings(settings, 'native-ssru', true));
   assert.throws(() => assertSettings({ ...settings, engines: [] }, 'native-ssru'));
   assert.throws(() => assertSettings(settings, 'native-async'));
   settings.config.server.cacheSize = 1;

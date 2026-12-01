@@ -37,7 +37,8 @@ function simulatedBuild(platform: string, arch: string, options: {
       const vnni = args.some(arg => arg.endsWith('packed_vnni.cc'));
       const link = args.some(arg => arg.endsWith('addon.cc'));
       return { status: packed && options.packedFails || vnni && options.vnniFails || link && options.linkFails ? 1 : 0,
-        stdout: command === 'node' ? `22.23.5 ${arch}\n` : '', stderr: 'compiler diagnostic' };
+        stdout: command === 'node' ? `22.23.5 ${arch}\n` : link ? 'compiler source error' : '',
+        stderr: 'compiler diagnostic' };
     },
     (file: string) => {
       if (file.endsWith('node_api.h')) return options.missing !== 'headers' &&
@@ -111,6 +112,7 @@ test('packed compile failures retain InvokeOp and link failures remove stale add
     assert.equal(failed.output, null);
     assert(failed.removed.some(file => file.endsWith(`onnx-async-${platform}-x64.node`)));
     assert(failed.warnings.join('\n').includes('compiler diagnostic'));
+    assert(failed.warnings.join('\n').includes('compiler source error'));
   }
   assert.equal(simulatedBuild('freebsd', 'x64').output, null);
   assert.equal(simulatedBuild('win32', 'ia32').output, null);
