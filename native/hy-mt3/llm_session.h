@@ -23,9 +23,11 @@ struct LlmSessionOptions {
   int intraOpThreads = 0;          // 0 = auto heuristic
   int interOpThreads = 1;
   bool useLutGemm = false;         // mlas.use_lut_gemm = "1" when true
-  std::size_t prefixCacheCapacity = 16;
+  std::size_t prefixCacheCapacity = 128;
   std::size_t memLimitMb = 0;
   std::string provider = "cpu";    // "cpu" | "webgpu" | "cuda" | "dml" | "coreml"
+  float moeTopKThreshold = 1.0f;   // 1.0 = fixed topK; < 1.0 = cumulative routing mass cutoff
+  int moeMinTopK = 2;
 };
 
 struct LlmTranslateRequest {
@@ -40,10 +42,14 @@ struct LlmTranslateRequest {
   std::vector<std::int64_t> draftIds;
   bool ngramSpeculative = true;
   std::size_t specDraftLen = 8;
+  float specJudgeMargin = 0.0f;    // 0.0 = lossless argmax; > 0 = judge logit margin
+  bool oneShotDraftPrefill = true;
 };
 
 struct LlmBatchTranslateItem {
+  std::vector<std::int64_t> prefixIds;
   std::vector<std::int64_t> suffixIds;
+  std::vector<std::int32_t> shortlistIds;
   std::vector<std::int64_t> draftIds;
   std::size_t maxNewTokens = 1024;
 };
@@ -57,6 +63,10 @@ struct LlmBatchTranslateRequest {
   float repetitionPenalty = -1.0f;  // < 0 uses manifest recommendedRepetitionPenalty or 1.0
   bool ngramSpeculative = true;
   std::size_t specDraftLen = 8;
+  float specJudgeMargin = 0.0f;    // 0.0 = lossless argmax; > 0 = judge logit margin
+  bool oneShotDraftPrefill = true;
+  float moeTopKThreshold = 1.0f;   // 1.0 = fixed topK; < 1.0 = cumulative routing mass cutoff
+  int moeMinTopK = 0;              // > 0 overrides session default moeMinTopK
 };
 
 struct LlmBatchTranslateStats {
@@ -191,7 +201,7 @@ class LlmSession {
 
   std::vector<std::int64_t> next_tokens_buf_;
 
-  std::size_t prefix_cache_capacity_ = 16;
+  std::size_t prefix_cache_capacity_ = 128;
   std::list<PrefixEntry> prefix_lru_;
 
   std::unique_ptr<DirectCpuLlmEngine> direct_engine_;

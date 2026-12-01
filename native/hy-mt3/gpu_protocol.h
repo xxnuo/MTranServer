@@ -503,10 +503,16 @@ struct FrameRequest {
   float repetitionPenalty = 1.0f;
   bool ngramSpeculative = true;
   std::uint32_t specDraftLen = 8;
+  float specJudgeMargin = 0.0f;
+  float moeTopKThreshold = 1.0f;
+  std::uint32_t moeMinTopK = 2;
+  bool oneShotDraftPrefill = true;
 };
 
 struct BatchFrameItem {
+  std::vector<std::int32_t> prefixIds;
   std::vector<std::int32_t> suffixIds;
+  std::vector<std::int32_t> shortlistIds;
   std::vector<std::int32_t> draftIds;
   std::uint32_t maxNewTokens = 1024;
 };
@@ -519,6 +525,10 @@ struct BatchFrameRequest {
   float repetitionPenalty = 1.0f;
   bool ngramSpeculative = true;
   std::uint32_t specDraftLen = 8;
+  float specJudgeMargin = 0.0f;
+  float moeTopKThreshold = 1.0f;
+  std::uint32_t moeMinTopK = 2;
+  bool oneShotDraftPrefill = true;
   std::vector<BatchFrameItem> items;
 };
 
@@ -530,6 +540,21 @@ inline void readFrameIntVec(std::vector<std::int32_t>& out) {
   if (len > 0 && !readExactFd(0, out.data(), static_cast<std::size_t>(len) * sizeof(std::int32_t))) {
     throw std::runtime_error("Unexpected EOF reading vector payload");
   }
+}
+
+inline void readExtendedScalarTrailer(
+    float& specJudgeMargin,
+    float& moeTopKThreshold,
+    std::uint32_t& moeMinTopK,
+    bool& oneShotDraftPrefill) {
+  std::uint32_t extFlags = 0;
+  if (!readExactFd(0, &specJudgeMargin, sizeof(specJudgeMargin)) ||
+      !readExactFd(0, &moeTopKThreshold, sizeof(moeTopKThreshold)) ||
+      !readExactFd(0, &moeMinTopK, sizeof(moeMinTopK)) ||
+      !readExactFd(0, &extFlags, sizeof(extFlags))) {
+    throw std::runtime_error("Unexpected EOF reading extended request trailer");
+  }
+  oneShotDraftPrefill = (extFlags & 1u) != 0;
 }
 
 inline void readSingleFrameBody(FrameRequest& req) {
@@ -548,7 +573,16 @@ inline void readSingleFrameBody(FrameRequest& req) {
   }
   req.ngramSpeculative = (flags & 1u) != 0;
   const std::uint32_t k = (flags >> 8) & 0xFFu;
-  req.specDraftLen = k > 0 ? k : 8u;
+  req.specDraftLen = (flags & 4u) != 0
+      ? std::min<std::uint32_t>(k, 64u)
+      : (k > 0 ? std::min<std::uint32_t>(k, 64u) : 8u);
+  req.specJudgeMargin = 0.0f;
+  req.moeTopKThreshold = 1.0f;
+  req.moeMinTopK = 2;
+  req.oneShotDraftPrefill = true;
+  if ((flags & 2u) != 0) {
+    readExtendedScalarTrailer(req.specJudgeMargin, req.moeTopKThreshold, req.moeMinTopK, req.oneShotDraftPrefill);
+  }
 }
 
 inline void readBatchFrameBody(BatchFrameRequest& req) {
@@ -571,15 +605,32 @@ inline void readBatchFrameBody(BatchFrameRequest& req) {
   }
   req.ngramSpeculative = (flags & 1u) != 0;
   const std::uint32_t k = (flags >> 8) & 0xFFu;
-  req.specDraftLen = k > 0 ? k : 8u;
+  req.specDraftLen = (flags & 4u) != 0
+      ? std::min<std::uint32_t>(k, 64u)
+      : (k > 0 ? std::min<std::uint32_t>(k, 64u) : 8u);
+  req.specJudgeMargin = 0.0f;
+  req.moeTopKThreshold = 1.0f;
+  req.moeMinTopK = 2;
+  req.oneShotDraftPrefill = true;
 
   req.items.resize(batchSize);
+  const bool hasPerItemMeta = (flags & 8u) != 0;
   for (std::uint32_t i = 0; i < batchSize; ++i) {
     readFrameIntVec(req.items[i].suffixIds);
     readFrameIntVec(req.items[i].draftIds);
     if (!readExactFd(0, &req.items[i].maxNewTokens, sizeof(req.items[i].maxNewTokens))) {
       throw std::runtime_error("Unexpected EOF reading batch item maxNewTokens");
     }
+    if (hasPerItemMeta) {
+      readFrameIntVec(req.items[i].prefixIds);
+      readFrameIntVec(req.items[i].shortlistIds);
+    } else {
+      req.items[i].prefixIds.clear();
+      req.items[i].shortlistIds.clear();
+    }
+  }
+  if ((flags & 2u) != 0) {
+    readExtendedScalarTrailer(req.specJudgeMargin, req.moeTopKThreshold, req.moeMinTopK, req.oneShotDraftPrefill);
   }
 }
 
