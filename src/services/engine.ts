@@ -153,6 +153,7 @@ export interface TranslateServiceOptions {
   variantSpec?: string;
   glossary?: HyMt3GlossaryInput;
   context?: string;
+  strict?: boolean;
 }
 
 function resolveHyMt3SpecForLlm(config: Config, variantSpec?: string): string | false | undefined {
@@ -223,12 +224,20 @@ function shouldUseHyMt3Backend(config: Config, options?: TranslateServiceOptions
 function needsPivotTranslation(
   fromLang: string,
   toLang: string,
-  backendMode: 'auto' | 'bergamot' | 'hy-mt3' = 'auto'
+  options?: TranslateServiceOptions
 ): boolean {
+  if (options?.strict && options.backend === 'hy-mt3') {
+    if (!isHyMt3LanguageSupported(fromLang) || !isHyMt3LanguageSupported(toLang)) {
+      throw Object.assign(new Error(`Unsupported Hy-MT3 language pair: ${fromLang} -> ${toLang}`), { status: 400 });
+    }
+    return false;
+  }
+
   if (fromLang === 'en' || toLang === 'en') {
     return false;
   }
 
+  const backendMode = options?.backend;
   if (backendMode === 'hy-mt3') {
     return !(fromLang !== toLang && isHyMt3LanguageSupported(fromLang) && isHyMt3LanguageSupported(toLang));
   }
@@ -708,8 +717,7 @@ async function translateSegmentBatch(
   options?: TranslateServiceOptions
 ): Promise<string[]> {
   if (fromLang === toLang) return texts;
-  const backendMode = options?.backend ?? 'auto';
-  if (!needsPivotTranslation(fromLang, toLang, backendMode)) {
+  if (!needsPivotTranslation(fromLang, toLang, options)) {
     return translateSingleLanguageBatch(fromLang, toLang, texts, isHTML, options);
   }
   const intermediate = await translateSingleLanguageBatch(fromLang, 'en', texts, isHTML, options);
@@ -786,8 +794,7 @@ async function translateSegment(
     return text;
   }
 
-  const backendMode = options?.backend ?? 'auto';
-  if (!needsPivotTranslation(fromLang, toLang, backendMode)) {
+  if (!needsPivotTranslation(fromLang, toLang, options)) {
     return translateSingleLanguageText(fromLang, toLang, text, isHTML, options);
   }
 
@@ -859,7 +866,7 @@ export async function translateWithPivot(
           try {
             return await translateSegment(seg.language, toLang, seg.text, isHTML, options);
           } catch (error) {
-            if (isGenerationLimitError(error)) throw error;
+            if (options?.strict || isGenerationLimitError(error)) throw error;
             logger.error(`Failed to translate segment: ${error}`);
             return seg.text;
           }
@@ -912,7 +919,7 @@ async function translateLongText(
         try {
           return await translateSegment(fromLang, toLang, segment, false, options);
         } catch (error) {
-          if (isGenerationLimitError(error)) throw error;
+          if (options?.strict || isGenerationLimitError(error)) throw error;
           logger.error(`Failed to translate sentence ${i + 1}: ${error}`);
           return segment;
         }

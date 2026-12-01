@@ -1,6 +1,7 @@
 import { Controller, Post, Body, Route, Tags, SuccessResponse, Header, Query, Path } from 'tsoa';
 import { extractAuthHeaderToken, UnauthorizedError } from '@/middleware/auth.js';
 import { normalizeLangPair, translatePluginText } from './common.js';
+import { resolvePluginModelOptions } from './llm.controller.js';
 
 export interface DeeplxTranslateRequest {
   text: string;
@@ -39,7 +40,8 @@ export function extractDeeplxToken(options: DeeplxAuthOptions): string {
 
 export async function handleDeeplxTranslate(
   body: DeeplxTranslateRequest,
-  options: DeeplxAuthOptions = {}
+  options: DeeplxAuthOptions = {},
+  mtModel?: unknown
 ): Promise<DeeplxTranslateResponse> {
   const { getConfig } = await import('@/config/index.js');
   const apiToken = getConfig().apiToken;
@@ -52,8 +54,9 @@ export async function handleDeeplxTranslate(
     throw Object.assign(new Error('Invalid request parameters'), { status: 422 });
   }
 
+  const translateOptions = resolvePluginModelOptions(mtModel);
   const { from: sourceLang, to: targetLang } = await normalizeLangPair(body.source_lang, body.target_lang);
-  const result = await translatePluginText(sourceLang, targetLang, body.text, false);
+  const result = await translatePluginText(sourceLang, targetLang, body.text, false, translateOptions);
 
   return {
     alternatives: [],
@@ -74,10 +77,11 @@ export class DeeplxController extends Controller {
   public async translate(
     @Body() body: DeeplxTranslateRequest,
     @Header('Authorization') authorization?: string,
-    @Query('token') tokenQuery?: string
+    @Query('token') tokenQuery?: string,
+    @Query('mt_model') mtModel?: unknown
   ): Promise<DeeplxTranslateResponse> {
     try {
-      return await handleDeeplxTranslate(body, { authorization, tokenQuery });
+      return await handleDeeplxTranslate(body, { authorization, tokenQuery }, mtModel);
     } catch (err: any) {
       if (err?.status) this.setStatus(err.status);
       throw err;
@@ -89,10 +93,11 @@ export class DeeplxController extends Controller {
   public async translatePath(
     @Body() body: DeeplxTranslateRequest,
     @Header('Authorization') authorization?: string,
-    @Query('token') tokenQuery?: string
+    @Query('token') tokenQuery?: string,
+    @Query('mt_model') mtModel?: unknown
   ): Promise<DeeplxTranslateResponse> {
     try {
-      return await handleDeeplxTranslate(body, { authorization, tokenQuery });
+      return await handleDeeplxTranslate(body, { authorization, tokenQuery }, mtModel);
     } catch (err: any) {
       if (err?.status) this.setStatus(err.status);
       throw err;
@@ -105,10 +110,11 @@ export class DeeplxController extends Controller {
     @Path() token: string,
     @Body() body: DeeplxTranslateRequest,
     @Header('Authorization') authorization?: string,
-    @Query('token') tokenQuery?: string
+    @Query('token') tokenQuery?: string,
+    @Query('mt_model') mtModel?: unknown
   ): Promise<DeeplxTranslateResponse> {
     try {
-      return await handleDeeplxTranslate(body, { pathToken: token, authorization, tokenQuery });
+      return await handleDeeplxTranslate(body, { pathToken: token, authorization, tokenQuery }, mtModel);
     } catch (err: any) {
       if (err?.status) this.setStatus(err.status);
       throw err;

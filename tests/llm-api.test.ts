@@ -1002,6 +1002,22 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
       assert.equal(tDebugMt.status, 200);
       assert.equal((await tDebugMt.json()).result, 'mt:en->zh-Hans:Debug');
 
+      const deeplx = (model, source = 'en') => fetch(base + '/deeplx?mt_model=' + model, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ source_lang: source, target_lang: 'zh-CN', text: 'Hello' }),
+      });
+      for (const [model, expected] of [
+        ['balanced', 'hy:1.8b:en->zh-Hans:Hello'],
+        ['accurate', 'hy:30b-a3b:en->zh-Hans:Hello'],
+        ['fast', 'mt:en->zh-Hans:Hello'],
+      ]) {
+        const response = await deeplx(model);
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).data, expected);
+      }
+      assert.equal((await deeplx('balanced', 'qaa')).status, 400);
+
       // 5. /models keeps returning only the 3 public tier models
       const m1 = await (await fetch(base + '/models')).json();
       assert.equal(m1.object, 'list');

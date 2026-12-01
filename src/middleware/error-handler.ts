@@ -36,10 +36,10 @@ export function errorHandler() {
       return;
     }
 
-    if (isBadJson) {
+    if (isBadJson || status === 400) {
       res.status(400).json({
         error: 'Bad Request',
-        message: 'Invalid JSON payload',
+        message: isBadJson ? 'Invalid JSON payload' : err?.message,
         requestId,
       });
       return;

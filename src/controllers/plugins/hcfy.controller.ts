@@ -1,5 +1,6 @@
-import { Controller, Post, Body, Route, Tags, Security, SuccessResponse } from 'tsoa';
+import { Controller, Post, Body, Query, Route, Tags, Security, SuccessResponse } from 'tsoa';
 import { createLangMapper, detectCjkOrFallback, translatePluginBatch } from './common.js';
+import { resolvePluginModelOptions } from './llm.controller.js';
 
 interface HcfyTranslateRequest {
   name?: string;
@@ -55,7 +56,11 @@ export class HcfyController extends Controller {
   @Post('/')
   @Security('api_token')
   @SuccessResponse('200', 'Success')
-  public async translate(@Body() body: HcfyTranslateRequest): Promise<HcfyTranslateResponse> {
+  public async translate(
+    @Body() body: HcfyTranslateRequest,
+    @Query('mt_model') mtModel?: unknown
+  ): Promise<HcfyTranslateResponse> {
+    const options = resolvePluginModelOptions(mtModel);
     if (!body.destination || body.destination.length === 0) {
       throw new Error('Missing destination language');
     }
@@ -82,7 +87,7 @@ export class HcfyController extends Controller {
     }
     const results = new Array<string>(paragraphs.length).fill('');
     if (activeTexts.length > 0) {
-      const translated = await translatePluginBatch(detectedSourceLang, targetLang, activeTexts, false);
+      const translated = await translatePluginBatch(detectedSourceLang, targetLang, activeTexts, false, options);
       for (let i = 0; i < activeIndices.length; i++) {
         results[activeIndices[i]] = translated[i];
       }

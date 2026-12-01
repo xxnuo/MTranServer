@@ -15,7 +15,7 @@ async function isolated(script: string) {
   expect(code, stdout + stderr).toBe(0);
 }
 
-test('system, language, and all 6 plugin controllers preserve schemas, auth, and fallbacks', async () => {
+test('system, language, and all 6 plugin controllers preserve schemas, auth, and support model selection', async () => {
   await isolated(`
     import { mock } from 'bun:test';
     import assert from 'node:assert/strict';
@@ -58,15 +58,18 @@ test('system, language, and all 6 plugin controllers preserve schemas, auth, and
       detectLanguage: async (text) => text.includes('hola') ? 'es' : 'en',
       detectLanguageWithConfidence: async (_text, minConf) => ({ language: 'en', confidence: Math.max(0.9, minConf) }),
     }));
+    const selectedOptions = [];
     mock.module('./src/services/index.ts', () => ({
       warmupEngines: async () => {},
       cleanupAllEngines: async () => {},
       getEngineRuntimes: () => [],
-      translateWithPivot: async (f, t, text, html) => {
+      translateWithPivot: async (f, t, text, html, options) => {
+        if (options) selectedOptions.push(options);
         if (text === 'FAIL_ITEM') throw new Error('item fail');
         return f + '->' + t + ':' + text + ':' + html;
       },
-      translateBatchWithPivot: async (f, t, texts, html) => {
+      translateBatchWithPivot: async (f, t, texts, html, options) => {
+        if (options) selectedOptions.push(options);
         if (texts.includes('TRIGGER_BATCH_FAIL')) throw new Error('batch fail');
         return texts.map(s => f + '->' + t + ':' + s + ':' + html);
       },
@@ -240,6 +243,62 @@ test('system, language, and all 6 plugin controllers preserve schemas, auth, and
         body: JSON.stringify({ from: 'en', to: 'ja' }),
       });
       assert.equal(kissMissing.status, 500);
+
+      assert.deepEqual(selectedOptions, []);
+      const deeplxBody = { text: 'hi', source_lang: 'en', target_lang: 'ja' };
+      const routes = [
+        ['/deepl', deeplxBody],
+        ['/deeplx', deeplxBody],
+        ['/deeplx/translate', deeplxBody],
+        ['/deeplx/tok-123/translate', deeplxBody],
+        ['/tok-123/translate', deeplxBody],
+        ['/google/language/translate/v2?token=tok-123', { q: 'hi', source: 'en', target: 'ja' }],
+        ['/google/translate_a/single?sl=en&tl=ja&q=hi&token=tok-123'],
+        ['/hcfy', { text: 'hi', destination: ['日语'] }],
+        ['/imme?token=tok-123', { source_lang: 'en', target_lang: 'ja', text_list: ['hi', ''] }],
+        ['/kiss', { from: 'en', to: 'ja', text: 'hi' }],
+        ['/kiss', { from: 'en', to: 'ja', texts: ['hi', 'bye'] }],
+      ];
+      for (const [route, body] of routes) {
+        const url = new URL(route, base);
+        url.searchParams.set('mt_model', 'balanced');
+        const headers = { 'content-type': 'application/json' };
+        if (!url.searchParams.has('token') && !url.pathname.includes('/tok-123/')) {
+          headers.authorization = 'Bearer tok-123';
+        }
+        const response = await fetch(url, {
+          method: body ? 'POST' : 'GET',
+          headers,
+          body: JSON.stringify(body),
+        });
+        assert.equal(response.status, 200, route + ': ' + await response.text());
+        assert.deepEqual(selectedOptions.splice(0), [{ backend: 'hy-mt3', variantSpec: '1.8b', strict: true }], route);
+      }
+
+      const explicitImme = (text_list) => fetch(base + '/imme?token=tok-123&mt_model=accurate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ source_lang: 'en', target_lang: 'ja', text_list }),
+      });
+      const retried = await explicitImme(['TRIGGER_BATCH_FAIL', '']);
+      assert.equal(retried.status, 200);
+      assert.equal((await retried.json()).translations[0].text, 'auto->ja:TRIGGER_BATCH_FAIL:false');
+      const accurate = { backend: 'hy-mt3', variantSpec: '30b-a3b', strict: true };
+      assert.deepEqual(selectedOptions.splice(0), [accurate, accurate]);
+      assert.equal((await explicitImme(['TRIGGER_BATCH_FAIL', 'FAIL_ITEM'])).status, 500);
+      assert.deepEqual(selectedOptions.splice(0), [accurate, accurate, accurate]);
+
+      for (const query of ['mt_model=', 'mt_model=unknown', 'mt_model=fast&mt_model=accurate']) {
+        const response = await fetch(base + '/tok-123/translate?' + query, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(deeplxBody),
+        });
+        assert.equal(response.status, 400);
+        assert.match((await response.json()).message, /mt_model/);
+      }
+      assert.deepEqual(selectedOptions, []);
+      assert.equal((await fetch(base + '/google/translate_a/single?sl=en&tl=ja&q=hi&mt_model=unknown')).status, 401);
     } finally {
       await server.stop();
       await rm(root, { recursive: true, force: true });

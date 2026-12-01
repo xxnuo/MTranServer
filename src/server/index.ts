@@ -380,7 +380,7 @@ export function createApp(): Express {
       const authorization = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
       const q = req.query as Record<string, unknown>;
       const tokenQuery = typeof q.token === 'string' ? q.token : undefined;
-      const result = await handleDeeplxTranslate(req.body, { pathToken, authorization, tokenQuery });
+      const result = await handleDeeplxTranslate(req.body, { pathToken, authorization, tokenQuery }, q.mt_model);
       res.json(result);
     } catch (error) {
       next(error);

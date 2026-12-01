@@ -8,6 +8,7 @@ import { VALID_PAIR_RE } from '@/converter/fs-utils.js';
 import { HY_MT3_LANGUAGES, resolveHyMt3Language } from '@/hy-mt3/languages.js';
 import type { HyMt3ChatMessage, HyMt3GlossaryInput } from '@/hy-mt3-bridge.js';
 import { UnauthorizedError, extractRequestToken, verifyApiToken } from '@/middleware/auth.js';
+import type { TranslateServiceOptions } from '@/services/engine.js';
 import { getDetector, getServices } from './common.js';
 
 export type LlmBackendKind = 'bergamot' | 'hy-mt3';
@@ -400,6 +401,18 @@ export function resolveLlmModelSpec(
     modelFrom,
     modelTo,
   };
+}
+
+export function resolvePluginModelOptions(rawModel: unknown): TranslateServiceOptions | undefined {
+  if (rawModel === undefined) return undefined;
+
+  const model = typeof rawModel === 'string' ? rawModel.trim().toLowerCase() : '';
+  if (model !== 'fast' && model !== 'balanced' && model !== 'accurate') {
+    throw Object.assign(new Error('mt_model must be fast, balanced or accurate'), { status: 400 });
+  }
+
+  const { backend, variantSpec } = resolveLlmModelSpec(model);
+  return { backend, ...(variantSpec ? { variantSpec } : {}), strict: true };
 }
 
 export function flattenLlmMessageContent(content: unknown): string {

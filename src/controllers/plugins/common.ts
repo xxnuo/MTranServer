@@ -99,9 +99,9 @@ export async function translateBatchWithItemFallback(
   to: string,
   items: string[],
   html = false,
-  errorLabel = 'Plugin'
+  errorLabel = 'Plugin',
+  options?: import('@/services/engine.js').TranslateServiceOptions
 ): Promise<string[]> {
-  const { translateWithPivot, translateBatchWithPivot } = await getServices();
   const output = new Array<string>(items.length);
   const validIndices: number[] = [];
   const validTexts: string[] = [];
@@ -119,7 +119,7 @@ export async function translateBatchWithItemFallback(
   if (validTexts.length === 0) return output;
 
   try {
-    const results = await translateBatchWithPivot(from, to, validTexts, html);
+    const results = await translatePluginBatch(from, to, validTexts, html, options);
     for (let i = 0; i < validIndices.length; i++) {
       output[validIndices[i]] = results[i];
     }
@@ -129,8 +129,9 @@ export async function translateBatchWithItemFallback(
       validIndices.map(async (origIdx, j) => {
         const text = validTexts[j];
         try {
-          output[origIdx] = await translateWithPivot(from, to, text, html);
+          output[origIdx] = await translatePluginText(from, to, text, html, options);
         } catch (err) {
+          if (options?.strict) throw err;
           logger.error(`${errorLabel} translation failed at index ${origIdx}: ${err}`);
           output[origIdx] = text;
         }
