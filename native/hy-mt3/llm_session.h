@@ -44,6 +44,9 @@ struct LlmTranslateRequest {
   std::size_t specDraftLen = 8;
   float specJudgeMargin = 0.0f;    // 0.0 = lossless argmax; > 0 = judge logit margin
   bool oneShotDraftPrefill = true;
+  float specJudgeStrictMargin = 0.0f;     // > 0: strict margin when max_prob >= 0.85
+  float specJudgeUncertainMargin = 0.0f;  // > 0: wider margin when max_prob < 0.65
+  bool specFullPassAccept = false;
 };
 
 struct LlmBatchTranslateItem {
@@ -67,6 +70,9 @@ struct LlmBatchTranslateRequest {
   bool oneShotDraftPrefill = true;
   float moeTopKThreshold = 1.0f;   // 1.0 = fixed topK; < 1.0 = cumulative routing mass cutoff
   int moeMinTopK = 0;              // > 0 overrides session default moeMinTopK
+  float specJudgeStrictMargin = 0.0f;     // > 0: strict margin when max_prob >= 0.85
+  float specJudgeUncertainMargin = 0.0f;  // > 0: wider margin when max_prob < 0.65
+  bool specFullPassAccept = false;
 };
 
 struct LlmBatchTranslateStats {

@@ -507,6 +507,9 @@ struct FrameRequest {
   float moeTopKThreshold = 1.0f;
   std::uint32_t moeMinTopK = 2;
   bool oneShotDraftPrefill = true;
+  float specJudgeStrictMargin = 0.0f;
+  float specJudgeUncertainMargin = 0.0f;
+  bool specFullPassAccept = false;
 };
 
 struct BatchFrameItem {
@@ -529,6 +532,9 @@ struct BatchFrameRequest {
   float moeTopKThreshold = 1.0f;
   std::uint32_t moeMinTopK = 2;
   bool oneShotDraftPrefill = true;
+  float specJudgeStrictMargin = 0.0f;
+  float specJudgeUncertainMargin = 0.0f;
+  bool specFullPassAccept = false;
   std::vector<BatchFrameItem> items;
 };
 
@@ -557,6 +563,41 @@ inline void readExtendedScalarTrailer(
   oneShotDraftPrefill = (extFlags & 1u) != 0;
 }
 
+inline void readExtendedSpecTrailer(
+    float& strictMargin,
+    float& uncertainMargin,
+    bool& fullPassAccept) {
+  std::uint32_t extFlags2 = 0;
+  if (!readExactFd(0, &strictMargin, sizeof(strictMargin)) ||
+      !readExactFd(0, &uncertainMargin, sizeof(uncertainMargin)) ||
+      !readExactFd(0, &extFlags2, sizeof(extFlags2))) {
+    throw std::runtime_error("Unexpected EOF reading extended spec trailer");
+  }
+  fullPassAccept = (extFlags2 & 1u) != 0;
+}
+
+inline void resolveSpecAdaptiveEnv(
+    float& strictMargin,
+    float& uncertainMargin,
+    bool& fullPassAccept) noexcept {
+  auto readEnvF = [](const char* name, float cur) noexcept -> float {
+    if (cur > 0.0f) return cur;
+    const char* raw = std::getenv(name);
+    if (!raw || !raw[0]) return cur;
+    char* end = nullptr;
+    const float v = std::strtof(raw, &end);
+    return (end != raw && std::isfinite(v) && v >= 0.0f) ? v : cur;
+  };
+  strictMargin = readEnvF("MTRAN_LLM_SPEC_STRICT_MARGIN", strictMargin);
+  uncertainMargin = readEnvF("MTRAN_LLM_SPEC_UNCERTAIN_MARGIN", uncertainMargin);
+  if (!fullPassAccept) {
+    const char* raw = std::getenv("MTRAN_LLM_SPEC_FULL_PASS");
+    if (raw && (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y')) {
+      fullPassAccept = true;
+    }
+  }
+}
+
 inline void readSingleFrameBody(FrameRequest& req) {
   readFrameIntVec(req.prefixIds);
   readFrameIntVec(req.suffixIds);
@@ -580,8 +621,14 @@ inline void readSingleFrameBody(FrameRequest& req) {
   req.moeTopKThreshold = 1.0f;
   req.moeMinTopK = 2;
   req.oneShotDraftPrefill = true;
+  req.specJudgeStrictMargin = 0.0f;
+  req.specJudgeUncertainMargin = 0.0f;
+  req.specFullPassAccept = false;
   if ((flags & 2u) != 0) {
     readExtendedScalarTrailer(req.specJudgeMargin, req.moeTopKThreshold, req.moeMinTopK, req.oneShotDraftPrefill);
+  }
+  if ((flags & 16u) != 0) {
+    readExtendedSpecTrailer(req.specJudgeStrictMargin, req.specJudgeUncertainMargin, req.specFullPassAccept);
   }
 }
 
@@ -612,6 +659,9 @@ inline void readBatchFrameBody(BatchFrameRequest& req) {
   req.moeTopKThreshold = 1.0f;
   req.moeMinTopK = 2;
   req.oneShotDraftPrefill = true;
+  req.specJudgeStrictMargin = 0.0f;
+  req.specJudgeUncertainMargin = 0.0f;
+  req.specFullPassAccept = false;
 
   req.items.resize(batchSize);
   const bool hasPerItemMeta = (flags & 8u) != 0;
@@ -631,6 +681,9 @@ inline void readBatchFrameBody(BatchFrameRequest& req) {
   }
   if ((flags & 2u) != 0) {
     readExtendedScalarTrailer(req.specJudgeMargin, req.moeTopKThreshold, req.moeMinTopK, req.oneShotDraftPrefill);
+  }
+  if ((flags & 16u) != 0) {
+    readExtendedSpecTrailer(req.specJudgeStrictMargin, req.specJudgeUncertainMargin, req.specFullPassAccept);
   }
 }
 
