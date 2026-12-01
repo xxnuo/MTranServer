@@ -1111,7 +1111,8 @@ void DirectCpuLlmEngine::forwardTokens(
     int moe_min_topk,
     std::int32_t* out_next_tokens,
     float* out_max_logits,
-    float* out_target_logits) {
+    float* out_target_logits,
+    float* out_max_probs) {
   if (M == 0) return;
   ensureTokenScratch(M);
 
@@ -1136,37 +1137,42 @@ void DirectCpuLlmEngine::forwardTokens(
   pool_->setSpinning(true, use_hybrid_dyn);
   const auto par = pool_->invoker(active_w);
 
-  std::vector<std::size_t> local_wpos(M);
+  local_wpos_.resize(M);
   for (std::size_t t = 0; t < M; ++t) {
-    local_wpos[t] = kv_write_pos[t] - slot_prefix_lens_[slot_ids[t]];
+    local_wpos_[t] = kv_write_pos[t] - slot_prefix_lens_[slot_ids[t]];
   }
 
   // Group multi-token same-slot attention once per forwardTokens call (prefill / spec-verify).
-  struct SlotAttnGroup {
-    std::size_t slot = 0;
-    std::vector<const float*> q_ptrs;
-    std::vector<float*> attn_ptrs;
-    std::vector<std::size_t> valid_suf_lens;
-    std::size_t max_suf_len = 0;
-  };
-  std::vector<SlotAttnGroup> slot_attn_groups;
   bool use_slot_batch_attn = false;
+  std::size_t num_slot_groups = 0;
   if (M >= 2) {
-    std::unordered_map<std::size_t, std::size_t> slot_map;
-    slot_attn_groups.reserve(M);
+    slot_group_map_.assign(k_caches_.size(), std::numeric_limits<std::size_t>::max());
     for (std::size_t t = 0; t < M; ++t) {
       const std::size_t s = slot_ids[t];
-      auto [it, inserted] = slot_map.emplace(s, slot_attn_groups.size());
-      if (inserted) {
-        slot_attn_groups.push_back(SlotAttnGroup{s, {}, {}, {}, 0});
+      if (slot_group_map_[s] == std::numeric_limits<std::size_t>::max()) {
+        slot_group_map_[s] = num_slot_groups++;
+      } else {
+        use_slot_batch_attn = true;
       }
-      auto& g = slot_attn_groups[it->second];
-      g.q_ptrs.push_back(q_.data() + t * q_dim);
-      g.attn_ptrs.push_back(attn_.data() + t * q_dim);
-      const std::size_t vsuf = local_wpos[t] + 1;
-      g.valid_suf_lens.push_back(vsuf);
-      g.max_suf_len = std::max(g.max_suf_len, vsuf);
-      if (g.q_ptrs.size() >= 2) use_slot_batch_attn = true;
+    }
+    if (use_slot_batch_attn) {
+      if (slot_attn_groups_.size() < num_slot_groups) slot_attn_groups_.resize(num_slot_groups);
+      for (std::size_t g = 0; g < num_slot_groups; ++g) {
+        slot_attn_groups_[g].q_ptrs.clear();
+        slot_attn_groups_[g].attn_ptrs.clear();
+        slot_attn_groups_[g].valid_suf_lens.clear();
+        slot_attn_groups_[g].max_suf_len = 0;
+      }
+      for (std::size_t t = 0; t < M; ++t) {
+        const std::size_t s = slot_ids[t];
+        auto& g = slot_attn_groups_[slot_group_map_[s]];
+        g.slot = s;
+        g.q_ptrs.push_back(q_.data() + t * q_dim);
+        g.attn_ptrs.push_back(attn_.data() + t * q_dim);
+        const std::size_t vsuf = local_wpos_[t] + 1;
+        g.valid_suf_lens.push_back(vsuf);
+        g.max_suf_len = std::max(g.max_suf_len, vsuf);
+      }
     }
   }
 
@@ -1196,7 +1202,8 @@ void DirectCpuLlmEngine::forwardTokens(
         nrm, H, xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
   }, active_w);
 
-  std::vector<std::uint16_t*> k_ptrs(M), v_ptrs(M);
+  k_ptrs_.resize(M);
+  v_ptrs_.resize(M);
 
   // 2. Transformer layers.
   for (std::size_t l = 0; l < L; ++l) {
@@ -1223,20 +1230,20 @@ void DirectCpuLlmEngine::forwardTokens(
     // 2b+2c. Fused HunyuanRoPEQKNorm + direct FP16 KV cache write.
     for (std::size_t t = 0; t < M; ++t) {
       const std::size_t s = slot_ids[t];
-      k_ptrs[t] = k_caches_[s][l].data();
-      v_ptrs[t] = v_caches_[s][l].data();
+      k_ptrs_[t] = k_caches_[s][l].data();
+      v_ptrs_[t] = v_caches_[s][l].data();
     }
     ops::ropeQkNormWriteKvF16(
         qkv_.data(), pos_ids, cos_, sin_, max_pos_, ly.qn, ly.kn,
-        M, nqh, nkvh, hd, eps, q_.data(), k_ptrs.data(), v_ptrs.data(),
-        kv_seq_cap_, local_wpos.data(), par, cfg_.qkNormBeforeRope);
+        M, nqh, nkvh, hd, eps, q_.data(), k_ptrs_.data(), v_ptrs_.data(),
+        kv_seq_cap_, local_wpos_.data(), par, cfg_.qkNormBeforeRope);
 
     // 2d. Causal GQA on shared prefix + FP16 suffix KV cache.
     if (M == 1) {
       const std::size_t slot = slot_ids[0];
       const std::size_t plen = slot_prefix_lens_[slot];
       const auto* pref = slot_prefixes_[slot].get();
-      const std::size_t suf_len = local_wpos[0] + 1;
+      const std::size_t suf_len = local_wpos_[0] + 1;
       const std::size_t total_len = plen + suf_len;
       if (total_len >= 256 && static_cast<std::size_t>(active_w) > nkvh) {
         const std::size_t num_splits = std::min<std::size_t>(4, (total_len + 63) / 64);
@@ -1291,12 +1298,12 @@ void DirectCpuLlmEngine::forwardTokens(
         }, active_w);
       }
     } else if (use_slot_batch_attn) {
-      const std::size_t total_tasks = slot_attn_groups.size() * nkvh;
+      const std::size_t total_tasks = num_slot_groups * nkvh;
       pool_->parallelForDynamic(total_tasks, 1, [&](int, std::size_t b, std::size_t e) {
         for (std::size_t task = b; task < e; ++task) {
           const std::size_t sg_idx = task / nkvh;
           const std::size_t kvh = task % nkvh;
-          const auto& sg = slot_attn_groups[sg_idx];
+          const auto& sg = slot_attn_groups_[sg_idx];
           const std::size_t slot = sg.slot;
           const std::size_t plen = slot_prefix_lens_[slot];
           const auto* pref = slot_prefixes_[slot].get();
@@ -1318,7 +1325,7 @@ void DirectCpuLlmEngine::forwardTokens(
           const std::size_t slot = slot_ids[t];
           const std::size_t plen = slot_prefix_lens_[slot];
           const auto* pref = slot_prefixes_[slot].get();
-          const std::size_t suf_len = local_wpos[t] + 1;
+          const std::size_t suf_len = local_wpos_[t] + 1;
           const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
           const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
           const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
@@ -1336,7 +1343,7 @@ void DirectCpuLlmEngine::forwardTokens(
         const std::size_t slot = slot_ids[t];
         const std::size_t plen = slot_prefix_lens_[slot];
         const auto* pref = slot_prefixes_[slot].get();
-        const std::size_t suf_len = local_wpos[t] + 1;
+        const std::size_t suf_len = local_wpos_[t] + 1;
         const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
         const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
         const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
@@ -1525,12 +1532,12 @@ void DirectCpuLlmEngine::forwardTokens(
                   return a < b;
                 });
 
-      std::vector<std::size_t> cursor = expert_offsets_;
+      moe_cursor_.assign(expert_offsets_.begin(), expert_offsets_.end());
       for (std::size_t t = 0; t < M; ++t) {
         const std::size_t kk = tok_route_k_[t];
         for (std::size_t k = 0; k < kk; ++k) {
           const std::size_t e = tok_route_exp_[t * top_k + k];
-          moe_entries_[cursor[e]++] = {t, tok_route_w_[t * top_k + k]};
+          moe_entries_[moe_cursor_[e]++] = {t, tok_route_w_[t * top_k + k]};
         }
       }
 
@@ -1540,11 +1547,11 @@ void DirectCpuLlmEngine::forwardTokens(
       }
 
       // Build per-token inverse map for lock-free parallel branch_ accumulation.
-      std::vector<std::size_t> tok_cur(M, 0);
+      moe_tok_cur_.resize(M);
       tok_partial_offsets_[0] = 0;
       for (std::size_t t = 0; t < M; ++t) {
         tok_partial_offsets_[t + 1] = tok_partial_offsets_[t] + tok_route_k_[t];
-        tok_cur[t] = tok_partial_offsets_[t];
+        moe_tok_cur_[t] = tok_partial_offsets_[t];
       }
       for (std::size_t idx = 0; idx < kActive; ++idx) {
         const std::size_t e = active_experts_[idx];
@@ -1554,13 +1561,13 @@ void DirectCpuLlmEngine::forwardTokens(
         for (std::size_t j = 0; j < Me; ++j) {
           const std::size_t tok = moe_entries_[e_beg + j].token;
           const float w = moe_entries_[e_beg + j].weight;
-          tok_partial_refs_[tok_cur[tok]++] = {p_base + j, w};
+          tok_partial_refs_[moe_tok_cur_[tok]++] = {p_base + j, w};
         }
       }
 
       // When kActive < 2*threads and M <= 2, split within each expert by N-tiles so all active cores stay saturated.
       const std::size_t nt = static_cast<std::size_t>(active_w);
-      if (kActive > 0 && kActive < nt * 2 && M <= 2 && is_q4 && (moe_I % 64) == 0) {
+      if (kActive > 0 && kActive < nt * 2 && M <= 2 && (moe_I % 64) == 0) {
         const std::size_t gu_chunk = 256;
         const std::size_t gu_chunks_per_exp = (moe_I + gu_chunk - 1) / gu_chunk;
         pool_->parallelForDynamic(kActive * gu_chunks_per_exp, 1, [&](int, std::size_t b, std::size_t e_end) {
@@ -1605,23 +1612,41 @@ void DirectCpuLlmEngine::forwardTokens(
             if (fused_gu) {
               const std::uint8_t* gu_q = e_base;
               const void* gu_s = gu_q + gate_q_bytes;
-              ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
-              ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, moe_I + cb, moe_I + ce, gu_dst, 2 * moe_I);
+              if (is_q4) {
+                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
+                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, moe_I + cb, moe_I + ce, gu_dst, 2 * moe_I);
+              } else {
+                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
+                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, moe_I + cb, moe_I + ce, gu_dst, 2 * moe_I);
+              }
             } else {
               const std::uint8_t* gate_q = e_base;
               const void* gate_s = gate_q + gate_q_bytes;
               const std::uint8_t* up_q = e_base + gate_bytes;
               const void* up_s = up_q + up_q_bytes;
-              ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
-              ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, fp16_sc, nullptr, cb, ce, gu_dst + moe_I, 2 * moe_I);
+              if (is_q4) {
+                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
+                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, fp16_sc, nullptr, cb, ce, gu_dst + moe_I, 2 * moe_I);
+              } else {
+                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
+                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, fp16_sc, nullptr, cb, ce, gu_dst + moe_I, 2 * moe_I);
+              }
             }
             for (std::size_t j = 0; j < Me; ++j) {
               const float* gj = gu_dst + j * 2 * moe_I + cb;
-              ops::swigluQuantizeBlock64EvenOdd(
-                  gj, gj + moe_I, clen,
-                  aq_dst + j * moe_I + cb,
-                  as_dst + j * nb_mi + (cb / 64),
-                  asum_dst + j * nb_mi + (cb / 64));
+              if (is_q4) {
+                ops::swigluQuantizeBlock64EvenOdd(
+                    gj, gj + moe_I, clen,
+                    aq_dst + j * moe_I + cb,
+                    as_dst + j * nb_mi + (cb / 64),
+                    asum_dst + j * nb_mi + (cb / 64));
+              } else {
+                ops::swigluQuantizeBlock64Mod4(
+                    gj, gj + moe_I, clen,
+                    aq_dst + j * moe_I + cb,
+                    as_dst + j * nb_mi + (cb / 64),
+                    asum_dst + j * nb_mi + (cb / 64));
+              }
             }
           }
         }, active_w);
@@ -1643,7 +1668,11 @@ void DirectCpuLlmEngine::forwardTokens(
             const std::int8_t* aq_dst = moe_split_aq_.data() + idx * 2 * moe_I;
             const float* as_dst = moe_split_as_.data() + idx * 2 * nb_mi;
             const std::int32_t* asum_dst = moe_split_asum_.data() + idx * 2 * nb_mi;
-            ops::matmulQ4Block64Range(aq_dst, as_dst, asum_dst, Me, moe_I, down_q, down_s, fp16_sc, nullptr, rb, re, out_slice, H);
+            if (is_q4) {
+              ops::matmulQ4Block64Range(aq_dst, as_dst, asum_dst, Me, moe_I, down_q, down_s, fp16_sc, nullptr, rb, re, out_slice, H);
+            } else {
+              ops::matmulQ2Block64Range(aq_dst, as_dst, asum_dst, Me, moe_I, down_q, down_s, fp16_sc, nullptr, rb, re, out_slice, H);
+            }
           }
         }, active_w);
       } else {
@@ -1703,10 +1732,10 @@ void DirectCpuLlmEngine::forwardTokens(
                     ts.ea_q.data() + j * moe_I, ts.ea_s.data() + j * nb_mi, ts.ea_sum.data() + j * nb_mi);
               }
             } else {
-              ops::swiglu(ts.e_gu.data(), Me, moe_I, ts.e_act.data());
               for (std::size_t j = 0; j < Me; ++j) {
-                ops::quantizeRowBlock64Mod4(
-                    ts.e_act.data() + j * moe_I, moe_I,
+                const float* gj = ts.e_gu.data() + j * 2 * moe_I;
+                ops::swigluQuantizeBlock64Mod4(
+                    gj, gj + moe_I, moe_I,
                     ts.ea_q.data() + j * moe_I, ts.ea_s.data() + j * nb_mi, ts.ea_sum.data() + j * nb_mi);
               }
             }
@@ -1737,17 +1766,23 @@ void DirectCpuLlmEngine::forwardTokens(
     }
 
     // 2i. Fused Post-FFN SkipRMSNorm -> next layer ln1 (or final_ln_) + QuantizeQ8.
-    const float* next_ln = (l + 1 < L) ? layers_[l + 1].ln1 : final_ln_;
-    pool_->parallelFor(M, [&](std::size_t t) {
-      float* nrm = normed_.data() + t * H;
-      if (l + 1 < L || num_lm > 0) {
+    if (l + 1 < L) {
+      const float* next_ln = layers_[l + 1].ln1;
+      pool_->parallelFor(M, [&](std::size_t t) {
+        float* nrm = normed_.data() + t * H;
         ops::skipRmsNormQuantizeBlock64EvenOdd(
             hidden_.data() + t * H, branch_.data() + t * H, next_ln, H, eps, nrm,
             xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-      } else {
-        ops::skipRmsNormRow(hidden_.data() + t * H, branch_.data() + t * H, next_ln, H, eps, nrm);
-      }
-    }, active_w);
+      }, active_w);
+    } else if (num_lm > 0) {
+      pool_->parallelFor(num_lm, [&](std::size_t i) {
+        const std::size_t t = lm_token_indices[i];
+        float* nrm = normed_.data() + t * H;
+        ops::skipRmsNormQuantizeBlock64EvenOdd(
+            hidden_.data() + t * H, branch_.data() + t * H, final_ln_, H, eps, nrm,
+            xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
+      }, active_w);
+    }
   }
 
   // 3. Contiguous Packed N8K8 Shortlist LM Head (grouped by per-token shortlist if mixed).
@@ -1779,6 +1814,7 @@ void DirectCpuLlmEngine::forwardTokens(
       std::vector<std::int32_t> grp_out(gn);
       std::vector<float> grp_max(out_max_logits ? gn : 0);
       std::vector<float> grp_tgt(out_target_logits ? gn : 0);
+      std::vector<float> grp_prob(out_max_probs ? gn : 0);
 
       for (std::size_t i = 0; i < gn; ++i) {
         const std::size_t src_idx = group_indices[i];
@@ -1803,7 +1839,8 @@ void DirectCpuLlmEngine::forwardTokens(
             H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), lm_par,
             lm_target_drafts ? row_drafts.data() : nullptr,
             out_max_logits ? grp_max.data() : nullptr,
-            out_target_logits ? grp_tgt.data() : nullptr);
+            out_target_logits ? grp_tgt.data() : nullptr,
+            out_max_probs ? grp_prob.data() : nullptr);
       } else {
         ops::shortlistLmHeadQ4Quantized(
             row_fp32.data(), row_q.data(), row_s.data(), row_sum.data(),
@@ -1811,7 +1848,8 @@ void DirectCpuLlmEngine::forwardTokens(
             lm_q4_, lm_s_, H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), lm_par,
             lm_target_drafts ? row_drafts.data() : nullptr,
             out_max_logits ? grp_max.data() : nullptr,
-            out_target_logits ? grp_tgt.data() : nullptr);
+            out_target_logits ? grp_tgt.data() : nullptr,
+            out_max_probs ? grp_prob.data() : nullptr);
       }
 
       for (std::size_t i = 0; i < gn; ++i) {
@@ -1819,6 +1857,7 @@ void DirectCpuLlmEngine::forwardTokens(
         out_next_tokens[src_idx] = grp_out[i];
         if (out_max_logits) out_max_logits[src_idx] = grp_max[i];
         if (out_target_logits) out_target_logits[src_idx] = grp_tgt[i];
+        if (out_max_probs) out_max_probs[src_idx] = grp_prob[i];
       }
     };
 
@@ -1864,11 +1903,19 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
 
   const auto t_start = std::chrono::steady_clock::now();
   const std::size_t B = req.items.size();
-  const std::size_t spec_k_max = std::clamp<std::size_t>(req.specDraftLen, 0, 48);
+  const std::size_t spec_k_max = std::clamp<std::size_t>(req.specDraftLen, 0, 64);
   const float rep_penalty = req.repetitionPenalty > 0.0f
       ? req.repetitionPenalty
       : (cfg_.recommendedRepetitionPenalty > 0.0f ? cfg_.recommendedRepetitionPenalty : 1.0f);
   const float eff_judge_margin = req.specJudgeMargin > 0.0f ? req.specJudgeMargin : spec_judge_margin_;
+  float eff_strict_margin = req.specJudgeStrictMargin;
+  float eff_uncertain_margin = req.specJudgeUncertainMargin;
+  bool eff_full_pass = req.specFullPassAccept;
+  gpu::resolveSpecAdaptiveEnv(eff_strict_margin, eff_uncertain_margin, eff_full_pass);
+  const bool use_adaptive = (eff_strict_margin > 0.0f || eff_uncertain_margin > 0.0f);
+  const float strict_m = (eff_strict_margin > 0.0f) ? eff_strict_margin : eff_judge_margin;
+  const float uncertain_m = (eff_uncertain_margin > 0.0f) ? eff_uncertain_margin : eff_judge_margin;
+  const bool use_judge = (eff_judge_margin > 0.0f) || use_adaptive;
   const float eff_moe_thresh = req.moeTopKThreshold < 1.0f ? req.moeTopKThreshold : moe_topk_threshold_;
   const int eff_moe_min_k = req.moeMinTopK > 0 ? req.moeMinTopK : moe_min_topk_;
 
@@ -2042,24 +2089,31 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
 
   const std::size_t total_prefill_lm = pack_lm_idx.size();
   std::vector<std::int32_t> prefill_next(total_prefill_lm, 0);
-  std::vector<float> prefill_max_logits(eff_judge_margin > 0.0f ? total_prefill_lm : 0, 0.0f);
-  std::vector<float> prefill_tgt_logits(eff_judge_margin > 0.0f ? total_prefill_lm : 0, 0.0f);
+  std::vector<float> prefill_max_logits(use_judge ? total_prefill_lm : 0, 0.0f);
+  std::vector<float> prefill_tgt_logits(use_judge ? total_prefill_lm : 0, 0.0f);
+  std::vector<float> prefill_max_probs(use_adaptive ? total_prefill_lm : 0, 1.0f);
 
   forwardTokens(
       pack_toks.data(), pack_pos.data(), pack_slot.data(), pack_wpos.data(), pack_toks.size(),
       pack_lm_idx.data(), pack_lm_pens.data(), pack_lm_extras.data(), pack_lm_extra_cnts.data(),
       pack_lm_sl.data(), pack_lm_sl_len.data(), pack_lm_sl_hash.data(),
-      eff_judge_margin > 0.0f ? pack_lm_target_draft.data() : nullptr,
+      use_judge ? pack_lm_target_draft.data() : nullptr,
       total_prefill_lm, rep_penalty, eff_moe_thresh, eff_moe_min_k,
       prefill_next.data(),
-      eff_judge_margin > 0.0f ? prefill_max_logits.data() : nullptr,
-      eff_judge_margin > 0.0f ? prefill_tgt_logits.data() : nullptr);
+      use_judge ? prefill_max_logits.data() : nullptr,
+      use_judge ? prefill_tgt_logits.data() : nullptr,
+      use_adaptive ? prefill_max_probs.data() : nullptr);
   res.stats.forwardCalls++;
   res.stats.ttftMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
 
   std::vector<std::int32_t> cur_toks(B, 0);
   std::vector<std::size_t> active_slots;
   active_slots.reserve(B);
+
+  auto evalMargin = [&](float max_p) noexcept -> float {
+    if (!use_adaptive) return eff_judge_margin;
+    return (max_p >= 0.85f) ? strict_m : (max_p < 0.65f ? uncertain_m : eff_judge_margin);
+  };
 
   for (std::size_t i = 0; i < B; ++i) {
     for (std::int32_t tok : eff_suffixes[i]) markBit(slot_pen_bits[i], tok);
@@ -2070,8 +2124,9 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
     for (std::size_t j = 0; j < k0; ++j) {
       const std::int32_t dt = item_oneshot_drafts[i][j];
       const bool exact_ok = (prefill_next[lm_off + j] == dt);
-      const bool judge_ok = !exact_ok && eff_judge_margin > 0.0f &&
-                            prefill_tgt_logits[lm_off + j] >= prefill_max_logits[lm_off + j] - eff_judge_margin;
+      const float eff_m = use_judge ? evalMargin(use_adaptive ? prefill_max_probs[lm_off + j] : 1.0f) : 0.0f;
+      const bool judge_ok = !exact_ok && eff_m > 0.0f &&
+                            prefill_tgt_logits[lm_off + j] >= prefill_max_logits[lm_off + j] - eff_m;
       if (exact_ok || judge_ok) {
         ++accepted;
         bonus_tok = prefill_next[lm_off + j + 1];
@@ -2080,6 +2135,8 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
         break;
       }
     }
+    const bool full_pass_done =
+        eff_full_pass && k0 > 0 && accepted == k0 && k0 == req.items[i].draftIds.size();
     if (k0 > 0) {
       past_lens[i] += accepted;
       for (std::size_t j = 0; j < accepted; ++j) {
@@ -2089,9 +2146,11 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
       res.stats.acceptedDraftTokens += accepted;
       matchers[i].advance(accepted);
     }
-    cur_toks[i] = bonus_tok;
-    if (!is_stop(bonus_tok) && res.tokens[i].size() < req.items[i].maxNewTokens) {
-      active_slots.push_back(i);
+    if (!full_pass_done) {
+      cur_toks[i] = bonus_tok;
+      if (!is_stop(bonus_tok) && res.tokens[i].size() < req.items[i].maxNewTokens) {
+        active_slots.push_back(i);
+      }
     }
   }
 
@@ -2108,7 +2167,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   std::vector<std::int32_t> step_lm_target_draft;
   std::vector<std::size_t> slot_step_offset(B);
   std::vector<std::size_t> slot_step_len(B);
-  std::vector<float> step_max_logits, step_tgt_logits;
+  std::vector<float> step_max_logits, step_tgt_logits, step_max_probs;
 
   while (!active_slots.empty()) {
     step_toks.clear();
@@ -2141,7 +2200,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
       slot_drafts[s].clear();
       slot_from_bergamot[s] = false;
       if (k_budget > 0 && !matchers[s].empty()) {
-        const bool allow_skip1 = (eff_judge_margin >= 2.0f) && !moe_archive_;
+        const bool allow_skip1 = (eff_judge_margin >= 2.0f || uncertain_m >= 2.0f) && !moe_archive_;
         slot_from_bergamot[s] = matchers[s].propose(
             prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s], allow_skip1);
       }
@@ -2192,20 +2251,22 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
     }
 
     step_next.resize(total_step_tokens);
-    if (eff_judge_margin > 0.0f) {
+    if (use_judge) {
       step_max_logits.resize(total_step_tokens);
       step_tgt_logits.resize(total_step_tokens);
+      if (use_adaptive) step_max_probs.resize(total_step_tokens);
     }
 
     forwardTokens(
         step_toks.data(), step_pos.data(), step_slot.data(), step_wpos.data(), total_step_tokens,
         step_lm_idx.data(), step_lm_pen.data(), step_lm_extra.data(), step_lm_extra_cnt.data(),
         step_lm_sl.data(), step_lm_sl_len.data(), step_lm_sl_hash.data(),
-        eff_judge_margin > 0.0f ? step_lm_target_draft.data() : nullptr,
+        use_judge ? step_lm_target_draft.data() : nullptr,
         total_step_tokens, rep_penalty, eff_moe_thresh, eff_moe_min_k,
         step_next.data(),
-        eff_judge_margin > 0.0f ? step_max_logits.data() : nullptr,
-        eff_judge_margin > 0.0f ? step_tgt_logits.data() : nullptr);
+        use_judge ? step_max_logits.data() : nullptr,
+        use_judge ? step_tgt_logits.data() : nullptr,
+        use_adaptive ? step_max_probs.data() : nullptr);
     res.stats.forwardCalls++;
 
     active_slots.clear();
@@ -2216,8 +2277,9 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
       std::int32_t bonus_tok = step_next[off];
       for (std::size_t i = 0; i < K; ++i) {
         const bool exact_ok = (step_next[off + i] == slot_drafts[s][i]);
-        const bool judge_ok = !exact_ok && eff_judge_margin > 0.0f &&
-                              step_tgt_logits[off + i] >= step_max_logits[off + i] - eff_judge_margin;
+        const float eff_m = use_judge ? evalMargin(use_adaptive ? step_max_probs[off + i] : 1.0f) : 0.0f;
+        const bool judge_ok = !exact_ok && eff_m > 0.0f &&
+                              step_tgt_logits[off + i] >= step_max_logits[off + i] - eff_m;
         if (exact_ok || judge_ok) {
           ++accepted;
           bonus_tok = step_next[off + i + 1];
@@ -2259,6 +2321,9 @@ LlmTranslateResult DirectCpuLlmEngine::translate(const LlmTranslateRequest& req)
   breq.specDraftLen = req.specDraftLen;
   breq.specJudgeMargin = req.specJudgeMargin;
   breq.oneShotDraftPrefill = req.oneShotDraftPrefill;
+  breq.specJudgeStrictMargin = req.specJudgeStrictMargin;
+  breq.specJudgeUncertainMargin = req.specJudgeUncertainMargin;
+  breq.specFullPassAccept = req.specFullPassAccept;
   LlmBatchTranslateItem item;
   item.suffixIds = req.suffixIds;
   item.draftIds = req.draftIds;

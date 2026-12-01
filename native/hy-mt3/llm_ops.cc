@@ -1494,11 +1494,13 @@ void shortlistLmHeadQuantizedCore(
     const std::int32_t* target_draft_ids,
     float* out_max_logits,
     float* out_target_logits,
+    float* out_max_probs,
     ScoreTileFn&& score_tile_fn) {
   if (num_rows == 0 || H == 0 || (H % 64) != 0 || V == 0 || count == 0) return;
   const std::size_t nb = H / 64;
   const std::size_t row_qbytes = nb * 32;
   const bool do_rep = (repetition_penalty != 1.0f);
+  const bool calc_prob = (out_max_probs != nullptr);
 
   auto isPenalized = [&](std::size_t r_idx, std::size_t v) noexcept -> bool {
     if (!do_rep) return false;
@@ -1516,6 +1518,10 @@ void shortlistLmHeadQuantizedCore(
     float score = -std::numeric_limits<float>::infinity();
     std::size_t idx = std::numeric_limits<std::size_t>::max();
   };
+  struct ChunkSoftmax {
+    float m = -1e30f;
+    float l = 0.0f;
+  };
   constexpr std::size_t kTopRefine = 16;
   constexpr std::size_t kSubChunk = 256;
   constexpr std::size_t kVocabChunk = 4096;  // Multiple of 8 & 256 -> <= 30 chunks for 120k vocab.
@@ -1524,6 +1530,7 @@ void shortlistLmHeadQuantizedCore(
   for (std::size_t r0 = 0; r0 < num_rows; r0 += 16) {
     const std::size_t K_tile = std::min<std::size_t>(16, num_rows - r0);
     std::vector<TopCand> chunk_top(num_chunks * K_tile * kTopRefine);
+    std::vector<ChunkSoftmax> chunk_sm(calc_prob ? (num_chunks * K_tile) : 0);
 
     par.parallelFor(num_chunks, [&](std::size_t c) {
       const std::size_t c_begin = c * kVocabChunk;
@@ -1532,7 +1539,13 @@ void shortlistLmHeadQuantizedCore(
       std::size_t local_n[16] = {};
       float min_top[16];
       std::size_t min_pos[16] = {};
-      for (std::size_t k = 0; k < K_tile; ++k) min_top[k] = -std::numeric_limits<float>::infinity();
+      float sm_m[16];
+      float sm_l[16];
+      for (std::size_t k = 0; k < K_tile; ++k) {
+        min_top[k] = -std::numeric_limits<float>::infinity();
+        sm_m[k] = -1e30f;
+        sm_l[k] = 0.0f;
+      }
 
       for (std::size_t sub = c_begin; sub < c_end; sub += kSubChunk) {
         const std::size_t sub_end = std::min(c_end, sub + kSubChunk);
@@ -1544,11 +1557,25 @@ void shortlistLmHeadQuantizedCore(
         for (std::size_t k = 0; k < K_tile; ++k) {
           TopCand* local = chunk_top.data() + (c * K_tile + k) * kTopRefine;
           const float* kl = logits + k * kSubChunk;
+          float cm = sm_m[k];
+          float cl = sm_l[k];
           for (std::size_t off = 0; off < len; ++off) {
             const std::size_t idx = sub + off;
             const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
             float score = kl[off];
             if (isPenalized(r0 + k, v)) score = applyRepPenalty(score, repetition_penalty);
+            if (calc_prob && score > -1e29f) {
+              if (score > cm) {
+                const float diff = cm - score;
+                cl = (diff >= -30.0f) ? (cl * std::exp(diff) + 1.0f) : 1.0f;
+                cm = score;
+              } else {
+                const float diff = score - cm;
+                if (diff >= -30.0f) {
+                  cl += std::exp(diff);
+                }
+              }
+            }
             if (local_n[k] < kTopRefine) {
               local[local_n[k]++] = {score, idx};
               if (local_n[k] == kTopRefine) {
@@ -1573,6 +1600,13 @@ void shortlistLmHeadQuantizedCore(
               }
             }
           }
+          sm_m[k] = cm;
+          sm_l[k] = cl;
+        }
+      }
+      if (calc_prob) {
+        for (std::size_t k = 0; k < K_tile; ++k) {
+          chunk_sm[c * K_tile + k] = {sm_m[k], sm_l[k]};
         }
       }
     });
@@ -1609,6 +1643,23 @@ void shortlistLmHeadQuantizedCore(
       }
       out_next_tokens[r0 + k] = best_vocab;
       if (out_max_logits) out_max_logits[r0 + k] = best_score;
+      if (calc_prob) {
+        float g_max = -1e30f;
+        for (std::size_t c = 0; c < num_chunks; ++c) {
+          g_max = std::max(g_max, chunk_sm[c * K_tile + k].m);
+        }
+        double g_sum = 0.0;
+        for (std::size_t c = 0; c < num_chunks; ++c) {
+          const auto& st = chunk_sm[c * K_tile + k];
+          if (st.l > 0.0f) {
+            const float diff = st.m - g_max;
+            if (diff >= -30.0f) {
+              g_sum += static_cast<double>(st.l) * std::exp(static_cast<double>(diff));
+            }
+          }
+        }
+        out_max_probs[r0 + k] = (g_sum > 0.0) ? static_cast<float>(std::min(1.0, 1.0 / g_sum)) : 1.0f;
+      }
       if (target_draft_ids && out_target_logits) {
         const std::int32_t dv = target_draft_ids[r0 + k];
         if (dv < 0 || static_cast<std::size_t>(dv) >= V) {
@@ -1646,14 +1697,15 @@ void shortlistLmHeadQ4Quantized(
     const ParallelInvoker& par,
     const std::int32_t* target_draft_ids,
     float* out_max_logits,
-    float* out_target_logits) {
+    float* out_target_logits,
+    float* out_max_probs) {
   const std::size_t count = N_short > 0 ? N_short : V;
   const bool vnni = useAvxVnni();
   const bool avx2 = useAvx2();
   shortlistLmHeadQuantizedCore(
       row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
       num_rows, lm_q4, lm_scales, H, V, shortlist_ids, count, repetition_penalty,
-      out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits,
+      out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits, out_max_probs,
       [&](const std::int8_t* const* xq, const float* const* xs, const std::int32_t* const* xsum,
           std::size_t K_tile, std::size_t begin, std::size_t end, float* logits, std::size_t out_stride) {
         if (vnni) {
@@ -1923,7 +1975,8 @@ void shortlistLmHeadN8K8Quantized(
     const ParallelInvoker& par,
     const std::int32_t* target_draft_ids,
     float* out_max_logits,
-    float* out_target_logits) {
+    float* out_target_logits,
+    float* out_max_probs) {
   const std::size_t count = N_short > 0 ? N_short : V;
   const bool vnni = useAvxVnni();
   if (!vnni) {
@@ -1932,13 +1985,13 @@ void shortlistLmHeadN8K8Quantized(
     shortlistLmHeadQ4Quantized(
         row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
         num_rows, lm_q4, lm_scales, H, V, shortlist_ids, N_short, repetition_penalty,
-        out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits);
+        out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits, out_max_probs);
     return;
   }
   shortlistLmHeadQuantizedCore(
       row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
       num_rows, lm_q4, lm_scales, H, V, shortlist_ids, count, repetition_penalty,
-      out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits,
+      out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits, out_max_probs,
       [&](const std::int8_t* const* xq, const float* const* xs, const std::int32_t* const* xsum,
           std::size_t K_tile, std::size_t begin, std::size_t end, float* logits, std::size_t out_stride) {
 #ifdef MTRAN_LLM_HAVE_VNNI
@@ -1994,6 +2047,127 @@ void swigluQuantizeBlock64EvenOdd(
       buf[j] = (g / (1.0f + std::exp(-g))) * ub[j];
     }
     quantizeRowBlock64EvenOddScalar(buf, 64, x_q_eo + b * 64, x_scales + b, x_sums8 + b);
+  }
+}
+
+void swigluQuantizeBlock64Mod4(
+    const float* gate,
+    const float* up,
+    std::size_t inter,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::swigluQuantizeBlock64Mod4Avx2(gate, up, inter, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
+  const std::size_t nb = inter / 64;
+  float buf[64];
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float* gb = gate + b * 64;
+    const float* ub = up + b * 64;
+    for (std::size_t j = 0; j < 64; ++j) {
+      const float g = gb[j];
+      buf[j] = (g / (1.0f + std::exp(-g))) * ub[j];
+    }
+    quantizeRowBlock64Mod4Scalar(buf, 64, x_q_m4 + b * 64, x_scales + b, x_sums2 + b);
+  }
+}
+
+void packQ2Block64ToN8K16(
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q2,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (N + 7) / 8;
+  out_q2.assign(panels * nb * 8 * 16, 0xAAu);
+  out_scales_f16.assign(panels * nb * 8, 0);
+  const std::size_t row_qbytes = nb * 16;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 8; ++r_off) {
+      const std::size_t r = pn * 8 + r_off;
+      if (r >= N) break;
+      const std::uint8_t* src_q = w_q2 + r * row_qbytes;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* sb_q = src_q + b * 16;
+        std::uint8_t* dst_blk = out_q2.data() + (pn * nb + b) * 128;
+        for (std::size_t g = 0; g < 4; ++g) {
+          std::memcpy(dst_blk + g * 32 + r_off * 4, sb_q + g * 4, 4);
+        }
+        const std::uint16_t sc16 = fp16_scales ? s16[r * nb + b] : fp32ToFp16Ops(s32[r * nb + b]);
+        out_scales_f16[(pn * nb + b) * 8 + r_off] = sc16;
+      }
+    }
+  }
+}
+
+void matmulQ2N8K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvxVnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::matmulQ2N8K16RangeVnni(
+        x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  const std::size_t nb = K / 64;
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::size_t pn = r / 8;
+    const std::size_t r_off = r % 8;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = x_sums2 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = w_n8k16 + (pn * nb + b) * 128;
+        const std::int8_t* xb = xq + b * 64;
+        std::int32_t dot = 0;
+        for (std::size_t g = 0; g < 4; ++g) {
+          const std::uint8_t* gp = blk + g * 32 + r_off * 4;
+          for (std::size_t t = 0; t < 4; ++t) {
+            const std::uint8_t p = gp[t];
+            const std::size_t j = g * 4 + t;
+            dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
+                   static_cast<std::int32_t>((p >> 2) & 0x03u) * static_cast<std::int32_t>(xb[16 + j]) +
+                   static_cast<std::int32_t>((p >> 4) & 0x03u) * static_cast<std::int32_t>(xb[32 + j]) +
+                   static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
+          }
+        }
+        dot -= xsum[b];
+        const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
   }
 }
 

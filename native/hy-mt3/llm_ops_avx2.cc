@@ -304,6 +304,31 @@ void swigluQuantizeBlock64EvenOddAvx2(
   }
 }
 
+void swigluQuantizeBlock64Mod4Avx2(
+    const float* gate,
+    const float* up,
+    std::size_t inter,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept {
+  const std::size_t nb = inter / 64;
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 neg_zero = _mm256_set1_ps(-0.0f);
+  alignas(32) float tmp[64];
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float* gb = gate + b * 64;
+    const float* ub = up + b * 64;
+    for (std::size_t j = 0; j < 64; j += 8) {
+      const __m256 g = _mm256_loadu_ps(gb + j);
+      const __m256 u = _mm256_loadu_ps(ub + j);
+      const __m256 neg_g = _mm256_xor_ps(g, neg_zero);
+      const __m256 denom = _mm256_add_ps(one, fastExp256(neg_g));
+      _mm256_store_ps(tmp + j, _mm256_mul_ps(_mm256_div_ps(g, denom), u));
+    }
+    quantizeRowBlock64Mod4Avx2(tmp, 64, x_q_m4 + b * 64, x_scales + b, x_sums2 + b);
+  }
+}
+
 void quantizeRowBlock64EvenOddAvx2(
     const float* x,
     std::size_t H,

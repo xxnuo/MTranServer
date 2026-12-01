@@ -753,6 +753,10 @@ void testN8K8MatmulAndRouter() {
       w_q2[n * (K / 4) + i] = static_cast<std::uint8_t>(((n * 13 + i * 7 + 3) & 0xFFu));
     }
   }
+  std::vector<std::uint8_t> w_n8k16;
+  std::vector<std::uint16_t> w_n8k16_scales;
+  mtran::hy_mt3::ops::packQ2Block64ToN8K16(
+      w_q2.data(), w_scales_f16.data(), true, N, K, w_n8k16, w_n8k16_scales);
 
   for (std::size_t M : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{4},
                        std::size_t{5}, std::size_t{6}, std::size_t{7}, std::size_t{12}, std::size_t{17}}) {
@@ -853,12 +857,29 @@ void testN8K8MatmulAndRouter() {
         out_exact_q2[m * N + n] = static_cast<float>(acc);
       }
     }
+    std::vector<float> out_q2_n8k16(M * N, 0.0f);
     mtran::hy_mt3::ops::matmulQ2Block64Range(
         x_q_m4.data(), x_scales2.data(), x_sums2.data(),
         M, K, w_q2.data(), w_scales_f16.data(), true,
         bias.data(), 0, N, out_q2.data(), N, 1.0f, false);
+    mtran::hy_mt3::ops::matmulQ2N8K16Range(
+        x_q_m4.data(), x_scales2.data(), x_sums2.data(),
+        M, K, w_n8k16.data(), w_n8k16_scales.data(),
+        bias.data(), 0, N, out_q2_n8k16.data(), N, 1.0f, false);
     for (std::size_t i = 0; i < M * N; ++i) {
       assert(std::fabs(out_exact_q2[i] - out_q2[i]) < 1e-4f);
+      assert(std::fabs(out_exact_q2[i] - out_q2_n8k16[i]) < 1e-4f);
+    }
+    mtran::hy_mt3::ops::matmulQ2Block64Range(
+        x_q_m4.data(), x_scales2.data(), x_sums2.data(),
+        M, K, w_q2.data(), w_scales_f16.data(), true,
+        nullptr, 3, N, out_q2.data(), N, 0.5f, true);
+    mtran::hy_mt3::ops::matmulQ2N8K16Range(
+        x_q_m4.data(), x_scales2.data(), x_sums2.data(),
+        M, K, w_n8k16.data(), w_n8k16_scales.data(),
+        nullptr, 3, N, out_q2_n8k16.data(), N, 0.5f, true);
+    for (std::size_t i = 0; i < M * N; ++i) {
+      assert(std::fabs(out_q2[i] - out_q2_n8k16[i]) < 1e-4f);
     }
   }
 
@@ -970,25 +991,56 @@ void testN8K8ShortlistLmHead() {
   std::vector<std::int32_t> tok_ref(num_rows, -1), tok_n8(num_rows, -1);
   std::vector<float> max_ref(num_rows, 0.0f), max_n8(num_rows, 0.0f);
   std::vector<float> tgt_ref(num_rows, 0.0f), tgt_n8(num_rows, 0.0f);
+  std::vector<float> prob_ref(num_rows, 0.0f), prob_n8(num_rows, 0.0f);
 
   mtran::hy_mt3::ops::shortlistLmHeadQ4Quantized(
       row_fp32_ptrs.data(), row_q_ptrs.data(), row_scale_ptrs.data(), row_sum_ptrs.data(),
       row_pen_ptrs.data(), row_extra_ptrs.data(), row_extra_cnt.data(), num_rows,
       lm_q4.data(), lm_scales.data(), H, V,
       shortlist.data(), shortlist.size(), 1.15f, tok_ref.data(), {},
-      draft_ids.data(), max_ref.data(), tgt_ref.data());
+      draft_ids.data(), max_ref.data(), tgt_ref.data(), prob_ref.data());
 
   mtran::hy_mt3::ops::shortlistLmHeadN8K8Quantized(
       row_fp32_ptrs.data(), row_q_ptrs.data(), row_scale_ptrs.data(), row_sum_ptrs.data(),
       row_pen_ptrs.data(), row_extra_ptrs.data(), row_extra_cnt.data(), num_rows,
       lm_q4.data(), lm_scales.data(), packed_q4.data(), packed_scales.data(), H, V,
       shortlist.data(), shortlist.size(), 1.15f, tok_n8.data(), {},
-      draft_ids.data(), max_n8.data(), tgt_n8.data());
+      draft_ids.data(), max_n8.data(), tgt_n8.data(), prob_n8.data());
 
+  const std::size_t row_qbytes = nb * 32;
   for (std::size_t r = 0; r < num_rows; ++r) {
     assert(tok_ref[r] == tok_n8[r]);
     assert(std::fabs(max_ref[r] - max_n8[r]) < 1e-4f);
     assert(std::fabs(tgt_ref[r] - tgt_n8[r]) < 1e-4f);
+    std::vector<double> scores(shortlist.size());
+    double mx = -1e30;
+    for (std::size_t idx = 0; idx < shortlist.size(); ++idx) {
+      const std::size_t v = static_cast<std::size_t>(shortlist[idx]);
+      double sc = 0.0;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* qp = lm_q4.data() + v * row_qbytes + b * 32;
+        const std::int8_t* xe = rows_q[r].data() + b * 64;
+        const std::int8_t* xo = xe + 32;
+        std::int32_t dot = 0;
+        for (std::size_t j = 0; j < 32; ++j) {
+          dot += static_cast<std::int32_t>(qp[j] & 0x0Fu) * static_cast<std::int32_t>(xe[j]) +
+                 static_cast<std::int32_t>(qp[j] >> 4) * static_cast<std::int32_t>(xo[j]);
+        }
+        dot -= rows_sums8[r][b];
+        sc += static_cast<double>(dot) * static_cast<double>(rows_scales[r][b] * lm_scales[v * nb + b]);
+      }
+      if (((rows_pen[r][v >> 6] >> (v & 63)) & 1ULL) != 0) {
+        sc = sc > 0.0 ? sc / 1.15 : sc * 1.15;
+      }
+      scores[idx] = sc;
+      if (sc > mx) mx = sc;
+    }
+    double sum_exp = 0.0;
+    for (double sc : scores) sum_exp += std::exp(sc - mx);
+    const float expected_prob = static_cast<float>(1.0 / sum_exp);
+    assert(prob_ref[r] > 0.0f && prob_ref[r] <= 1.0f);
+    assert(std::fabs(prob_ref[r] - expected_prob) < 1e-3f);
+    assert(std::fabs(prob_n8[r] - expected_prob) < 1e-3f);
   }
   std::cout << "[PASS] testN8K8ShortlistLmHead\n";
 }
@@ -1129,6 +1181,20 @@ void testGqaPrefixAndFusedOps() {
   }
   for (std::size_t b = 0; b < H / 64; ++b) {
     assert(std::fabs(s_ref[b] - s_fused[b]) < 1e-4f);
+  }
+
+  // SwiGLU+Mod4 parity vs scalar silu(gate)*up + quantizeRowBlock64Mod4
+  std::vector<std::int8_t> qm4_ref(H), qm4_fused(H);
+  std::vector<float> sm4_ref(H / 64), sm4_fused(H / 64);
+  std::vector<std::int32_t> summ4_ref(H / 64), summ4_fused(H / 64);
+  mtran::hy_mt3::ops::quantizeRowBlock64Mod4(swiglu_ref.data(), H, qm4_ref.data(), sm4_ref.data(), summ4_ref.data());
+  mtran::hy_mt3::ops::swigluQuantizeBlock64Mod4(
+      gate.data(), up.data(), H, qm4_fused.data(), sm4_fused.data(), summ4_fused.data());
+  for (std::size_t i = 0; i < H; ++i) {
+    assert(std::abs(static_cast<int>(qm4_ref[i]) - static_cast<int>(qm4_fused[i])) <= 2);
+  }
+  for (std::size_t b = 0; b < H / 64; ++b) {
+    assert(std::fabs(sm4_ref[b] - sm4_fused[b]) < 1e-4f);
   }
   std::cout << "[PASS] testGqaPrefixAndFusedOps\n";
 }

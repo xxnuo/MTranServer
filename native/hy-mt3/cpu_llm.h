@@ -145,7 +145,8 @@ class DirectCpuLlmEngine {
       int moe_min_topk,
       std::int32_t* out_next_tokens,
       float* out_max_logits,
-      float* out_target_logits);
+      float* out_target_logits,
+      float* out_max_probs = nullptr);
 
   gpu::Manifest manifest_;
   gpu::ArchConfig cfg_;
@@ -217,9 +218,24 @@ class DirectCpuLlmEngine {
   std::vector<std::int8_t> moe_split_aq_;
   std::vector<float> moe_split_as_;
   std::vector<std::int32_t> moe_split_asum_;
+  struct SlotAttnGroup {
+    std::size_t slot = 0;
+    std::vector<const float*> q_ptrs;
+    std::vector<float*> attn_ptrs;
+    std::vector<std::size_t> valid_suf_lens;
+    std::size_t max_suf_len = 0;
+  };
+
   std::vector<float> splitk_o_;
   std::vector<float> splitk_m_;
   std::vector<float> splitk_l_;
+  std::vector<std::size_t> local_wpos_;
+  std::vector<std::uint16_t*> k_ptrs_;
+  std::vector<std::uint16_t*> v_ptrs_;
+  std::vector<std::size_t> slot_group_map_;
+  std::vector<SlotAttnGroup> slot_attn_groups_;
+  std::vector<std::size_t> moe_cursor_;
+  std::vector<std::size_t> moe_tok_cur_;
 };
 
 }  // namespace mtran::hy_mt3

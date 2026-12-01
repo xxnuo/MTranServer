@@ -300,7 +300,8 @@ void shortlistLmHeadQ4Quantized(
     const ParallelInvoker& par = {},
     const std::int32_t* target_draft_ids = nullptr,
     float* out_max_logits = nullptr,
-    float* out_target_logits = nullptr);
+    float* out_target_logits = nullptr,
+    float* out_max_probs = nullptr);
 
 void packQ4Block64ToN8K8Eo(
     const std::uint8_t* w_q4,
@@ -380,7 +381,8 @@ void shortlistLmHeadN8K8Quantized(
     const ParallelInvoker& par = {},
     const std::int32_t* target_draft_ids = nullptr,
     float* out_max_logits = nullptr,
-    float* out_target_logits = nullptr);
+    float* out_target_logits = nullptr,
+    float* out_max_probs = nullptr);
 
 void skipRmsNormQuantizeBlock64EvenOdd(
     float* residual,
@@ -400,6 +402,39 @@ void swigluQuantizeBlock64EvenOdd(
     std::int8_t* x_q_eo,
     float* x_scales,
     std::int32_t* x_sums8) noexcept;
+
+void swigluQuantizeBlock64Mod4(
+    const float* gate,
+    const float* up,
+    std::size_t inter,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept;
+
+void packQ2Block64ToN8K16(
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q2,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void matmulQ2N8K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
 
 void ropeQkNormWriteKvF16(
     const float* qkv,

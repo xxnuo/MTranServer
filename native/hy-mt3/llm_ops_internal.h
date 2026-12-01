@@ -50,6 +50,14 @@ void swigluQuantizeBlock64EvenOddAvx2(
     float* x_scales,
     std::int32_t* x_sums8) noexcept;
 
+void swigluQuantizeBlock64Mod4Avx2(
+    const float* gate,
+    const float* up,
+    std::size_t inter,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept;
+
 void quantizeRowBlock64EvenOddAvx2(
     const float* x,
     std::size_t H,
@@ -322,6 +330,22 @@ void matmulQ2Block64RangeVnni(
     const std::uint8_t* w_q2,
     const void* w_scales,
     bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept;
+
+void matmulQ2N8K16RangeVnni(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
     const float* bias,
     std::size_t row_begin,
     std::size_t row_end,
