@@ -4,10 +4,6 @@
 
 Serveur de traduction hors ligne ultra-rapide, léger et auto-hébergé. Il prend en charge la traduction automatique neuronale (NMT) et les grands modèles de langage (LLM), avec une prise en charge actuellement dédiée aux modèles NMT de Firefox et aux modèles Hy-MT3. Il repose sur un moteur C++ ultra-rapide et bénéficie de l’accélération native d’ONNX sur plusieurs plateformes et types de matériel.
 
-Adapté à la lecture quotidienne et à la compréhension du sens général. La traduction peut contenir des erreurs ; vérifiez les contenus importants avec le texte original. Il est recommandé de l'utiliser avec un logiciel qui affiche la traduction en regard de l'original.
-
-> Après une mise à niveau depuis la v4 ou une version antérieure, la première utilisation d'un sens de traduction peut nécessiter de préparer à nouveau les fichiers.
-
 <img src="../images/preview.png" width="auto" height="460">
 
 ## Essai en ligne

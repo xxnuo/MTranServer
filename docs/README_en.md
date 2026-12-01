@@ -4,10 +4,6 @@
 
 Ultra-fast, lightweight, self-hosted offline translation server supporting NMT & LLM architectures (tailored for Firefox NMT & Hy-MT3 models), driven by a blazing-fast C++ engine and native cross-platform, multi-hardware ONNX acceleration.
 
-Suitable for everyday reading and getting the gist. Translations may be wrong; check important content against the original. It works best with software that shows the translation beside the source.
-
-> After upgrading from v4 or earlier, the first use of a translation direction may need to prepare the translation files again.
-
 <img src="../images/preview.png" width="auto" height="460">
 
 ## Online demo
