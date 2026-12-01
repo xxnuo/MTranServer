@@ -140,7 +140,13 @@ services:
 | DeepL | `DeepL-Auth-Key` 或 `Bearer` |
 | DeepLX | 路径 `/{token}/translate`、`/deeplx/{token}/translate`，或 URL 的 `token` 参数 / `Bearer` |
 | 划词翻译 | URL 的 `token` 参数，或 `Bearer` |
-| Google Translate API | `key` 参数，或 `Bearer` |
+| Google Translate API | URL 的 `token` 参数，或 `Bearer` |
+
+#### 切换翻译模型
+
+上表中的接口和 DeepLX 的所有别名都可以在请求 URL 中添加 `mt_model`。例如，把 DeepLX 地址填成 `http://localhost:8989/deeplx?mt_model=balanced`。URL 已有参数时用 `&` 追加，例如 `/imme?token=你的令牌&mt_model=balanced`。
+
+可选档位为 `fast`（Firefox 机器翻译）、`balanced`（HY-MT3 1.8B）和 `accurate`（HY-MT3 30B-A3B）。省略 `mt_model` 时使用服务端默认模型。客户端需要保留 URL 的查询参数。完整请求示例见 [API 说明](API.md#兼容接口选模)。
 
 ### 其他项目
 

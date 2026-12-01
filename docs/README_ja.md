@@ -116,7 +116,11 @@ GPU 設定は実測に基づいてバックエンドを選び、CPU へのフォ
 | 簡潔翻訳 | URL は `/kiss` のまま、`KEY` にトークンを入力 |
 | DeepL | `DeepL-Auth-Key` または `Bearer` |
 | DeepLX、划词翻訳 | URL の `token` パラメーター、または `Bearer` |
-| Google Translate API | `key` パラメーター、または `Bearer` |
+| Google Translate API | URL の `token` パラメーター、または `Bearer` |
+
+#### 翻訳モデルの切り替え
+
+表の各 URL と DeepLX のすべての別名で `mt_model` を指定できます。たとえば `http://localhost:8989/deeplx?mt_model=balanced` を使用します。URL に既存のパラメーターがある場合は `&mt_model=balanced` を追加します。選択肢は `fast`（Firefox の機械翻訳）、`balanced`（HY-MT3 1.8B）、`accurate`（HY-MT3 30B-A3B）です。省略するとサーバーの既定モデルが使われます。クライアントが URL のクエリパラメーターを保持する必要があります。
 
 ### その他のプロジェクト
 

@@ -116,7 +116,11 @@ When `MT_API_TOKEN` is set:
 | Kiss Translator | Keep the `/kiss` URL and put the token in `KEY` |
 | DeepL | `DeepL-Auth-Key` or `Bearer` |
 | DeepLX, hcfy | `token` query parameter, or `Bearer` |
-| Google Translate API | `key` parameter, or `Bearer` |
+| Google Translate API | `token` query parameter or `Bearer` |
+
+#### Choose a translation model
+
+Add `mt_model` to any URL in the table or to any DeepLX alias. For example, use `http://localhost:8989/deeplx?mt_model=balanced`, or append `&mt_model=balanced` if the URL already has a query parameter. Choose `fast` (Firefox machine translation), `balanced` (HY-MT3 1.8B), or `accurate` (HY-MT3 30B-A3B). Omit the parameter to use the server default. The client must preserve the URL query parameters.
 
 ### Other projects
 

@@ -44,10 +44,11 @@ mtranserver
 
 传统机器翻译（`fast`）默认启用基于 Lexical Shortlist 的加速档位，不再区分标准与 Fast 配置开关；没有 `.lex` 文件的语向自动回退标准 K9。如后续需要恢复非 Fast 模式，详见 [docs/restore-non-fast-nmt.md](docs/restore-non-fast-nmt.md)。
 
-OpenAI 兼容接口 `GET /v1/models` 返回以下三个模型（`owned_by` 均为 `mtran`）：
+OpenAI 兼容接口 `GET /v1/models` 返回以下三个档位（`owned_by` 均为 `mtran`）。
+
 - `fast`：快速 - 机器翻译
-- `balanced`：均衡 - 大模型翻译
-- `accurate`：准确 - 大模型翻译
+- `balanced`：均衡 - HY-MT3 1.8B
+- `accurate`：准确 - HY-MT3 30B-A3B
 
 
 ### API 接口说明
@@ -70,6 +71,8 @@ OpenAI 兼容接口 `GET /v1/models` 返回以下三个模型（`owned_by` 均�
 | `/detect` | POST | 检测文本语言 | 是 |
 | `/translate` | POST | 单文本翻译 | 是 |
 | `/translate/batch` | POST | 批量翻译 | 是 |
+
+`/translate` 和 `/translate/batch` 可在 JSON 请求体中指定 `model`，例如 `"model": "balanced"`。省略时使用服务端默认模型。
 
 **单文本翻译请求示例：**
 
@@ -98,5 +101,18 @@ OpenAI 兼容接口 `GET /v1/models` 返回以下三个模型（`owned_by` 均�
 - Header: `Authorization: Bearer <token>`
 - Query: `?token=<token>`
 
+#### 兼容接口选模
+
+DeepL、DeepLX（含所有别名）、Google Translate v2、Google 网页翻译、沉浸式翻译、简约翻译和划词翻译都支持 URL 查询参数 `mt_model`。可选值为 `fast`、`balanced`、`accurate`。省略时使用服务端默认模型。空值、未知值或重复的 `mt_model` 参数返回 HTTP 400。认证、请求体和成功响应沿用对应接口的格式。
+
+下面的 DeepLX 请求使用 `balanced` 档位。
+
+```bash
+curl -fsS 'http://localhost:8989/deeplx?mt_model=balanced' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"The library is open today.","source_lang":"EN","target_lang":"ZH"}'
+```
+
+启用 `MT_API_TOKEN` 时，可给这个示例添加 `Authorization: Bearer <token>` 请求头，或把 URL 改成 `/deeplx?token=<token>&mt_model=balanced`。首次使用 HY-MT3 时需要加载模型。离线部署请先准备要用的模型权重。
 
 详细内容请参考服务器启动后的 API 文档内容。

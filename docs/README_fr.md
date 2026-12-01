@@ -116,7 +116,11 @@ Lorsque `MT_API_TOKEN` est défini :
 | Kiss Translator | Gardez l'URL `/kiss` et mettez le jeton dans `KEY` |
 | DeepL | `DeepL-Auth-Key` ou `Bearer` |
 | DeepLX, hcfy | Paramètre `token` de l'URL, ou `Bearer` |
-| API Google Translate | Paramètre `key`, ou `Bearer` |
+| API Google Translate | Paramètre `token` de l'URL ou `Bearer` |
+
+#### Choisir un modèle de traduction
+
+Ajoutez `mt_model` à une URL du tableau ou à un alias DeepLX, par exemple `http://localhost:8989/deeplx?mt_model=balanced`. Si l'URL contient déjà un paramètre, ajoutez `&mt_model=balanced`. Les valeurs possibles sont `fast` (traduction automatique de Firefox), `balanced` (HY-MT3 1.8B) et `accurate` (HY-MT3 30B-A3B). En l'absence de ce paramètre, le serveur utilise son modèle par défaut. Le client doit conserver les paramètres de l'URL.
 
 ### Autres projets
 
