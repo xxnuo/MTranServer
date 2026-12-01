@@ -42,12 +42,12 @@ mtranserver
 
 ### 模型档位说明
 
-传统机器翻译（`firefox-nmt`）默认启用基于 Lexical Shortlist 的加速档位，不再区分标准与 Fast 配置开关；没有 `.lex` 文件的语向自动回退标准 K9。如后续需要恢复非 Fast 模式，详见 [docs/restore-non-fast-nmt.md](docs/restore-non-fast-nmt.md)。
+传统机器翻译（`fast`）默认启用基于 Lexical Shortlist 的加速档位，不再区分标准与 Fast 配置开关；没有 `.lex` 文件的语向自动回退标准 K9。如后续需要恢复非 Fast 模式，详见 [docs/restore-non-fast-nmt.md](docs/restore-non-fast-nmt.md)。
 
-OpenAI 兼容接口 `GET /v1/models` 返回以下三个模型：
-- `firefox-nmt`：快速 - 机器翻译（Firefox NMT）
-- `hy-mt-1.8b`：均衡 - 大模型翻译（Hy-MT-1.8B）
-- `hy-mt-30b-a3b`：准确 - 大模型翻译（Hy-MT-30B-A3B）
+OpenAI 兼容接口 `GET /v1/models` 返回以下三个模型（`owned_by` 均为 `mtran`）：
+- `fast`：快速 - 机器翻译
+- `balanced`：均衡 - 大模型翻译
+- `accurate`：准确 - 大模型翻译
 
 
 ### API 接口说明

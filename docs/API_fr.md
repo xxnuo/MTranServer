@@ -41,9 +41,9 @@ mtranserver
 
 ### Modèles disponibles
 
-Firefox NMT (`firefox-nmt`) utilise par défaut le moteur Lexical Shortlist (repli sur K9 uniquement sans fichier `.lex`). Voir [restore-non-fast-nmt.md](restore-non-fast-nmt.md) pour restaurer le mode K9 si nécessaire.
+La traduction automatique traditionnelle (`fast`) utilise par défaut le moteur Lexical Shortlist (repli sur K9 uniquement sans fichier `.lex`). Voir [restore-non-fast-nmt.md](restore-non-fast-nmt.md) pour restaurer le mode K9 si nécessaire.
 
-`GET /v1/models` retourne au format OpenAI standard les trois modèles : `firefox-nmt`, `hy-mt-1.8b` et `hy-mt-30b-a3b`.
+`GET /v1/models` retourne au format OpenAI standard (`owned_by: "mtran"`) les trois profils : `fast`, `balanced` et `accurate`.
 
 
 ### Description de l'interface API

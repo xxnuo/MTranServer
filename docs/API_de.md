@@ -41,9 +41,9 @@ mtranserver
 
 ### Verfügbare Modelle
 
-Firefox NMT (`firefox-nmt`) nutzt standardmäßig Lexical Shortlist (Fallback auf K9 nur bei fehlender `.lex`-Datei). Siehe [restore-non-fast-nmt.md](restore-non-fast-nmt.md) zur Wiederherstellung des K9-Modus.
+Die klassische maschinelle Übersetzung (`fast`) nutzt standardmäßig Lexical Shortlist (Fallback auf K9 nur bei fehlender `.lex`-Datei). Siehe [restore-non-fast-nmt.md](restore-non-fast-nmt.md) zur Wiederherstellung des K9-Modus.
 
-`GET /v1/models` liefert im standardisierten OpenAI-Format genau drei Modelle: `firefox-nmt`, `hy-mt-1.8b` und `hy-mt-30b-a3b`.
+`GET /v1/models` liefert im standardisierten OpenAI-Format (`owned_by: "mtran"`) genau drei Modelle: `fast`, `balanced` und `accurate`.
 
 
 ### API-Schnittstellenbeschreibung

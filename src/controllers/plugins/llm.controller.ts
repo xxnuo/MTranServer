@@ -222,6 +222,12 @@ const KNOWN_HY_BARE_VARIANTS = new Set([
 ]);
 
 const KNOWN_BERGAMOT_BASES = new Set([
+  'fast',
+  '快速',
+  '快速 - 机器翻译',
+  'fast - machine translation',
+  '高速 - 機械翻訳',
+  'firefox',
   'firefox-nmt',
   'mtran',
   'mtran-mt',
@@ -235,8 +241,18 @@ const KNOWN_BERGAMOT_BASES = new Set([
 ]);
 
 const DISPLAY_LABEL_TO_VARIANT = new Map<string, string>([
+  ['balanced', '1.8b'],
+  ['均衡', '1.8b'],
+  ['均衡 - 大模型翻译', '1.8b'],
+  ['balanced - llm translation', '1.8b'],
+  ['バランス - llm翻訳', '1.8b'],
   ['均衡 - 大模型翻译(hy-mt-1.8b)', '1.8b'],
   ['均衡 - 大模型翻译 (hy-mt-1.8b)', '1.8b'],
+  ['accurate', '30b-a3b'],
+  ['准确', '30b-a3b'],
+  ['准确 - 大模型翻译', '30b-a3b'],
+  ['accurate - llm translation', '30b-a3b'],
+  ['高精度 - llm翻訳', '30b-a3b'],
   ['准确 - 大模型翻译(hy-mt-30b-a3b)', '30b-a3b'],
   ['准确 - 大模型翻译 (hy-mt-30b-a3b)', '30b-a3b'],
 ]);
@@ -252,77 +268,117 @@ function isRemovedHy7bSpec(lowerBase: string): boolean {
   );
 }
 
-export function resolveLlmModelSpec(
-  rawModel: string | undefined,
-  config: Pick<Config, 'hyMt3'> & { modelDir?: string } = getConfig()
-): ResolvedLlmModelSpec {
-  const trimmed = (rawModel ?? '').trim();
-  if (!trimmed) {
-    const defaultHyId = typeof config.hyMt3 === 'string' && config.hyMt3.toLowerCase().includes('30b')
-      ? 'hy-mt-30b-a3b'
-      : 'hy-mt-1.8b';
-    return {
-      backend: config.hyMt3 ? 'hy-mt3' : 'bergamot',
-      modelId: config.hyMt3 ? defaultHyId : 'firefox-nmt',
-    };
-  }
-
-  let base = trimmed;
-  let directionPart = '';
-  const colonIdx = trimmed.indexOf(':');
-  const slashIdx = trimmed.indexOf('/');
+function splitBaseAndDirection(raw: string): { base: string; directionPart: string } {
+  const colonIdx = raw.indexOf(':');
+  const slashIdx = raw.indexOf('/');
   const splitIdx =
     colonIdx >= 0 && slashIdx >= 0
       ? Math.min(colonIdx, slashIdx)
       : Math.max(colonIdx, slashIdx);
 
   if (splitIdx > 0) {
-    base = trimmed.slice(0, splitIdx).trim();
-    directionPart = trimmed.slice(splitIdx + 1).trim();
+    return {
+      base: raw.slice(0, splitIdx).trim(),
+      directionPart: raw.slice(splitIdx + 1).trim(),
+    };
   }
+  return { base: raw.trim(), directionPart: '' };
+}
 
-  let modelFrom: string | undefined;
-  let modelTo: string | undefined;
-  if (directionPart) {
-    const arrowParts = directionPart.split(/\s*(?:->|=>|→)\s*/);
-    if (arrowParts.length === 2) {
-      modelFrom = resolveLanguageName(arrowParts[0]) ?? arrowParts[0].trim();
-      modelTo = resolveLanguageName(arrowParts[1]) ?? arrowParts[1].trim();
-    } else if (directionPart.includes('_')) {
-      const underParts = directionPart.split('_');
-      if (underParts.length === 2) {
-        modelFrom = resolveLanguageName(underParts[0]) ?? underParts[0].trim();
-        modelTo = resolveLanguageName(underParts[1]) ?? underParts[1].trim();
-      }
-    } else {
-      modelTo = resolveLanguageName(directionPart) ?? directionPart;
+function parseDirectionPart(directionPart: string): { modelFrom?: string; modelTo?: string } {
+  if (!directionPart) return {};
+  const arrowParts = directionPart.split(/\s*(?:->|=>|→)\s*/);
+  if (arrowParts.length === 2) {
+    return {
+      modelFrom: resolveLanguageName(arrowParts[0]) ?? arrowParts[0].trim(),
+      modelTo: resolveLanguageName(arrowParts[1]) ?? arrowParts[1].trim(),
+    };
+  }
+  if (directionPart.includes('_')) {
+    const underParts = directionPart.split('_');
+    if (underParts.length === 2) {
+      return {
+        modelFrom: resolveLanguageName(underParts[0]) ?? underParts[0].trim(),
+        modelTo: resolveLanguageName(underParts[1]) ?? underParts[1].trim(),
+      };
     }
   }
+  return { modelTo: resolveLanguageName(directionPart) ?? directionPart };
+}
+
+function extractHyMt3VariantSpec(base: string): string | undefined {
+  const lowerBase = base.toLowerCase();
+  if (isRemovedHy7bSpec(lowerBase)) {
+    throw new Error(`Unsupported Hy-MT3 variant: ${base}`);
+  }
+  if (lowerBase === 'hy-mt3' || lowerBase === 'hy-mt') return undefined;
+  if (lowerBase.startsWith('hy-mt3-')) return base.slice('hy-mt3-'.length);
+  if (lowerBase.startsWith('hy-mt-')) return base.slice('hy-mt-'.length);
+  if (KNOWN_HY_BARE_VARIANTS.has(lowerBase)) return lowerBase;
+  return base;
+}
+
+export function resolveLlmModelSpec(
+  rawModel: string | undefined,
+  config: Pick<Config, 'hyMt3'> & { modelDir?: string } = getConfig()
+): ResolvedLlmModelSpec {
+  const trimmed = (rawModel ?? '').trim();
+  if (!trimmed) {
+    const defaultTierId =
+      typeof config.hyMt3 === 'string' && config.hyMt3.toLowerCase().includes('30b')
+        ? 'accurate'
+        : 'balanced';
+    return {
+      backend: config.hyMt3 ? 'hy-mt3' : 'bergamot',
+      modelId: config.hyMt3 ? defaultTierId : 'fast',
+    };
+  }
+
+  const nsMatch = trimmed.match(/^(nmt|mnt|llm)\/(.+)$/i);
+  if (nsMatch) {
+    const ns = nsMatch[1].toLowerCase();
+    const { base: innerBase, directionPart } = splitBaseAndDirection(nsMatch[2].trim());
+    const { modelFrom, modelTo } = parseDirectionPart(directionPart);
+    const lowerInner = innerBase.toLowerCase();
+    if (isRemovedHy7bSpec(lowerInner)) {
+      throw new Error(`Unsupported Hy-MT3 variant: ${innerBase}`);
+    }
+    if (ns === 'nmt' || ns === 'mnt') {
+      return { backend: 'bergamot', modelId: trimmed, modelFrom, modelTo };
+    }
+    const variantSpec = extractHyMt3VariantSpec(innerBase);
+    return {
+      backend: 'hy-mt3',
+      ...(variantSpec !== undefined ? { variantSpec } : {}),
+      modelId: trimmed,
+      modelFrom,
+      modelTo,
+    };
+  }
+
+  const { base, directionPart } = splitBaseAndDirection(trimmed);
+  const { modelFrom, modelTo } = parseDirectionPart(directionPart);
 
   const lowerBase = base.toLowerCase();
   if (isRemovedHy7bSpec(lowerBase)) {
     throw new Error(`Unsupported Hy-MT3 variant: ${base}`);
   }
   if (KNOWN_BERGAMOT_BASES.has(lowerBase)) {
-    return { backend: 'bergamot', modelId: trimmed, modelFrom, modelTo };
+    const publicId = lowerBase === 'fast' && !directionPart ? 'fast' : trimmed;
+    return { backend: 'bergamot', modelId: publicId, modelFrom, modelTo };
   }
   const displayVariant = DISPLAY_LABEL_TO_VARIANT.get(lowerBase);
   if (displayVariant) {
-    return { backend: 'hy-mt3', variantSpec: displayVariant, modelId: trimmed, modelFrom, modelTo };
+    const publicId =
+      (lowerBase === 'balanced' || lowerBase === 'accurate') && !directionPart ? lowerBase : trimmed;
+    return { backend: 'hy-mt3', variantSpec: displayVariant, modelId: publicId, modelFrom, modelTo };
   }
   if (lowerBase === 'hy-mt3' || lowerBase === 'hy-mt') {
     return { backend: 'hy-mt3', variantSpec: undefined, modelId: trimmed, modelFrom, modelTo };
   }
-  if (lowerBase.startsWith('hy-mt3-')) {
-    const variantSpec = base.slice('hy-mt3-'.length);
+  if (lowerBase.startsWith('hy-mt3-') || lowerBase.startsWith('hy-mt-') || KNOWN_HY_BARE_VARIANTS.has(lowerBase)) {
+    const variantSpec = extractHyMt3VariantSpec(base);
     return { backend: 'hy-mt3', variantSpec, modelId: trimmed, modelFrom, modelTo };
-  }
-  if (lowerBase.startsWith('hy-mt-')) {
-    const variantSpec = base.slice('hy-mt-'.length);
-    return { backend: 'hy-mt3', variantSpec, modelId: trimmed, modelFrom, modelTo };
-  }
-  if (KNOWN_HY_BARE_VARIANTS.has(lowerBase)) {
-    return { backend: 'hy-mt3', variantSpec: lowerBase, modelId: trimmed, modelFrom, modelTo };
   }
 
   if (
@@ -635,9 +691,9 @@ function buildFallbackModelsList(): ModelListResponse {
   return {
     object: 'list',
     data: [
-      { id: 'firefox-nmt', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mozilla' },
-      { id: 'hy-mt-1.8b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
-      { id: 'hy-mt-30b-a3b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
+      { id: 'fast', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' },
+      { id: 'balanced', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' },
+      { id: 'accurate', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' },
     ],
   };
 }

@@ -1,4 +1,4 @@
-export type CanonicalModelId = 'firefox-nmt' | 'hy-mt-1.8b' | 'hy-mt-30b-a3b'
+export type CanonicalModelId = 'fast' | 'balanced' | 'accurate'
 export type ModelBackend = 'bergamot' | 'hy-mt3'
 
 export interface ModelInfo {
@@ -26,67 +26,78 @@ const CANONICAL_MODEL_SPECS: ReadonlyArray<{
   descKey: string
 }> = [
   {
-    id: 'firefox-nmt',
+    id: 'fast',
     backend: 'bergamot',
-    defaultOwnedBy: 'mozilla',
-    labelKey: 'modelLabelFirefoxNmt',
-    shortLabelKey: 'modelShortFirefoxNmt',
-    descKey: 'modelDescFirefoxNmt',
+    defaultOwnedBy: 'mtran',
+    labelKey: 'modelLabelFast',
+    shortLabelKey: 'modelShortFast',
+    descKey: 'modelDescFast',
   },
   {
-    id: 'hy-mt-1.8b',
+    id: 'balanced',
     backend: 'hy-mt3',
-    defaultOwnedBy: 'tencent',
-    labelKey: 'modelLabelHy18b',
-    shortLabelKey: 'modelShortHy18b',
-    descKey: 'modelDescHy18b',
+    defaultOwnedBy: 'mtran',
+    labelKey: 'modelLabelBalanced',
+    shortLabelKey: 'modelShortBalanced',
+    descKey: 'modelDescBalanced',
   },
   {
-    id: 'hy-mt-30b-a3b',
+    id: 'accurate',
     backend: 'hy-mt3',
-    defaultOwnedBy: 'tencent',
-    labelKey: 'modelLabelHy30b',
-    shortLabelKey: 'modelShortHy30b',
-    descKey: 'modelDescHy30b',
+    defaultOwnedBy: 'mtran',
+    labelKey: 'modelLabelAccurate',
+    shortLabelKey: 'modelShortAccurate',
+    descKey: 'modelDescAccurate',
   },
 ]
 
 export function normalizeUiModelId(
   modelId?: string | null,
-  fallback: CanonicalModelId = 'firefox-nmt',
+  fallback: CanonicalModelId = 'fast',
 ): CanonicalModelId {
   const normalized = (modelId || '').trim().toLowerCase()
   if (!normalized || normalized === 'auto' || normalized === 'default') {
     return fallback
   }
-  if (normalized === 'firefox-nmt' || normalized === 'mtran' || normalized === 'bergamot') {
-    return 'firefox-nmt'
+  if (
+    normalized === 'fast' ||
+    normalized === 'firefox-nmt' ||
+    normalized === 'mtran' ||
+    normalized === 'bergamot' ||
+    normalized === 'nmt/firefox' ||
+    normalized === 'mnt/firefox'
+  ) {
+    return 'fast'
   }
   if (
+    normalized === 'balanced' ||
     normalized === 'hy-mt-1.8b' ||
     normalized === 'hy-mt3-1.8b' ||
     normalized === '1.8b' ||
     normalized === 'hy-mt' ||
     normalized === 'hy-mt3' ||
-    normalized === 'hy-mt3-1.8b-q8'
+    normalized === 'hy-mt3-1.8b-q8' ||
+    normalized === 'llm/hy-mt3-1.8b'
   ) {
-    return 'hy-mt-1.8b'
+    return 'balanced'
   }
   if (
+    normalized === 'accurate' ||
     normalized === 'hy-mt-30b-a3b' ||
     normalized === 'hy-mt3-30b-a3b' ||
     normalized === '30b-a3b' ||
     normalized === '30b' ||
     normalized === '30b-q4' ||
-    normalized === 'hy-mt3-30b'
+    normalized === 'hy-mt3-30b' ||
+    normalized === 'llm/hy-mt3-30b-a3b'
   ) {
-    return 'hy-mt-30b-a3b'
+    return 'accurate'
   }
   return fallback
 }
 
 export function resolveEffectiveBackend(modelId: string, _models?: ModelInfo[]): ModelBackend {
-  return normalizeUiModelId(modelId) === 'firefox-nmt' ? 'bergamot' : 'hy-mt3'
+  return normalizeUiModelId(modelId) === 'fast' ? 'bergamot' : 'hy-mt3'
 }
 
 export function buildSelectableModelOptions(

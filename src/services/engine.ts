@@ -932,9 +932,9 @@ export interface AvailableModelCard {
 const OPENAI_MODEL_CREATED = 1735689600;
 
 export const AVAILABLE_OPENAI_MODELS: ReadonlyArray<AvailableModelCard> = [
-  { id: 'firefox-nmt', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mozilla' },
-  { id: 'hy-mt-1.8b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
-  { id: 'hy-mt-30b-a3b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
+  { id: 'fast', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' },
+  { id: 'balanced', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' },
+  { id: 'accurate', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' },
 ];
 
 export async function listAvailableModels(): Promise<AvailableModelCard[]> {

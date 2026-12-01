@@ -176,7 +176,7 @@ mtranserver --offline
 
 ## 性能
 
-传统机器翻译（Firefox NMT，`firefox-nmt`）默认启用基于 Lexical Shortlist 与原生 SSRU 的加速档位（如遇无 lex 文件的语向自动回退标准 K9）。如需后续恢复非 Fast 模式，详见[恢复说明](docs/restore-non-fast-nmt.md)。
+传统机器翻译（`fast` 档位）默认启用基于 Lexical Shortlist 与原生 SSRU 的加速档位（如遇无 lex 文件的语向自动回退标准 K9）。如需后续恢复非 Fast 模式，详见[恢复说明](docs/restore-non-fast-nmt.md)。
 
 AMD Ryzen 9 9950X（4 CPU 配额、3 GiB 内存、纯 CPU、关闭缓存），HTTP 三轮轮换中位数，详见[CPU 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md)与[双模式优化报告](docs/benchmarks/performance-optimization-2026-11-23.md)。毫秒越低越好，次/秒越高越好。
 
@@ -193,8 +193,8 @@ AMD Ryzen 9 9950X（4 CPU 配额、3 GiB 内存、纯 CPU、关闭缓存），HT
 
 同时加载英中、中英模型后，热态内存约为 506 MiB（就绪 0.78 s）。长文支持句子并发与连续批调度；详见[2026-11-23 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md)与[性能优化报告](docs/benchmarks/performance-optimization-2026-11-23.md)。[译文对比](tests/fixtures/translation-quality-regressions.json)。
 
-- 机器翻译（`firefox-nmt`）：极低资源占用、毫秒级吞吐；支持 `MT_CPU_ONLY=false` 时按语向自动探测加速后端。
-- 大模型翻译（`hy-mt-1.8b`、`hy-mt-30b-a3b`）：支持 102 语种互译、上下文背景、术语干预以及 OpenAI / Anthropic 兼容接口。
+- 机器翻译（`fast`）：极低资源占用、毫秒级吞吐；支持 `MT_CPU_ONLY=false` 时按语向自动探测加速后端。
+- 大模型翻译（`balanced`、`accurate`）：支持 102 语种互译、上下文背景、术语干预以及 OpenAI / Anthropic 兼容接口。
 
 ## 同类项目
 

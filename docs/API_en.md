@@ -41,9 +41,9 @@ mtranserver
 
 ### Model Tiers
 
-Firefox NMT (`firefox-nmt`) uses the Lexical Shortlist engine by default (falling back to K9 only when a `.lex` file is absent). See [restore-non-fast-nmt.md](restore-non-fast-nmt.md) for instructions on restoring non-fast K9 mode if needed.
+Traditional MT (`fast` tier) uses the Lexical Shortlist engine by default (falling back to K9 only when a `.lex` file is absent). See [restore-non-fast-nmt.md](restore-non-fast-nmt.md) for instructions on restoring non-fast K9 mode if needed.
 
-`GET /v1/models` returns standard OpenAI model objects for the three available models: `firefox-nmt`, `hy-mt-1.8b`, and `hy-mt-30b-a3b`.
+`GET /v1/models` returns standard OpenAI model objects (`owned_by: "mtran"`) for the three available tiers: `fast`, `balanced`, and `accurate`.
 
 
 ### API Documentation

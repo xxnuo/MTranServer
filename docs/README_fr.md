@@ -152,7 +152,7 @@ Les variables d'environnement et les autres options sont dans [API_fr.md](API_fr
 
 ## Performances
 
-Firefox NMT (`firefox-nmt`) utilise désormais par défaut Lexical Shortlist + SSRU natif (avec repli sur K9 si un sens n'a pas de fichier `.lex`). Voir [restore-non-fast-nmt.md](restore-non-fast-nmt.md) pour restaurer le mode K9 standard.
+La traduction automatique traditionnelle (`fast`) utilise désormais par défaut Lexical Shortlist + SSRU natif (avec repli sur K9 si un sens n'a pas de fichier `.lex`). Voir [restore-non-fast-nmt.md](restore-non-fast-nmt.md) pour restaurer le mode K9 standard.
 
 AMD Ryzen 9 9950X (quota 4 CPU, 3 GiB RAM, CPU uniquement, cache désactivé) ; médianes de trois séries HTTP alternées, voir la [comparaison CPU](benchmarks/cpu-comparison-2026-11-23.md) et le [rapport d'optimisation](benchmarks/performance-optimization-2026-11-23.md). Moins de ms et plus de req/s sont préférables.
 

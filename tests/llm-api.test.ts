@@ -250,11 +250,63 @@ test('HyMt3EngineImpl coalesces 64 concurrent generateChatAsync requests and cus
 });
 
 test('LLM model routing and prompt intent parser handle Bergamot MT and Hy-MT3 prompts accurately', async () => {
-  expect(resolveLlmModelSpec('firefox-nmt', { hyMt3: '1.8b' })).toEqual({
+  expect(resolveLlmModelSpec('fast', { hyMt3: '1.8b' })).toEqual({
     backend: 'bergamot',
-    modelId: 'firefox-nmt',
+    modelId: 'fast',
     modelFrom: undefined,
     modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('Fast', { hyMt3: '1.8b' })).toEqual({
+    backend: 'bergamot',
+    modelId: 'fast',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('balanced', { hyMt3: false })).toEqual({
+    backend: 'hy-mt3',
+    variantSpec: '1.8b',
+    modelId: 'balanced',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('Balanced', { hyMt3: false })).toEqual({
+    backend: 'hy-mt3',
+    variantSpec: '1.8b',
+    modelId: 'balanced',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('accurate', { hyMt3: false })).toEqual({
+    backend: 'hy-mt3',
+    variantSpec: '30b-a3b',
+    modelId: 'accurate',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('Accurate', { hyMt3: false })).toEqual({
+    backend: 'hy-mt3',
+    variantSpec: '30b-a3b',
+    modelId: 'accurate',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('nmt/firefox', { hyMt3: '1.8b' })).toEqual({
+    backend: 'bergamot',
+    modelId: 'nmt/firefox',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('mnt/firefox', { hyMt3: '1.8b' })).toEqual({
+    backend: 'bergamot',
+    modelId: 'mnt/firefox',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('nmt/firefox:en->zh-Hans', { hyMt3: '1.8b' })).toEqual({
+    backend: 'bergamot',
+    modelId: 'nmt/firefox:en->zh-Hans',
+    modelFrom: 'en',
+    modelTo: 'zh-Hans',
   });
   expect(resolveLlmModelSpec('mtran', { hyMt3: '1.8b' })).toEqual({
     backend: 'bergamot',
@@ -274,27 +326,29 @@ test('LLM model routing and prompt intent parser handle Bergamot MT and Hy-MT3 p
     modelFrom: undefined,
     modelTo: 'ja',
   });
-  expect(resolveLlmModelSpec('hy-mt-1.8b', { hyMt3: false })).toEqual({
+  expect(resolveLlmModelSpec('llm/hy-mt3-1.8b', { hyMt3: false })).toEqual({
     backend: 'hy-mt3',
     variantSpec: '1.8b',
-    modelId: 'hy-mt-1.8b',
+    modelId: 'llm/hy-mt3-1.8b',
     modelFrom: undefined,
     modelTo: undefined,
   });
-  expect(resolveLlmModelSpec('hy-mt-30b-a3b', { hyMt3: false })).toEqual({
+  expect(resolveLlmModelSpec('llm/hy-mt3-30b-a3b', { hyMt3: false })).toEqual({
     backend: 'hy-mt3',
     variantSpec: '30b-a3b',
-    modelId: 'hy-mt-30b-a3b',
+    modelId: 'llm/hy-mt3-30b-a3b',
     modelFrom: undefined,
     modelTo: undefined,
   });
-  expect(resolveLlmModelSpec('hy-mt3-30b-a3b:fr->de', { hyMt3: false })).toEqual({
+  expect(resolveLlmModelSpec('llm/hy-mt3-30b-a3b:fr->de', { hyMt3: false })).toEqual({
     backend: 'hy-mt3',
     variantSpec: '30b-a3b',
-    modelId: 'hy-mt3-30b-a3b:fr->de',
+    modelId: 'llm/hy-mt3-30b-a3b:fr->de',
     modelFrom: 'fr',
     modelTo: 'de',
   });
+  expect(() => resolveLlmModelSpec('llm/hy-mt3-7b')).toThrow(/Unsupported Hy-MT3 variant/i);
+  expect(() => resolveLlmModelSpec('llm/7b')).toThrow(/Unsupported Hy-MT3 variant/i);
   expect(() => resolveLlmModelSpec('hy-mt3-7b')).toThrow(/Unsupported Hy-MT3 variant/i);
   expect(() => resolveLlmModelSpec('7b')).toThrow(/Unsupported Hy-MT3 variant/i);
   expect(resolveLlmModelSpec('gpt-4o-mini', { hyMt3: false }).backend).toBe('bergamot');
@@ -421,8 +475,12 @@ test('HTTP server exposes OpenAI/Anthropic LLM endpoints for both Bergamot MT an
       const modelsJson = await modelsRes.json();
       assert.equal(modelsJson.object, 'list');
       assert.deepEqual(
-        modelsJson.data.map(m => m.id),
-        ['firefox-nmt', 'hy-mt-1.8b', 'hy-mt-30b-a3b']
+        modelsJson.data.map(m => ({ id: m.id, owned_by: m.owned_by })),
+        [
+          { id: 'fast', owned_by: 'mtran' },
+          { id: 'balanced', owned_by: 'mtran' },
+          { id: 'accurate', owned_by: 'mtran' },
+        ]
       );
       for (const card of modelsJson.data) {
         assert.deepEqual(Object.keys(card).sort(), ['created', 'id', 'object', 'owned_by']);
@@ -871,15 +929,15 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
       assert.equal(bergamotInits.length, 0);
       assert.equal(loadedHy.size, 0);
 
-      // 2. Strict OpenAI model list reports only the 3 canonical models
+      // 2. Strict OpenAI model list reports only the 3 public tier IDs (fast, balanced, accurate)
       const m0 = await (await fetch(base + '/v1/models')).json();
       assert.equal(m0.object, 'list');
       assert.deepEqual(
         m0.data.map(c => ({ id: c.id, object: c.object, owned_by: c.owned_by })),
         [
-          { id: 'firefox-nmt', object: 'model', owned_by: 'mozilla' },
-          { id: 'hy-mt-1.8b', object: 'model', owned_by: 'tencent' },
-          { id: 'hy-mt-30b-a3b', object: 'model', owned_by: 'tencent' },
+          { id: 'fast', object: 'model', owned_by: 'mtran' },
+          { id: 'balanced', object: 'model', owned_by: 'mtran' },
+          { id: 'accurate', object: 'model', owned_by: 'mtran' },
         ]
       );
       for (const card of m0.data) {
@@ -887,33 +945,45 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
         assert.equal(typeof card.created, 'number');
       }
 
-      const singleMt = await (await fetch(base + '/v1/models/firefox-nmt')).json();
-      assert.deepEqual(Object.keys(singleMt).sort(), ['created', 'id', 'object', 'owned_by']);
-      assert.equal(singleMt.id, 'firefox-nmt');
-      assert.equal(singleMt.owned_by, 'mozilla');
-      assert.equal((await fetch(base + '/v1/models/hy-mt-1.8b')).status, 200);
-      assert.equal((await fetch(base + '/v1/models/hy-mt-30b-a3b')).status, 200);
+      const singleFast = await (await fetch(base + '/v1/models/fast')).json();
+      assert.deepEqual(Object.keys(singleFast).sort(), ['created', 'id', 'object', 'owned_by']);
+      assert.equal(singleFast.id, 'fast');
+      assert.equal(singleFast.owned_by, 'mtran');
+      assert.equal((await fetch(base + '/v1/models/Fast')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/balanced')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/accurate')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/firefox-nmt')).status, 404);
+      assert.equal((await fetch(base + '/v1/models/hy-mt-1.8b')).status, 404);
       assert.equal((await fetch(base + '/v1/models/mtran')).status, 404);
-      assert.equal((await fetch(base + '/v1/models/hy-mt3-7b')).status, 404);
+      assert.equal((await fetch(base + '/v1/models/' + encodeURIComponent('nmt/firefox'))).status, 404);
+      assert.equal((await fetch(base + '/v1/models/' + encodeURIComponent('llm/hy-mt3-1.8b'))).status, 404);
       assert.equal((await fetch(base + '/v1/models/nonexistent-unknown-model')).status, 404);
 
-      // 3. /languages?model=hy-mt3 vs /languages?model=mtran
-      const hyLangs = await (await fetch(base + '/languages?model=hy-mt3')).json();
+      // 3. /languages?model=balanced vs /languages?model=fast
+      const hyLangs = await (await fetch(base + '/languages?model=balanced')).json();
       assert.equal(hyLangs.languages.length, 102);
 
-      // 4. Per-request model switching on /translate + /translate/batch without --hy-mt3 at startup
+      // 4. Per-request switching works with both public tier IDs and hidden debug IDs (nmt/*, llm/*)
       const tHy = await fetch(base + '/translate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ from: 'ja', to: 'fr', text: 'こんにちは', model: 'hy-mt-1.8b', glossary: { 'こんにちは': 'Bonjour' } }),
+        body: JSON.stringify({ from: 'ja', to: 'fr', text: 'こんにちは', model: 'balanced', glossary: { 'こんにちは': 'Bonjour' } }),
       });
       assert.equal(tHy.status, 200);
       assert.equal((await tHy.json()).result, 'hy:1.8b:ja->fr|G:こんにちは');
 
+      const tDebugHy = await fetch(base + '/translate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ from: 'ja', to: 'fr', text: 'debug', model: 'llm/hy-mt3-1.8b' }),
+      });
+      assert.equal(tDebugHy.status, 200);
+      assert.equal((await tDebugHy.json()).result, 'hy:1.8b:ja->fr:debug');
+
       const tCustom = await fetch(base + '/translate/batch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ from: 'en', to: 'de', texts: ['one', 'two'], model: 'hy-mt3-custom' }),
+        body: JSON.stringify({ from: 'en', to: 'de', texts: ['one', 'two'], model: 'llm/hy-mt3-custom' }),
       });
       assert.equal(tCustom.status, 200);
       assert.deepEqual((await tCustom.json()).results, ['hy:custom:en->de:one', 'hy:custom:en->de:two']);
@@ -921,17 +991,25 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
       const tMt = await fetch(base + '/translate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ from: 'en', to: 'zh-CN', text: 'Hello', model: 'firefox-nmt' }),
+        body: JSON.stringify({ from: 'en', to: 'zh-CN', text: 'Hello', model: 'fast' }),
       });
       assert.equal(tMt.status, 200);
       assert.equal((await tMt.json()).result, 'mt:en->zh-Hans:Hello');
 
-      // 5. /models keeps returning the exact 3 OpenAI models without custom metadata
+      const tDebugMt = await fetch(base + '/translate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ from: 'en', to: 'zh-CN', text: 'Debug', model: 'nmt/firefox' }),
+      });
+      assert.equal(tDebugMt.status, 200);
+      assert.equal((await tDebugMt.json()).result, 'mt:en->zh-Hans:Debug');
+
+      // 5. /models keeps returning only the 3 public tier models
       const m1 = await (await fetch(base + '/models')).json();
       assert.equal(m1.object, 'list');
       assert.deepEqual(
         m1.data.map(c => c.id),
-        ['firefox-nmt', 'hy-mt-1.8b', 'hy-mt-30b-a3b']
+        ['fast', 'balanced', 'accurate']
       );
       for (const card of m1.data) {
         assert.deepEqual(Object.keys(card).sort(), ['created', 'id', 'object', 'owned_by']);

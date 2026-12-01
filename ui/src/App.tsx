@@ -27,7 +27,7 @@ function MainPage() {
   const backendLangsFetchedRef = useRef<Set<string>>(new Set())
   const [loadingLanguages, setLoadingLanguages] = useState(true)
   const [models, setModels] = useState<ModelInfo[]>([])
-  const [defaultModelId, setDefaultModelId] = useState<CanonicalModelId>('firefox-nmt')
+  const [defaultModelId, setDefaultModelId] = useState<CanonicalModelId>('fast')
   const [loadingModels, setLoadingModels] = useState(true)
   const [widescreen, setWidescreen] = useState(() => localStorage.getItem('widescreen') === 'true')
   const [showTokenDialog, setShowTokenDialog] = useState(false)
@@ -117,7 +117,7 @@ function MainPage() {
       if (apiToken) {
         headers['Authorization'] = `Bearer ${apiToken}`
       }
-      const queryModel = backend === 'hy-mt3' ? 'hy-mt3' : 'mtran'
+      const queryModel = backend === 'hy-mt3' ? 'balanced' : 'fast'
       const response = await fetch(`/languages?model=${encodeURIComponent(queryModel)}`, { headers })
       if (!response.ok) return
       const data = await response.json()
@@ -143,7 +143,7 @@ function MainPage() {
       if (!response.ok) return
       const data = await response.json()
       const hyMt3 = data?.config?.server?.hyMt3
-      setDefaultModelId(normalizeUiModelId(typeof hyMt3 === 'string' ? hyMt3 : 'firefox-nmt'))
+      setDefaultModelId(normalizeUiModelId(typeof hyMt3 === 'string' ? hyMt3 : 'fast'))
     } catch {
       // Ignore if settings endpoint is unavailable
     }

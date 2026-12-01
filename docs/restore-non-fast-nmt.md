@@ -1,6 +1,6 @@
 # 恢复机器翻译（Firefox NMT）非 Fast 模式的说明
 
-当前版本已移除机器翻译的非 Fast（传统全词表 K9）默认档位，并将 **Fast（Lexical Shortlist + 原生 SSRU 解码）** 设为传统机器翻译模型（`firefox-nmt`）的唯一默认档位。当某个 Mozilla 语向缺失 `.lex` 短名单文件时，系统会自动回退到标准 K9 模型。
+当前版本已移除机器翻译的非 Fast（传统全词表 K9）默认档位，并将 **Fast（Lexical Shortlist + 原生 SSRU 解码）** 设为传统机器翻译档位（公开代号 `fast` / 隐藏调试 ID `nmt/firefox`）的唯一默认实现。当某个 Mozilla 语向缺失 `.lex` 短名单文件时，系统会自动回退到标准 K9 模型。
 
 底层非 Fast（K9）构建、转换与推理代码仍然保留在仓库中，未做删除。若后续因准确性对比或兼容性需要恢复非 Fast 模式，可按以下步骤还原。
 
@@ -18,7 +18,7 @@
 
 ### 方式一：新增独立的非 Fast 模型档位（推荐，不影响现有多模型架构）
 
-1. 在 `src/controllers/plugins/llm.controller.ts` 与 `src/services/engine.ts` 的模型解析中新增一个独立模型 ID（例如 `firefox-nmt-standard`），映射 `TranslateServiceOptions` 中的模式标识。
+1. 在 `src/controllers/plugins/llm.controller.ts` 与 `src/services/engine.ts` 的模型解析中新增一个独立调试/档位 ID（例如 `nmt/firefox-standard`），映射 `TranslateServiceOptions` 中的模式标识。
 2. 在 `src/services/engine.ts` 的 `getOrCreateSingleEngine` 中：
    - 按模型模式调用 `models.prepareModel(toLang, fromLang, undefined, useLexicalShortlist, localOnly)`。
    - 如需同一语向双模式共存而不互相覆盖 `<modelDir>/<from>_<to>/model.onnx`，请为标准模式使用独立子目录或扩展 `engines` Key（`${fromLang}-${toLang}-${useLexicalShortlist ? 'fast' : 'k9'}`）。

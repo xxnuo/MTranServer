@@ -72,7 +72,7 @@ export function TranslationPanel({
   ensureBackendLanguages,
   loadingLanguages,
   models,
-  defaultModelId = 'firefox-nmt',
+  defaultModelId = 'fast',
   loadingModels,
   onRefreshModels,
   addToHistory,

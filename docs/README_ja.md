@@ -152,7 +152,7 @@ mtranserver --offline
 
 ## 性能
 
-Firefox NMT（`firefox-nmt`）は Lexical Shortlist とネイティブ SSRU を既定で有効化します（`.lex` が無い言語ペアは標準 K9 にフォールバック）。非 Fast モードの復元手順は [restore-non-fast-nmt.md](restore-non-fast-nmt.md) を参照してください。
+従来の機械翻訳（`fast`）は Lexical Shortlist とネイティブ SSRU を既定で有効化します（`.lex` が無い言語ペアは標準 K9 にフォールバック）。非 Fast モードの復元手順は [restore-non-fast-nmt.md](restore-non-fast-nmt.md) を参照してください。
 
 AMD Ryzen 9 9950X（4 CPU クォータ、3 GiB メモリ、CPU のみ、キャッシュ無効）で HTTP を 3 回測定した中央値です。詳細は [CPU 比較テスト](benchmarks/cpu-comparison-2026-11-23.md)と[最適化レポート](benchmarks/performance-optimization-2026-11-23.md)を参照してください。ms は低いほど、回/秒は高いほど良好です。
 

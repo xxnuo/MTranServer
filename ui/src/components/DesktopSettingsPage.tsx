@@ -49,9 +49,9 @@ type FormState = {
 function normalizeHyMt3SelectValue(value: string | false | undefined): string {
   if (!value) return 'false'
   const lower = value.trim().toLowerCase()
-  if (lower === 'firefox-nmt' || lower === 'mtran' || lower === '7b' || lower === 'hy-mt3-7b') return 'false'
-  if (lower === 'hy-mt-1.8b' || lower === 'hy-mt3-1.8b') return '1.8b'
-  if (lower === '30b' || lower === 'hy-mt-30b-a3b' || lower === 'hy-mt3-30b-a3b') return '30b-a3b'
+  if (lower === 'fast' || lower === 'firefox-nmt' || lower === 'mtran' || lower === '7b' || lower === 'hy-mt3-7b') return 'false'
+  if (lower === 'balanced' || lower === 'hy-mt-1.8b' || lower === 'hy-mt3-1.8b') return '1.8b'
+  if (lower === 'accurate' || lower === '30b' || lower === 'hy-mt-30b-a3b' || lower === 'hy-mt3-30b-a3b') return '30b-a3b'
   return value
 }
 
@@ -314,9 +314,9 @@ export function DesktopSettingsPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="false">{t('defaultModelFirefoxNmt')}</SelectItem>
-                    <SelectItem value="1.8b">{t('defaultModelHy18b')}</SelectItem>
-                    <SelectItem value="30b-a3b">{t('defaultModelHy30b')}</SelectItem>
+                    <SelectItem value="false">{t('defaultModelFast')}</SelectItem>
+                    <SelectItem value="1.8b">{t('defaultModelBalanced')}</SelectItem>
+                    <SelectItem value="30b-a3b">{t('defaultModelAccurate')}</SelectItem>
                     {!['false', '1.8b', '30b-a3b', '30b-q4'].includes(form.server.hyMt3) && (
                       <SelectItem value={form.server.hyMt3}>{form.server.hyMt3}</SelectItem>
                     )}
@@ -361,7 +361,7 @@ export function DesktopSettingsPage() {
                   {engines.map((engine, index) => (
                     <Badge key={index} variant="secondary" className="text-xs">
                       {engine.engine === 'hy-mt3'
-                        ? `Hy-MT3 ${String(engine.variant ?? '')}`
+                        ? (String(engine.variant ?? '').includes('30b') ? t('defaultModelAccurate') : t('defaultModelBalanced'))
                         : `${String(engine.from ?? '')} -> ${String(engine.to ?? '')}`}{' '}
                       ({String(engine.runtime ?? engine.provider ?? 'cpu')})
                     </Badge>

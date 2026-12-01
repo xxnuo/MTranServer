@@ -41,9 +41,9 @@ mtranserver
 
 ### モデル一覧と既定エンジン
 
-Firefox NMT（`firefox-nmt`）は既定で Lexical Shortlist エンジンを使用します（`.lex` 不在時のみ標準 K9 にフォールバック）。非 Fast モードの復元方法は [restore-non-fast-nmt.md](restore-non-fast-nmt.md) を参照してください。
+従来の機械翻訳（`fast`）は既定で Lexical Shortlist エンジンを使用します（`.lex` 不在時のみ標準 K9 にフォールバック）。非 Fast モードの復元方法は [restore-non-fast-nmt.md](restore-non-fast-nmt.md) を参照してください。
 
-`GET /v1/models` は標準 OpenAI 形式で `firefox-nmt`、`hy-mt-1.8b`、`hy-mt-30b-a3b` の 3 モデルを返します。
+`GET /v1/models` は標準 OpenAI 形式（`owned_by: "mtran"`）で `fast`、`balanced`、`accurate` の 3 モデルを返します。
 
 
 ### API インターフェース説明
