@@ -298,9 +298,6 @@ export function resolveExportSource(input?: string, variant?: string): ExportSou
     }
     const resolved = path.resolve(rawInput);
     const stem = path.basename(resolved, path.extname(resolved)).toLowerCase();
-    if (rawVariant === '7b' || rawVariant.startsWith('7b-') || stem.includes('7b')) {
-      throw new Error(`Unsupported Hy-MT3 export variant: ${rawVariant || stem}`);
-    }
     const inferredVariant = rawVariant || (stem.includes('30b') ? '30b-a3b' : '1.8b');
     return {
       variant: inferredVariant,

@@ -257,17 +257,6 @@ const DISPLAY_LABEL_TO_VARIANT = new Map<string, string>([
   ['准确 - 大模型翻译 (hy-mt-30b-a3b)', '30b-a3b'],
 ]);
 
-function isRemovedHy7bSpec(lowerBase: string): boolean {
-  return (
-    lowerBase === '7b' ||
-    lowerBase.startsWith('7b-') ||
-    lowerBase === 'hy-mt-7b' ||
-    lowerBase.startsWith('hy-mt-7b-') ||
-    lowerBase === 'hy-mt3-7b' ||
-    lowerBase.startsWith('hy-mt3-7b-')
-  );
-}
-
 function splitBaseAndDirection(raw: string): { base: string; directionPart: string } {
   const colonIdx = raw.indexOf(':');
   const slashIdx = raw.indexOf('/');
@@ -308,14 +297,33 @@ function parseDirectionPart(directionPart: string): { modelFrom?: string; modelT
 
 function extractHyMt3VariantSpec(base: string): string | undefined {
   const lowerBase = base.toLowerCase();
-  if (isRemovedHy7bSpec(lowerBase)) {
-    throw new Error(`Unsupported Hy-MT3 variant: ${base}`);
-  }
   if (lowerBase === 'hy-mt3' || lowerBase === 'hy-mt') return undefined;
   if (lowerBase.startsWith('hy-mt3-')) return base.slice('hy-mt3-'.length);
   if (lowerBase.startsWith('hy-mt-')) return base.slice('hy-mt-'.length);
   if (KNOWN_HY_BARE_VARIANTS.has(lowerBase)) return lowerBase;
   return base;
+}
+
+function isSupportedHyMt3Base(base: string, modelDir?: string): boolean {
+  const trimmed = base.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'hy-mt3' || lower === 'hy-mt') return true;
+  const stripped = lower.startsWith('hy-mt3-')
+    ? lower.slice('hy-mt3-'.length)
+    : (lower.startsWith('hy-mt-') ? lower.slice('hy-mt-'.length) : lower);
+  if (KNOWN_HY_BARE_VARIANTS.has(stripped)) return true;
+  if (modelDir && !trimmed.includes('..') && !trimmed.includes('\\') && !VALID_PAIR_RE.test(trimmed)) {
+    const rawStripped = lower.startsWith('hy-mt3-')
+      ? trimmed.slice('hy-mt3-'.length)
+      : (lower.startsWith('hy-mt-') ? trimmed.slice('hy-mt-'.length) : trimmed);
+    for (const candidate of [trimmed, `hy-mt3-${rawStripped}`, `hy-mt-${rawStripped}`]) {
+      if (existsSync(path.join(modelDir, candidate, 'manifest.json'))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function resolveLlmModelSpec(
@@ -339,10 +347,6 @@ export function resolveLlmModelSpec(
     const ns = nsMatch[1].toLowerCase();
     const { base: innerBase, directionPart } = splitBaseAndDirection(nsMatch[2].trim());
     const { modelFrom, modelTo } = parseDirectionPart(directionPart);
-    const lowerInner = innerBase.toLowerCase();
-    if (isRemovedHy7bSpec(lowerInner)) {
-      throw new Error(`Unsupported Hy-MT3 variant: ${innerBase}`);
-    }
     if (ns === 'nmt' || ns === 'mnt') {
       return { backend: 'bergamot', modelId: trimmed, modelFrom, modelTo };
     }
@@ -360,9 +364,6 @@ export function resolveLlmModelSpec(
   const { modelFrom, modelTo } = parseDirectionPart(directionPart);
 
   const lowerBase = base.toLowerCase();
-  if (isRemovedHy7bSpec(lowerBase)) {
-    throw new Error(`Unsupported Hy-MT3 variant: ${base}`);
-  }
   if (KNOWN_BERGAMOT_BASES.has(lowerBase)) {
     const publicId = lowerBase === 'fast' && !directionPart ? 'fast' : trimmed;
     return { backend: 'bergamot', modelId: publicId, modelFrom, modelTo };
@@ -711,7 +712,31 @@ async function findModelCard(modelId: string): Promise<ModelCard | null> {
   const decodedId = decodeURIComponent(modelId).trim();
   if (!decodedId) return null;
   const list = await buildModelsList();
-  return list.data.find(m => m.id === decodedId || m.id.toLowerCase() === decodedId.toLowerCase()) ?? null;
+  const publicMatch = list.data.find(m => m.id === decodedId || m.id.toLowerCase() === decodedId.toLowerCase());
+  if (publicMatch) return publicMatch;
+
+  const modelDir = getConfig().modelDir;
+  const nsMatch = decodedId.match(/^(nmt|mnt|llm)\/(.+)$/i);
+  if (nsMatch) {
+    const ns = nsMatch[1].toLowerCase();
+    const { base: innerBase } = splitBaseAndDirection(nsMatch[2].trim());
+    const isValidHidden = (ns === 'nmt' || ns === 'mnt')
+      ? KNOWN_BERGAMOT_BASES.has(innerBase.toLowerCase())
+      : isSupportedHyMt3Base(innerBase, modelDir);
+    return isValidHidden
+      ? { id: decodedId, object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' }
+      : null;
+  }
+
+  const { base } = splitBaseAndDirection(decodedId);
+  const lowerBase = base.toLowerCase();
+  const isValid =
+    KNOWN_BERGAMOT_BASES.has(lowerBase) ||
+    DISPLAY_LABEL_TO_VARIANT.has(lowerBase) ||
+    isSupportedHyMt3Base(base, modelDir);
+  return isValid
+    ? { id: decodedId, object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mtran' }
+    : null;
 }
 
 function writeSseEvent(res: Response, payload: unknown, eventName?: string): void {
@@ -973,11 +998,11 @@ export function registerLlmRoutes(app: Express): void {
     }
   });
 
-  app.get(['/v1/models/:model', '/models/:model'], async (req: Request, res: Response, next: NextFunction) => {
+  app.get(['/v1/models/*model', '/models/*model'], async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!requireAuth(req, res)) return;
-      const rawParam = Array.isArray(req.params.model) ? req.params.model[0] : req.params.model;
-      const card = await findModelCard(rawParam ?? '');
+      const rawParam = Array.isArray(req.params.model) ? req.params.model.join('/') : (req.params.model ?? '');
+      const card = await findModelCard(rawParam);
       if (!card) {
         res.status(404).json({
           error: {

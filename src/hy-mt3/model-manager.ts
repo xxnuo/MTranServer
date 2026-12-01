@@ -110,10 +110,6 @@ export function resolveHyMt3Variant(spec?: string | false, modelDir?: string): H
     ? lower.slice('hy-mt3-'.length)
     : (lower.startsWith('hy-mt-') ? lower.slice('hy-mt-'.length) : lower);
 
-  if (stripped === '7b' || stripped.startsWith('7b-')) {
-    throw new Error(`Unsupported Hy-MT3 variant: ${raw}`);
-  }
-
   if (VARIANT_MAP[stripped]) {
     return { ...VARIANT_MAP[stripped] };
   }

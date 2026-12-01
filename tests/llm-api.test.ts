@@ -347,10 +347,6 @@ test('LLM model routing and prompt intent parser handle Bergamot MT and Hy-MT3 p
     modelFrom: 'fr',
     modelTo: 'de',
   });
-  expect(() => resolveLlmModelSpec('llm/hy-mt3-7b')).toThrow(/Unsupported Hy-MT3 variant/i);
-  expect(() => resolveLlmModelSpec('llm/7b')).toThrow(/Unsupported Hy-MT3 variant/i);
-  expect(() => resolveLlmModelSpec('hy-mt3-7b')).toThrow(/Unsupported Hy-MT3 variant/i);
-  expect(() => resolveLlmModelSpec('7b')).toThrow(/Unsupported Hy-MT3 variant/i);
   expect(resolveLlmModelSpec('gpt-4o-mini', { hyMt3: false }).backend).toBe('bergamot');
   expect(resolveLlmModelSpec('gpt-4o-mini', { hyMt3: '1.8b' }).backend).toBe('hy-mt3');
 
@@ -952,11 +948,13 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
       assert.equal((await fetch(base + '/v1/models/Fast')).status, 200);
       assert.equal((await fetch(base + '/v1/models/balanced')).status, 200);
       assert.equal((await fetch(base + '/v1/models/accurate')).status, 200);
-      assert.equal((await fetch(base + '/v1/models/firefox-nmt')).status, 404);
-      assert.equal((await fetch(base + '/v1/models/hy-mt-1.8b')).status, 404);
-      assert.equal((await fetch(base + '/v1/models/mtran')).status, 404);
-      assert.equal((await fetch(base + '/v1/models/' + encodeURIComponent('nmt/firefox'))).status, 404);
-      assert.equal((await fetch(base + '/v1/models/' + encodeURIComponent('llm/hy-mt3-1.8b'))).status, 404);
+      assert.equal((await fetch(base + '/v1/models/nmt/firefox')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/' + encodeURIComponent('nmt/firefox'))).status, 200);
+      assert.equal((await fetch(base + '/v1/models/llm/hy-mt3-1.8b')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/llm/hy-mt3-30b-a3b')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/llm/hy-mt3-custom')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/hy-mt3-7b')).status, 404);
+      assert.equal((await fetch(base + '/v1/models/llm/hy-mt3-7b')).status, 404);
       assert.equal((await fetch(base + '/v1/models/nonexistent-unknown-model')).status, 404);
 
       // 3. /languages?model=balanced vs /languages?model=fast
