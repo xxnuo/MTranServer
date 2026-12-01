@@ -20,11 +20,35 @@ void ropeQkNormToken128Avx2(
     float* v_out,
     bool qk_norm_before_rope = false) noexcept;
 
+void ropeQkNormWriteKvF16Token128Avx2(
+    const float* qkv,
+    const float* cos_row,
+    const float* sin_row,
+    const float* q_w,
+    const float* k_w,
+    std::size_t num_q_heads,
+    std::size_t num_kv_heads,
+    float eps,
+    float* q_out,
+    std::uint16_t* k_cache_base,
+    std::uint16_t* v_cache_base,
+    std::size_t kv_head_stride,
+    std::size_t kv_wpos,
+    bool qk_norm_before_rope = false) noexcept;
+
 void swigluRowAvx2(
     const float* gate,
     const float* up,
     std::size_t inter,
     float* out) noexcept;
+
+void swigluQuantizeBlock64EvenOddAvx2(
+    const float* gate,
+    const float* up,
+    std::size_t inter,
+    std::int8_t* x_q_eo,
+    float* x_scales,
+    std::int32_t* x_sums8) noexcept;
 
 void quantizeRowBlock64EvenOddAvx2(
     const float* x,
@@ -83,6 +107,8 @@ void moeExpertMatvecQ2AccumAvx2(
 
 float dotF32Avx2(const float* a, const float* b, std::size_t n) noexcept;
 
+void vecAccumScaledAvx2(float* dst, const float* src, float w, std::size_t n) noexcept;
+
 void quantizeRowBlock64Mod4Avx2(
     const float* x,
     std::size_t H,
@@ -139,6 +165,17 @@ void skipRmsNormRowAvx2(
     float eps,
     float* normed_out) noexcept;
 
+void skipRmsNormQuantizeBlock64EvenOddAvx2(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out,
+    std::int8_t* x_q_eo,
+    float* x_scales,
+    std::int32_t* x_sums8) noexcept;
+
 void f32ToF16VecAvx2(const float* src, std::uint16_t* dst, std::size_t n) noexcept;
 
 void gqaAttentionGroupF16Avx2(
@@ -151,6 +188,54 @@ void gqaAttentionGroupF16Avx2(
     std::size_t head_dim,
     float scale,
     float* attn_token) noexcept;
+
+void gqaAttentionGroupF16PrefixAvx2(
+    const float* q_token,
+    const std::uint16_t* prefix_k_head,
+    const std::uint16_t* prefix_v_head,
+    std::size_t prefix_len,
+    const std::uint16_t* suffix_k_head,
+    const std::uint16_t* suffix_v_head,
+    std::size_t suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept;
+
+void gqaAttentionBatchGroupF16PrefixAvx2(
+    const float* const* q_tokens,
+    const std::size_t* q_valid_suffix_lens,
+    std::size_t num_q_tokens,
+    const std::uint16_t* prefix_k_head,
+    const std::uint16_t* prefix_v_head,
+    std::size_t prefix_len,
+    const std::uint16_t* suffix_k_head,
+    const std::uint16_t* suffix_v_head,
+    std::size_t max_suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* const* attn_tokens) noexcept;
+
+void gqaAttentionSplitKF16PrefixAvx2(
+    const float* q_token,
+    const std::uint16_t* prefix_k_head,
+    const std::uint16_t* prefix_v_head,
+    std::size_t prefix_len,
+    const std::uint16_t* suffix_k_head,
+    const std::uint16_t* suffix_v_head,
+    std::size_t suffix_len,
+    std::size_t pos_begin,
+    std::size_t pos_end,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l) noexcept;
 #endif  // MTRAN_LLM_HAVE_AVX2
 
 #if defined(MTRAN_LLM_HAVE_VNNI)
@@ -163,6 +248,19 @@ void lmHeadQ4ScoreTileVnni(
     const std::uint8_t* lm_q4,
     const float* lm_scales,
     const std::int32_t* shortlist_ids,
+    std::size_t begin,
+    std::size_t end,
+    float* out_logits,
+    std::size_t out_stride) noexcept;
+
+void lmHeadN8K8ScoreTileVnni(
+    const std::int8_t* const* x_q_eo,
+    const float* const* x_scales,
+    const std::int32_t* const* x_sums8,
+    std::size_t K_tile,
+    std::size_t H,
+    const std::uint8_t* w_n8k8,
+    const std::uint16_t* w_scales_t,
     std::size_t begin,
     std::size_t end,
     float* out_logits,
@@ -184,6 +282,36 @@ void matmulQ4Block64RangeVnni(
     std::size_t out_stride,
     float accum_weight,
     bool accum) noexcept;
+
+void matmulQ4N8K8RangeVnni(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k8,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept;
+
+void matmulQ8N8K8RouterVnni(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    std::size_t M,
+    std::size_t K,
+    const std::int8_t* w_n8k8,
+    const float* w_scales_t,
+    const std::int32_t* w_sum128_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride) noexcept;
 
 void matmulQ2Block64RangeVnni(
     const std::int8_t* x_q_m4,

@@ -55,6 +55,7 @@ namespace {
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(MTRAN_LLM_HAVE_AVX2) || defined(MTRAN_LLM_HAVE_VNNI))
 struct CpuFeatures {
   bool avx2_fma = false;
+  bool f16c = false;
   bool avx_vnni = false;
 };
 
@@ -67,6 +68,7 @@ CpuFeatures detectCpuFeatures() noexcept {
   __cpuidex(regs, 1, 0);
   const unsigned ecx1 = static_cast<unsigned>(regs[2]);
   if ((ecx1 & 0x18001000u) != 0x18001000u) return f;  // OSXSAVE | AVX | FMA
+  const bool has_f16c = (ecx1 & (1u << 29)) != 0;
   const std::uint64_t xcr0 = _xgetbv(0);
   if ((xcr0 & 0x6u) != 0x6u) return f;  // XMM + YMM state
   __cpuidex(regs, 7, 0);
@@ -74,6 +76,7 @@ CpuFeatures detectCpuFeatures() noexcept {
   const unsigned ebx7 = static_cast<unsigned>(regs[1]);
   if ((ebx7 & (1u << 5)) == 0) return f;  // AVX2
   f.avx2_fma = true;
+  f.f16c = has_f16c;
   if (max_subleaf >= 1) {
     __cpuidex(regs, 7, 1);
     const unsigned eax71 = static_cast<unsigned>(regs[0]);
@@ -83,12 +86,14 @@ CpuFeatures detectCpuFeatures() noexcept {
   unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
   if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return f;
   if ((ecx & 0x18001000u) != 0x18001000u) return f;  // OSXSAVE | AVX | FMA
+  const bool has_f16c = (ecx & (1u << 29)) != 0;
   std::uint32_t xcr_lo = 0, xcr_hi = 0;
   __asm__ volatile("xgetbv" : "=a"(xcr_lo), "=d"(xcr_hi) : "c"(0));
   if ((xcr_lo & 0x6u) != 0x6u) return f;
   if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return f;
   if ((ebx & (1u << 5)) == 0) return f;  // AVX2
   f.avx2_fma = true;
+  f.f16c = has_f16c;
   if (eax >= 1 && __get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) {
     if ((eax & (1u << 4)) != 0) f.avx_vnni = true;
   }
@@ -105,7 +110,7 @@ const CpuFeatures& cpuFeatures() noexcept {
 bool useAvx2() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
 #ifdef MTRAN_LLM_HAVE_AVX2
-  return cpuFeatures().avx2_fma;
+  return cpuFeatures().avx2_fma && cpuFeatures().f16c;
 #else
   return false;
 #endif
@@ -1467,7 +1472,8 @@ void lmHeadExactScoreTopK(
   out_best_vocab = best_vocab;
 }
 
-void shortlistLmHeadQ4Quantized(
+template <typename ScoreTileFn>
+void shortlistLmHeadQuantizedCore(
     const float* const* row_fp32,
     const std::int8_t* const* row_q_eo,
     const float* const* row_scales,
@@ -1481,100 +1487,89 @@ void shortlistLmHeadQ4Quantized(
     std::size_t H,
     std::size_t V,
     const std::int32_t* shortlist_ids,
-    std::size_t N_short,
+    std::size_t count,
     float repetition_penalty,
     std::int32_t* out_next_tokens,
-    const ParallelInvoker& par) {
-  if (num_rows == 0 || H == 0 || (H % 64) != 0 || V == 0) return;
-  const std::size_t count = N_short > 0 ? N_short : V;
+    const ParallelInvoker& par,
+    const std::int32_t* target_draft_ids,
+    float* out_max_logits,
+    float* out_target_logits,
+    ScoreTileFn&& score_tile_fn) {
+  if (num_rows == 0 || H == 0 || (H % 64) != 0 || V == 0 || count == 0) return;
   const std::size_t nb = H / 64;
   const std::size_t row_qbytes = nb * 32;
-  const bool vnni = useAvxVnni();
-  const bool avx2 = useAvx2();
   const bool do_rep = (repetition_penalty != 1.0f);
+
+  auto isPenalized = [&](std::size_t r_idx, std::size_t v) noexcept -> bool {
+    if (!do_rep) return false;
+    const std::uint64_t* pen_bits = row_pen_bits ? row_pen_bits[r_idx] : nullptr;
+    if (pen_bits && (((pen_bits[v >> 6] >> (v & 63)) & 1ULL) != 0)) return true;
+    const std::size_t extra_cnt = (row_extra_pen_count && row_extra_pen) ? row_extra_pen_count[r_idx] : 0;
+    const std::int32_t* extra_ptr = (row_extra_pen && extra_cnt > 0) ? row_extra_pen[r_idx] : nullptr;
+    for (std::size_t j = 0; j < extra_cnt; ++j) {
+      if (extra_ptr[j] == static_cast<std::int32_t>(v)) return true;
+    }
+    return false;
+  };
 
   struct TopCand {
     float score = -std::numeric_limits<float>::infinity();
     std::size_t idx = std::numeric_limits<std::size_t>::max();
   };
-  constexpr std::size_t kTopRefine = 64;
-  constexpr std::size_t kVocabChunk = 128;
+  constexpr std::size_t kTopRefine = 16;
+  constexpr std::size_t kSubChunk = 256;
+  constexpr std::size_t kVocabChunk = 4096;  // Multiple of 8 & 256 -> <= 30 chunks for 120k vocab.
   const std::size_t num_chunks = (count + kVocabChunk - 1) / kVocabChunk;
 
-  for (std::size_t r0 = 0; r0 < num_rows; r0 += 32) {
-    const std::size_t K_tile = std::min<std::size_t>(32, num_rows - r0);
+  for (std::size_t r0 = 0; r0 < num_rows; r0 += 16) {
+    const std::size_t K_tile = std::min<std::size_t>(16, num_rows - r0);
     std::vector<TopCand> chunk_top(num_chunks * K_tile * kTopRefine);
 
     par.parallelFor(num_chunks, [&](std::size_t c) {
-      const std::size_t begin = c * kVocabChunk;
-      const std::size_t end = std::min(count, begin + kVocabChunk);
-      const std::size_t len = end - begin;
-      alignas(32) float logits[32 * kVocabChunk];
+      const std::size_t c_begin = c * kVocabChunk;
+      const std::size_t c_end = std::min(count, c_begin + kVocabChunk);
 
-      if (vnni) {
-#ifdef MTRAN_LLM_HAVE_VNNI
-        detail::lmHeadQ4ScoreTileVnni(
-            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, H,
-            lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
-#endif
-      } else if (avx2) {
-#ifdef MTRAN_LLM_HAVE_AVX2
-        detail::lmHeadQ4ScoreTileAvx2(
-            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, H,
-            lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
-#endif
-      } else {
-        lmHeadQ4ScoreTileScalar(
-            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, H,
-            lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
-      }
+      std::size_t local_n[16] = {};
+      float min_top[16];
+      std::size_t min_pos[16] = {};
+      for (std::size_t k = 0; k < K_tile; ++k) min_top[k] = -std::numeric_limits<float>::infinity();
 
-      for (std::size_t k = 0; k < K_tile; ++k) {
-        TopCand* local = chunk_top.data() + (c * K_tile + k) * kTopRefine;
-        std::size_t local_n = 0;
-        float min_top = -std::numeric_limits<float>::infinity();
-        std::size_t min_pos = 0;
-        const float* kl = logits + k * kVocabChunk;
-        const std::uint64_t* pen_bits = row_pen_bits ? row_pen_bits[r0 + k] : nullptr;
-        const std::size_t extra_cnt = (row_extra_pen_count && row_extra_pen) ? row_extra_pen_count[r0 + k] : 0;
-        const std::int32_t* extra_ptr = (row_extra_pen && extra_cnt > 0) ? row_extra_pen[r0 + k] : nullptr;
+      for (std::size_t sub = c_begin; sub < c_end; sub += kSubChunk) {
+        const std::size_t sub_end = std::min(c_end, sub + kSubChunk);
+        const std::size_t len = sub_end - sub;
+        alignas(32) float logits[16 * kSubChunk];
+        score_tile_fn(
+            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, sub, sub_end, logits, kSubChunk);
 
-        for (std::size_t off = 0; off < len; ++off) {
-          const std::size_t idx = begin + off;
-          const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
-          float score = kl[off];
-          if (do_rep) {
-            bool penalized = pen_bits && (((pen_bits[v >> 6] >> (v & 63)) & 1ULL) != 0);
-            if (!penalized && extra_cnt > 0) {
-              for (std::size_t j = 0; j < extra_cnt; ++j) {
-                if (extra_ptr[j] == static_cast<std::int32_t>(v)) {
-                  penalized = true;
-                  break;
+        for (std::size_t k = 0; k < K_tile; ++k) {
+          TopCand* local = chunk_top.data() + (c * K_tile + k) * kTopRefine;
+          const float* kl = logits + k * kSubChunk;
+          for (std::size_t off = 0; off < len; ++off) {
+            const std::size_t idx = sub + off;
+            const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+            float score = kl[off];
+            if (isPenalized(r0 + k, v)) score = applyRepPenalty(score, repetition_penalty);
+            if (local_n[k] < kTopRefine) {
+              local[local_n[k]++] = {score, idx};
+              if (local_n[k] == kTopRefine) {
+                min_pos[k] = 0;
+                min_top[k] = local[0].score;
+                for (std::size_t t = 1; t < kTopRefine; ++t) {
+                  if (local[t].score < min_top[k]) {
+                    min_top[k] = local[t].score;
+                    min_pos[k] = t;
+                  }
                 }
               }
-            }
-            if (penalized) score = applyRepPenalty(score, repetition_penalty);
-          }
-          if (local_n < kTopRefine) {
-            local[local_n++] = {score, idx};
-            if (local_n == kTopRefine) {
-              min_pos = 0;
-              min_top = local[0].score;
+            } else if (score > min_top[k]) {
+              local[min_pos[k]] = {score, idx};
+              min_pos[k] = 0;
+              min_top[k] = local[0].score;
               for (std::size_t t = 1; t < kTopRefine; ++t) {
-                if (local[t].score < min_top) {
-                  min_top = local[t].score;
-                  min_pos = t;
+                if (local[t].score < min_top[k]) {
+                  min_top[k] = local[t].score;
+                  min_pos[k] = t;
                 }
-              }
-            }
-          } else if (score > min_top) {
-            local[min_pos] = {score, idx};
-            min_pos = 0;
-            min_top = local[0].score;
-            for (std::size_t t = 1; t < kTopRefine; ++t) {
-              if (local[t].score < min_top) {
-                min_top = local[t].score;
-                min_pos = t;
               }
             }
           }
@@ -1598,9 +1593,6 @@ void shortlistLmHeadQ4Quantized(
                           return a.idx < b.idx;
                         });
       const float* x_fp32 = row_fp32[r0 + k];
-      const std::uint64_t* pen_bits = row_pen_bits ? row_pen_bits[r0 + k] : nullptr;
-      const std::size_t extra_cnt = (row_extra_pen_count && row_extra_pen) ? row_extra_pen_count[r0 + k] : 0;
-      const std::int32_t* extra_ptr = (row_extra_pen && extra_cnt > 0) ? row_extra_pen[r0 + k] : nullptr;
       float best_score = -std::numeric_limits<float>::infinity();
       std::size_t best_idx = 0;
       std::int32_t best_vocab = 0;
@@ -1608,18 +1600,7 @@ void shortlistLmHeadQ4Quantized(
         const std::size_t idx = merged[t].idx;
         const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
         float s_exact = lmHeadExactRowF32(x_fp32, lm_q4 + v * row_qbytes, lm_scales + v * nb, H);
-        if (do_rep) {
-          bool penalized = pen_bits && (((pen_bits[v >> 6] >> (v & 63)) & 1ULL) != 0);
-          if (!penalized && extra_cnt > 0) {
-            for (std::size_t j = 0; j < extra_cnt; ++j) {
-              if (extra_ptr[j] == static_cast<std::int32_t>(v)) {
-                penalized = true;
-                break;
-              }
-            }
-          }
-          if (penalized) s_exact = applyRepPenalty(s_exact, repetition_penalty);
-        }
+        if (isPenalized(r0 + k, v)) s_exact = applyRepPenalty(s_exact, repetition_penalty);
         if (t == 0 || s_exact > best_score || (s_exact == best_score && idx < best_idx)) {
           best_score = s_exact;
           best_idx = idx;
@@ -1627,8 +1608,659 @@ void shortlistLmHeadQ4Quantized(
         }
       }
       out_next_tokens[r0 + k] = best_vocab;
+      if (out_max_logits) out_max_logits[r0 + k] = best_score;
+      if (target_draft_ids && out_target_logits) {
+        const std::int32_t dv = target_draft_ids[r0 + k];
+        if (dv < 0 || static_cast<std::size_t>(dv) >= V) {
+          out_target_logits[r0 + k] = -std::numeric_limits<float>::infinity();
+        } else if (dv == best_vocab) {
+          out_target_logits[r0 + k] = best_score;
+        } else {
+          const std::size_t uv = static_cast<std::size_t>(dv);
+          float ds = lmHeadExactRowF32(x_fp32, lm_q4 + uv * row_qbytes, lm_scales + uv * nb, H);
+          if (isPenalized(r0 + k, uv)) ds = applyRepPenalty(ds, repetition_penalty);
+          out_target_logits[r0 + k] = ds;
+        }
+      }
     }
   }
+}
+
+void shortlistLmHeadQ4Quantized(
+    const float* const* row_fp32,
+    const std::int8_t* const* row_q_eo,
+    const float* const* row_scales,
+    const std::int32_t* const* row_sums8,
+    const std::uint64_t* const* row_pen_bits,
+    const std::int32_t* const* row_extra_pen,
+    const std::size_t* row_extra_pen_count,
+    std::size_t num_rows,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    std::size_t H,
+    std::size_t V,
+    const std::int32_t* shortlist_ids,
+    std::size_t N_short,
+    float repetition_penalty,
+    std::int32_t* out_next_tokens,
+    const ParallelInvoker& par,
+    const std::int32_t* target_draft_ids,
+    float* out_max_logits,
+    float* out_target_logits) {
+  const std::size_t count = N_short > 0 ? N_short : V;
+  const bool vnni = useAvxVnni();
+  const bool avx2 = useAvx2();
+  shortlistLmHeadQuantizedCore(
+      row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
+      num_rows, lm_q4, lm_scales, H, V, shortlist_ids, count, repetition_penalty,
+      out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits,
+      [&](const std::int8_t* const* xq, const float* const* xs, const std::int32_t* const* xsum,
+          std::size_t K_tile, std::size_t begin, std::size_t end, float* logits, std::size_t out_stride) {
+        if (vnni) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+          detail::lmHeadQ4ScoreTileVnni(
+              xq, xs, xsum, K_tile, H, lm_q4, lm_scales, shortlist_ids, begin, end, logits, out_stride);
+          return;
+#endif
+        }
+        if (avx2) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+          detail::lmHeadQ4ScoreTileAvx2(
+              xq, xs, xsum, K_tile, H, lm_q4, lm_scales, shortlist_ids, begin, end, logits, out_stride);
+          return;
+#endif
+        }
+        lmHeadQ4ScoreTileScalar(
+            xq, xs, xsum, K_tile, H, lm_q4, lm_scales, shortlist_ids, begin, end, logits, out_stride);
+      });
+}
+
+bool hasAvxVnni() noexcept {
+  return useAvxVnni();
+}
+
+void packQ4Block64ToN8K8Eo(
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q4,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (N + 7) / 8;
+  out_q4.assign(panels * nb * 8 * 32, 0x88u);
+  out_scales_f16.assign(panels * nb * 8, 0);
+  const std::size_t row_qbytes = nb * 32;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 8; ++r_off) {
+      const std::size_t r = pn * 8 + r_off;
+      if (r >= N) break;
+      const std::uint8_t* src_q = w_q4 + r * row_qbytes;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* sb_q = src_q + b * 32;
+        std::uint8_t* dst_blk = out_q4.data() + (pn * nb + b) * 256;
+        for (std::size_t g = 0; g < 8; ++g) {
+          std::memcpy(dst_blk + g * 32 + r_off * 4, sb_q + g * 4, 4);
+        }
+        const std::uint16_t sc16 = fp16_scales ? s16[r * nb + b] : fp32ToFp16Ops(s32[r * nb + b]);
+        out_scales_f16[(pn * nb + b) * 8 + r_off] = sc16;
+      }
+    }
+  }
+}
+
+void packQ4ShortlistToN8K8Eo(
+    const std::uint8_t* w_q4,
+    const float* w_scales,
+    const std::int32_t* shortlist_ids,
+    std::size_t count,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q4,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (count + 7) / 8;
+  out_q4.assign(panels * nb * 8 * 32, 0x88u);
+  out_scales_f16.assign(panels * nb * 8, 0);
+  const std::size_t row_qbytes = nb * 32;
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 8; ++r_off) {
+      const std::size_t idx = pn * 8 + r_off;
+      if (idx >= count) break;
+      const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+      const std::uint8_t* src_q = w_q4 + v * row_qbytes;
+      const float* src_s = w_scales + v * nb;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* sb_q = src_q + b * 32;
+        std::uint8_t* dst_blk = out_q4.data() + (pn * nb + b) * 256;
+        for (std::size_t g = 0; g < 8; ++g) {
+          std::memcpy(dst_blk + g * 32 + r_off * 4, sb_q + g * 4, 4);
+        }
+        out_scales_f16[(pn * nb + b) * 8 + r_off] = fp32ToFp16Ops(src_s[b]);
+      }
+    }
+  }
+}
+
+void matmulQ4N8K8Range(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k8,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvxVnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::matmulQ4N8K8RangeVnni(
+        x_q_eo, x_scales, x_sums8, M, K, w_n8k8, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  const std::size_t nb = K / 64;
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::size_t pn = r / 8;
+    const std::size_t r_off = r % 8;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_eo + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = x_sums8 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = w_n8k8 + (pn * nb + b) * 256;
+        const std::int8_t* xe = xq + b * 64;
+        const std::int8_t* xo = xe + 32;
+        std::int32_t dot = 0;
+        for (std::size_t g = 0; g < 8; ++g) {
+          const std::uint8_t* gp = blk + g * 32 + r_off * 4;
+          for (std::size_t t = 0; t < 4; ++t) {
+            const std::uint8_t p = gp[t];
+            dot += static_cast<std::int32_t>(p & 0x0Fu) * static_cast<std::int32_t>(xe[g * 4 + t]) +
+                   static_cast<std::int32_t>(p >> 4) * static_cast<std::int32_t>(xo[g * 4 + t]);
+          }
+        }
+        dot -= xsum[b];
+        const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+void quantizeRouterQ8N8K8(
+    const float* router_w,
+    std::size_t E,
+    std::size_t H,
+    std::vector<std::int8_t>& out_q8,
+    std::vector<float>& out_scales_t,
+    std::vector<std::int32_t>& out_sum128_t) {
+  const std::size_t nb = H / 64;
+  const std::size_t panels = (E + 7) / 8;
+  out_q8.assign(panels * nb * 8 * 64, 0);
+  out_scales_t.assign(panels * nb * 8, 1.0f);
+  out_sum128_t.assign(panels * nb * 8, 0);
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 8; ++r_off) {
+      const std::size_t e = pn * 8 + r_off;
+      if (e >= E) break;
+      const float* rw = router_w + e * H;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const float* xb = rw + b * 64;
+        float mx = 0.0f;
+        for (std::size_t j = 0; j < 64; ++j) mx = std::max(mx, std::abs(xb[j]));
+        const float scale = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+        const float inv_scale = mx > 0.0f ? (127.0f / mx) : 0.0f;
+        out_scales_t[(pn * nb + b) * 8 + r_off] = scale;
+        std::int32_t sum_q = 0;
+        std::int8_t* dst_blk = out_q8.data() + (pn * nb + b) * 512;
+        for (std::size_t g = 0; g < 8; ++g) {
+          for (std::size_t t = 0; t < 4; ++t) {
+            const std::size_t j = g * 4 + t;
+            const auto qe = static_cast<std::int8_t>(std::clamp(std::nearbyint(xb[2 * j] * inv_scale), -127.0f, 127.0f));
+            const auto qo = static_cast<std::int8_t>(std::clamp(std::nearbyint(xb[2 * j + 1] * inv_scale), -127.0f, 127.0f));
+            dst_blk[g * 64 + 0 + r_off * 4 + t] = qe;
+            dst_blk[g * 64 + 32 + r_off * 4 + t] = qo;
+            sum_q += static_cast<std::int32_t>(qe) + static_cast<std::int32_t>(qo);
+          }
+        }
+        out_sum128_t[(pn * nb + b) * 8 + r_off] = 128 * sum_q;
+      }
+    }
+  }
+}
+
+void matmulQ8N8K8RouterRange(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    std::size_t M,
+    std::size_t K,
+    const std::int8_t* w_n8k8,
+    const float* w_scales_t,
+    const std::int32_t* w_sum128_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride) noexcept {
+  (void)w_sum128_t;
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvxVnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::matmulQ8N8K8RouterVnni(
+        x_q_eo, x_scales, M, K, w_n8k8, w_scales_t, w_sum128_t, bias,
+        row_begin, row_end, out, out_stride);
+    return;
+#endif
+  }
+  const std::size_t nb = K / 64;
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::size_t pn = r / 8;
+    const std::size_t r_off = r % 8;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_eo + m * K;
+      const float* xs = x_scales + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::int8_t* blk = w_n8k8 + (pn * nb + b) * 512;
+        const std::int8_t* xe = xq + b * 64;
+        const std::int8_t* xo = xe + 32;
+        std::int32_t dot = 0;
+        for (std::size_t g = 0; g < 8; ++g) {
+          const std::int8_t* ge = blk + g * 64 + r_off * 4;
+          const std::int8_t* go = blk + g * 64 + 32 + r_off * 4;
+          for (std::size_t t = 0; t < 4; ++t) {
+            dot += static_cast<std::int32_t>(ge[t]) * static_cast<std::int32_t>(xe[g * 4 + t]) +
+                   static_cast<std::int32_t>(go[t]) * static_cast<std::int32_t>(xo[g * 4 + t]);
+          }
+        }
+        const float ws = w_scales_t[(pn * nb + b) * 8 + r_off];
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      out[m * out_stride + r] = acc + bval;
+    }
+  }
+}
+
+void shortlistLmHeadN8K8Quantized(
+    const float* const* row_fp32,
+    const std::int8_t* const* row_q_eo,
+    const float* const* row_scales,
+    const std::int32_t* const* row_sums8,
+    const std::uint64_t* const* row_pen_bits,
+    const std::int32_t* const* row_extra_pen,
+    const std::size_t* row_extra_pen_count,
+    std::size_t num_rows,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    const std::uint8_t* w_n8k8,
+    const std::uint16_t* w_scales_t,
+    std::size_t H,
+    std::size_t V,
+    const std::int32_t* shortlist_ids,
+    std::size_t N_short,
+    float repetition_penalty,
+    std::int32_t* out_next_tokens,
+    const ParallelInvoker& par,
+    const std::int32_t* target_draft_ids,
+    float* out_max_logits,
+    float* out_target_logits) {
+  const std::size_t count = N_short > 0 ? N_short : V;
+  const bool vnni = useAvxVnni();
+  if (!vnni) {
+    (void)w_n8k8;
+    (void)w_scales_t;
+    shortlistLmHeadQ4Quantized(
+        row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
+        num_rows, lm_q4, lm_scales, H, V, shortlist_ids, N_short, repetition_penalty,
+        out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits);
+    return;
+  }
+  shortlistLmHeadQuantizedCore(
+      row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
+      num_rows, lm_q4, lm_scales, H, V, shortlist_ids, count, repetition_penalty,
+      out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits,
+      [&](const std::int8_t* const* xq, const float* const* xs, const std::int32_t* const* xsum,
+          std::size_t K_tile, std::size_t begin, std::size_t end, float* logits, std::size_t out_stride) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+        detail::lmHeadN8K8ScoreTileVnni(
+            xq, xs, xsum, K_tile, H, w_n8k8, w_scales_t, begin, end, logits, out_stride);
+#else
+        (void)xq; (void)xs; (void)xsum; (void)K_tile; (void)begin; (void)end; (void)logits; (void)out_stride;
+#endif
+      });
+}
+
+void skipRmsNormQuantizeBlock64EvenOdd(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out,
+    std::int8_t* x_q_eo,
+    float* x_scales,
+    std::int32_t* x_sums8) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::skipRmsNormQuantizeBlock64EvenOddAvx2(
+        residual, branch_out, w, H, eps, normed_out, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
+  skipRmsNormRowScalar(residual, branch_out, w, H, eps, normed_out);
+  quantizeRowBlock64EvenOddScalar(normed_out, H, x_q_eo, x_scales, x_sums8);
+}
+
+void swigluQuantizeBlock64EvenOdd(
+    const float* gate,
+    const float* up,
+    std::size_t inter,
+    std::int8_t* x_q_eo,
+    float* x_scales,
+    std::int32_t* x_sums8) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::swigluQuantizeBlock64EvenOddAvx2(gate, up, inter, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
+  const std::size_t nb = inter / 64;
+  float buf[64];
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float* gb = gate + b * 64;
+    const float* ub = up + b * 64;
+    for (std::size_t j = 0; j < 64; ++j) {
+      const float g = gb[j];
+      buf[j] = (g / (1.0f + std::exp(-g))) * ub[j];
+    }
+    quantizeRowBlock64EvenOddScalar(buf, 64, x_q_eo + b * 64, x_scales + b, x_sums8 + b);
+  }
+}
+
+void ropeQkNormWriteKvF16(
+    const float* qkv,
+    const std::int64_t* pos_ids,
+    const float* cos_cache,
+    const float* sin_cache,
+    std::size_t max_pos,
+    const float* q_norm_weight,
+    const float* k_norm_weight,
+    std::size_t M,
+    std::size_t num_q_heads,
+    std::size_t num_kv_heads,
+    std::size_t head_dim,
+    float eps,
+    float* q_out,
+    std::uint16_t* const* k_cache_ptrs,
+    std::uint16_t* const* v_cache_ptrs,
+    std::size_t kv_head_stride,
+    const std::size_t* kv_write_pos,
+    const ParallelInvoker& par,
+    bool qk_norm_before_rope) {
+  if (M == 0) return;
+  const std::size_t q_dim = num_q_heads * head_dim;
+  const std::size_t kv_dim = num_kv_heads * head_dim;
+  const std::size_t qkv_stride = q_dim + 2 * kv_dim;
+  const std::size_t half_dim = head_dim / 2;
+  const bool avx2 = useAvx2() && head_dim == 128;
+
+  for (std::size_t t = 0; t < M; ++t) {
+    const std::int64_t p = pos_ids[t];
+    if (p < 0 || static_cast<std::size_t>(p) >= max_pos) {
+      throw std::runtime_error("ropeQkNormWriteKvF16 pos_id out of cache bounds");
+    }
+  }
+
+  auto run_token = [&](std::size_t t) {
+    const std::size_t pos = static_cast<std::size_t>(pos_ids[t]);
+    const float* cos_row = cos_cache + pos * half_dim;
+    const float* sin_row = sin_cache + pos * half_dim;
+    const float* qkv_t = qkv + t * qkv_stride;
+    float* qo = q_out + t * q_dim;
+    std::uint16_t* kc = k_cache_ptrs[t];
+    std::uint16_t* vc = v_cache_ptrs[t];
+    const std::size_t wpos = kv_write_pos[t];
+    if (avx2) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+      detail::ropeQkNormWriteKvF16Token128Avx2(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, eps, qo, kc, vc, kv_head_stride, wpos, qk_norm_before_rope);
+      return;
+#endif
+    }
+    for (std::size_t h = 0; h < num_q_heads; ++h) {
+      ropeNormHeadScalar(qkv_t + h * head_dim, cos_row, sin_row, q_norm_weight, head_dim, eps, qo + h * head_dim, qk_norm_before_rope);
+    }
+    const float* k_in = qkv_t + q_dim;
+    const float* v_in = qkv_t + q_dim + kv_dim;
+    std::vector<float> k_tmp_vec;
+    float k_stack[256];
+    float* k_tmp = head_dim <= 256 ? k_stack : (k_tmp_vec.resize(head_dim), k_tmp_vec.data());
+    for (std::size_t h = 0; h < num_kv_heads; ++h) {
+      ropeNormHeadScalar(k_in + h * head_dim, cos_row, sin_row, k_norm_weight, head_dim, eps, k_tmp, qk_norm_before_rope);
+      const std::size_t off = (h * kv_head_stride + wpos) * head_dim;
+      f32ToF16Vec(k_tmp, kc + off, head_dim);
+      f32ToF16Vec(v_in + h * head_dim, vc + off, head_dim);
+    }
+  };
+
+  if (M >= 2 && par.run) {
+    par.parallelFor(M, run_token);
+  } else {
+    for (std::size_t t = 0; t < M; ++t) run_token(t);
+  }
+}
+
+void gqaAttentionGroupF16Prefix(
+    const float* q_token,
+    const std::uint16_t* prefix_k_head,
+    const std::uint16_t* prefix_v_head,
+    std::size_t prefix_len,
+    const std::uint16_t* suffix_k_head,
+    const std::uint16_t* suffix_v_head,
+    std::size_t suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::gqaAttentionGroupF16PrefixAvx2(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  std::vector<float> o_buf(num_q_in_group * head_dim, 0.0f);
+  std::vector<float> m_arr(num_q_in_group, -1e30f);
+  std::vector<float> l_arr(num_q_in_group, 0.0f);
+  std::vector<float> kf(head_dim), vf(head_dim);
+  auto scan = [&](const std::uint16_t* kb, const std::uint16_t* vb, std::size_t len) {
+    for (std::size_t t = 0; t < len; ++t) {
+      const std::uint16_t* kt = kb + t * head_dim;
+      const std::uint16_t* vt = vb + t * head_dim;
+      for (std::size_t d = 0; d < head_dim; ++d) {
+        kf[d] = fp16ToFp32Ops(kt[d]);
+        vf[d] = fp16ToFp32Ops(vt[d]);
+      }
+      for (std::size_t g = 0; g < num_q_in_group; ++g) {
+        const float* qg = q_token + (qh_start + g) * head_dim;
+        const float score = dotF32Scalar(qg, kf.data(), head_dim) * scale;
+        const float m_new = std::max(m_arr[g], score);
+        const float alpha = std::exp(m_arr[g] - m_new);
+        const float beta = std::exp(score - m_new);
+        l_arr[g] = l_arr[g] * alpha + beta;
+        m_arr[g] = m_new;
+        float* og = o_buf.data() + g * head_dim;
+        for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+      }
+    }
+  };
+  if (prefix_len > 0 && prefix_k_head && prefix_v_head) scan(prefix_k_head, prefix_v_head, prefix_len);
+  if (suffix_len > 0 && suffix_k_head && suffix_v_head) scan(suffix_k_head, suffix_v_head, suffix_len);
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    const float inv_l = l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f;
+    float* dst = attn_token + (qh_start + g) * head_dim;
+    const float* og = o_buf.data() + g * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) dst[d] = og[d] * inv_l;
+  }
+}
+
+void gqaAttentionBatchGroupF16Prefix(
+    const float* const* q_tokens,
+    const std::size_t* q_valid_suffix_lens,
+    std::size_t num_q_tokens,
+    const std::uint16_t* prefix_k_head,
+    const std::uint16_t* prefix_v_head,
+    std::size_t prefix_len,
+    const std::uint16_t* suffix_k_head,
+    const std::uint16_t* suffix_v_head,
+    std::size_t max_suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* const* attn_tokens) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::gqaAttentionBatchGroupF16PrefixAvx2(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
+  (void)max_suffix_len;
+  for (std::size_t qt = 0; qt < num_q_tokens; ++qt) {
+    gqaAttentionGroupF16Prefix(
+        q_tokens[qt], prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, q_valid_suffix_lens[qt],
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens[qt]);
+  }
+}
+
+void gqaAttentionSplitKF16Prefix(
+    const float* q_token,
+    const std::uint16_t* prefix_k_head,
+    const std::uint16_t* prefix_v_head,
+    std::size_t prefix_len,
+    const std::uint16_t* suffix_k_head,
+    const std::uint16_t* suffix_v_head,
+    std::size_t suffix_len,
+    std::size_t pos_begin,
+    std::size_t pos_end,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::gqaAttentionSplitKF16PrefixAvx2(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len, pos_begin, pos_end,
+        num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    partial_m[g] = -1e30f;
+    partial_l[g] = 0.0f;
+    std::memset(partial_o + g * head_dim, 0, head_dim * sizeof(float));
+  }
+  std::vector<float> kf(head_dim), vf(head_dim);
+  for (std::size_t pos = pos_begin; pos < pos_end; ++pos) {
+    const bool is_pre = pos < prefix_len;
+    const std::size_t t = is_pre ? pos : (pos - prefix_len);
+    if (!is_pre && t >= suffix_len) break;
+    const std::uint16_t* kt = (is_pre ? prefix_k_head : suffix_k_head) + t * head_dim;
+    const std::uint16_t* vt = (is_pre ? prefix_v_head : suffix_v_head) + t * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      kf[d] = fp16ToFp32Ops(kt[d]);
+      vf[d] = fp16ToFp32Ops(vt[d]);
+    }
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      const float* qg = q_token + (qh_start + g) * head_dim;
+      const float score = dotF32Scalar(qg, kf.data(), head_dim) * scale;
+      const float m_new = std::max(partial_m[g], score);
+      const float alpha = std::exp(partial_m[g] - m_new);
+      const float beta = std::exp(score - m_new);
+      partial_l[g] = partial_l[g] * alpha + beta;
+      partial_m[g] = m_new;
+      float* og = partial_o + g * head_dim;
+      for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+    }
+  }
+}
+
+void gqaAttentionMergeSplitsF16(
+    const float* partial_o,
+    const float* partial_m,
+    const float* partial_l,
+    std::size_t num_splits,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float* attn_token) noexcept {
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    float max_m = -std::numeric_limits<float>::infinity();
+    for (std::size_t s = 0; s < num_splits; ++s) {
+      if (partial_l[s * num_q_in_group + g] > 0.0f) {
+        max_m = std::max(max_m, partial_m[s * num_q_in_group + g]);
+      }
+    }
+    float* dst = attn_token + (qh_start + g) * head_dim;
+    std::memset(dst, 0, head_dim * sizeof(float));
+    if (!std::isfinite(max_m)) continue;
+    float sum_l = 0.0f;
+    for (std::size_t s = 0; s < num_splits; ++s) {
+      const float ls = partial_l[s * num_q_in_group + g];
+      if (ls <= 0.0f) continue;
+      const float w = std::exp(partial_m[s * num_q_in_group + g] - max_m);
+      sum_l += ls * w;
+      const float* po = partial_o + (s * num_q_in_group + g) * head_dim;
+      vecAccumScaled(dst, po, w, head_dim);
+    }
+    if (sum_l > 0.0f) {
+      const float inv = 1.0f / sum_l;
+      for (std::size_t d = 0; d < head_dim; ++d) dst[d] *= inv;
+    }
+  }
+}
+
+void vecAccumScaled(float* dst, const float* src, float w, std::size_t n) noexcept {
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::vecAccumScaledAvx2(dst, src, w, n);
+    return;
+#endif
+  }
+  for (std::size_t i = 0; i < n; ++i) dst[i] += w * src[i];
 }
 
 void mmapMoeForward(

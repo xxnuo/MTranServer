@@ -125,11 +125,11 @@ export function buildNative(): string | null {
             '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
             '/DMTRAN_LLM_HAVE_AVX2',
             ...target,
-            ...(/clang-cl(?:\.exe)?$/i.test(compiler) ? ['/clang:-mavx2', '/clang:-mfma'] : ['/arch:AVX2']),
+            ...(/clang-cl(?:\.exe)?$/i.test(compiler) ? ['/clang:-mavx2', '/clang:-mfma', '/clang:-mf16c'] : ['/arch:AVX2']),
             '/c', source, `/Fo${object}`,
           ] : [
             '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
-            '-DMTRAN_LLM_HAVE_AVX2', ...target, '-mavx2', '-mfma', '-c', source, '-o', object,
+            '-DMTRAN_LLM_HAVE_AVX2', ...target, '-mavx2', '-mfma', '-mf16c', '-c', source, '-o', object,
           ], { encoding: 'utf8', env });
           if (result.status === 0) llmAvx2.push(object);
           else console.warn(`[native] LLM AVX2 compilation unavailable; retaining scalar/NEON: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);

@@ -56,6 +56,21 @@ class DirectCpuLlmEngine {
     bool is_moe = false;
     const float* router_w = nullptr;
     const float* router_bias = nullptr;
+
+    // Optional K-packed N8K8 + FP16-scale weights for AVX-VNNI.
+    std::vector<std::uint8_t> qkv_n8k8;
+    std::vector<std::uint16_t> qkv_s16;
+    std::vector<std::uint8_t> o_n8k8;
+    std::vector<std::uint16_t> o_s16;
+    std::vector<std::uint8_t> gu_n8k8;
+    std::vector<std::uint16_t> gu_s16;
+    std::vector<std::uint8_t> d_n8k8;
+    std::vector<std::uint16_t> d_s16;
+
+    // Q8 N8K8 quantized MoE router weights.
+    std::vector<std::int8_t> router_q8;
+    std::vector<float> router_s;
+    std::vector<std::int32_t> router_sum128;
   };
 
   struct PrefixEntry {
@@ -65,13 +80,50 @@ class DirectCpuLlmEngine {
     std::vector<std::vector<std::uint16_t>> values;
   };
 
+  struct LmShortlistEntry {
+    std::uint64_t hash = 0;
+    std::vector<std::int32_t> shortlistIds;
+    std::vector<std::uint8_t> w_n8k8;
+    std::vector<std::uint16_t> w_scales_f16;
+  };
+
+  struct RouteEntry {
+    std::size_t token = 0;
+    float weight = 0.0f;
+  };
+
+  struct TokenPartialRef {
+    std::size_t partial_idx = 0;
+    float weight = 0.0f;
+  };
+
+  struct MoeThreadScratch {
+    std::vector<std::int8_t> ex_q;
+    std::vector<float> ex_s;
+    std::vector<std::int32_t> ex_sum;
+    std::vector<float> e_gu;
+    std::vector<float> e_act;
+    std::vector<std::int8_t> ea_q;
+    std::vector<float> ea_s;
+    std::vector<std::int32_t> ea_sum;
+  };
+
   void ensureKvSlotsAndSeq(std::size_t num_slots, std::size_t needed_seq_len);
   void ensureTokenScratch(std::size_t M);
-  const PrefixEntry* lookupPrefix(const std::vector<std::int32_t>& prefixIds, std::uint64_t hash);
-  void insertPrefix(PrefixEntry&& entry);
-  void restorePrefixToSlot(std::size_t slot, const PrefixEntry& entry);
-  PrefixEntry capturePrefixFromSlot(std::size_t slot, const std::vector<std::int32_t>& prefixIds, std::uint64_t hash) const;
-  void copySlotPrefix(std::size_t dst_slot, std::size_t src_slot, std::size_t plen);
+  std::shared_ptr<const PrefixEntry> lookupPrefix(const std::vector<std::int32_t>& prefixIds, std::uint64_t hash);
+  void insertPrefix(std::shared_ptr<const PrefixEntry> entry);
+  std::shared_ptr<const PrefixEntry> capturePrefixFromSlot(
+      std::size_t slot,
+      const std::vector<std::int32_t>& prefixIds,
+      std::uint64_t hash) const;
+  std::shared_ptr<const LmShortlistEntry> getOrPackShortlist(
+      const std::int32_t* shortlist_ids,
+      std::size_t N_short,
+      std::uint64_t hash);
+
+  LlmBatchTranslateResult translateBatchImpl(
+      const LlmBatchTranslateRequest& req,
+      const std::vector<std::int32_t>* item0_penalized_ids);
 
   void forwardTokens(
       const std::int32_t* token_ids,
@@ -83,11 +135,17 @@ class DirectCpuLlmEngine {
       const std::uint64_t* const* lm_pen_bits,
       const std::int32_t* const* lm_extra_pen,
       const std::size_t* lm_extra_pen_count,
+      const std::int32_t* const* lm_shortlists,
+      const std::size_t* lm_shortlist_lens,
+      const std::uint64_t* lm_shortlist_hashes,
+      const std::int32_t* lm_target_drafts,
       std::size_t num_lm,
-      const std::int32_t* shortlist_ids,
-      std::size_t N_short,
       float rep_penalty,
-      std::int32_t* out_next_tokens);
+      float moe_topk_threshold,
+      int moe_min_topk,
+      std::int32_t* out_next_tokens,
+      float* out_max_logits,
+      float* out_target_logits);
 
   gpu::Manifest manifest_;
   gpu::ArchConfig cfg_;
@@ -108,15 +166,22 @@ class DirectCpuLlmEngine {
   std::unique_ptr<SpinBarrierPool> pool_;
   int intra_op_threads_ = 1;
   std::size_t mem_limit_mb_ = 0;
-  std::size_t prefix_cache_capacity_ = 16;
+  std::size_t prefix_cache_capacity_ = 128;
+  float moe_topk_threshold_ = 1.0f;
+  int moe_min_topk_ = 2;
+  float spec_judge_margin_ = 0.0f;
   std::string active_provider_ = "cpu";
+  bool use_n8k8_ = false;
   bool initialized_ = false;
 
-  // FP16 KV caches: [slot][layer] -> [num_kv_heads, kv_seq_cap_, head_dim]
+  // FP16 KV caches for suffix+decode tokens: [slot][layer] -> [num_kv_heads, kv_seq_cap_, head_dim]
   std::size_t kv_seq_cap_ = 0;
   std::vector<std::vector<std::vector<std::uint16_t>>> k_caches_;
   std::vector<std::vector<std::vector<std::uint16_t>>> v_caches_;
-  std::list<PrefixEntry> prefix_lru_;
+  std::vector<std::shared_ptr<const PrefixEntry>> slot_prefixes_;
+  std::vector<std::size_t> slot_prefix_lens_;
+  std::list<std::shared_ptr<const PrefixEntry>> prefix_lru_;
+  std::list<std::shared_ptr<const LmShortlistEntry>> shortlist_lru_;
 
   // Reusable token-batch scratch buffers.
   std::size_t scratch_m_ = 0;
@@ -124,19 +189,37 @@ class DirectCpuLlmEngine {
   std::vector<float> normed_;
   std::vector<float> qkv_;
   std::vector<float> q_;
-  std::vector<float> k_;
-  std::vector<float> v_;
   std::vector<float> attn_;
   std::vector<float> branch_;
   std::vector<float> gu_;
-  std::vector<float> act_;
-  std::vector<float> moe_out_;
   std::vector<std::int8_t> xq_eo_;
   std::vector<float> xs_eo_;
   std::vector<std::int32_t> xsum8_;
   std::vector<std::int8_t> moe_xq_;
   std::vector<float> moe_xs_;
   std::vector<std::int32_t> moe_xsum_;
+
+  // Pre-allocated MoE & attention scratch buffers.
+  std::vector<float> router_logits_;
+  std::vector<std::size_t> tok_route_exp_;
+  std::vector<float> tok_route_w_;
+  std::vector<std::size_t> tok_route_k_;
+  std::vector<std::size_t> expert_counts_;
+  std::vector<std::size_t> expert_offsets_;
+  std::vector<RouteEntry> moe_entries_;
+  std::vector<std::size_t> active_experts_;
+  std::vector<std::size_t> expert_partial_offsets_;
+  std::vector<float> moe_partials_;
+  std::vector<TokenPartialRef> tok_partial_refs_;
+  std::vector<std::size_t> tok_partial_offsets_;
+  std::vector<MoeThreadScratch> moe_thread_scratch_;
+  std::vector<float> moe_split_gu_;
+  std::vector<std::int8_t> moe_split_aq_;
+  std::vector<float> moe_split_as_;
+  std::vector<std::int32_t> moe_split_asum_;
+  std::vector<float> splitk_o_;
+  std::vector<float> splitk_m_;
+  std::vector<float> splitk_l_;
 };
 
 }  // namespace mtran::hy_mt3
