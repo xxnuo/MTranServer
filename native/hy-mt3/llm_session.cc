@@ -690,9 +690,9 @@ LlmBatchTranslateResult LlmSession::translateBatch(const LlmBatchTranslateReques
   bres.tokens.reserve(req.items.size());
   for (std::size_t i = 0; i < req.items.size(); ++i) {
     LlmTranslateRequest single;
-    single.prefixIds = req.sharedPrefixIds;
+    single.prefixIds = !req.items[i].prefixIds.empty() ? req.items[i].prefixIds : req.sharedPrefixIds;
     single.suffixIds = req.items[i].suffixIds;
-    single.shortlistIds = req.shortlistIds;
+    single.shortlistIds = !req.items[i].shortlistIds.empty() ? req.items[i].shortlistIds : req.shortlistIds;
     single.eosTokenId = req.eosTokenId;
     single.stopTokenIds = req.stopTokenIds;
     single.maxNewTokens = req.items[i].maxNewTokens;
@@ -700,6 +700,8 @@ LlmBatchTranslateResult LlmSession::translateBatch(const LlmBatchTranslateReques
     single.draftIds = req.items[i].draftIds;
     single.ngramSpeculative = req.ngramSpeculative;
     single.specDraftLen = req.specDraftLen;
+    single.specJudgeMargin = req.specJudgeMargin;
+    single.oneShotDraftPrefill = req.oneShotDraftPrefill;
     auto r = translateOrtLocked(single);
     if (i == 0) bres.stats.prefixHit = r.stats.prefixHit;
     bres.stats.forwardCalls += r.stats.forwardCalls;
@@ -813,7 +815,7 @@ LlmTranslateResult LlmSession::translateOrtLocked(const LlmTranslateRequest& req
   std::int64_t current_tok = next_tokens_buf_[slen - 1];
   gpu::DraftSubsequenceMatcher matcher;
   matcher.reset(req.draftIds);
-  const std::size_t spec_k_max = std::clamp<std::size_t>(req.specDraftLen, 0, 16);
+  const std::size_t spec_k_max = std::clamp<std::size_t>(req.specDraftLen, 0, 64);
 
   std::vector<std::int64_t> step_inputs;
   std::vector<std::int64_t> step_pos;
