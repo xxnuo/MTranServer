@@ -65,6 +65,7 @@ struct LlmBatchTranslateStats {
   std::size_t promptTokens = 0;
   std::size_t generatedTokens = 0;
   std::size_t acceptedDraftTokens = 0;
+  double ttftMs = 0.0;
   double totalMs = 0.0;
 };
 

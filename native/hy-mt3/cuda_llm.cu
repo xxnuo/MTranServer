@@ -572,6 +572,7 @@ __global__ void hunyuanRopeQkNormKernel(
     int num_kv_heads,
     int head_dim,
     float eps,
+    int qk_norm_before_rope,
     int M,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
@@ -611,6 +612,38 @@ __global__ void hunyuanRopeQkNormKernel(
       ? (q_out + static_cast<std::size_t>(m) * q_dim + head * head_dim)
       : (k_out + static_cast<std::size_t>(m) * kv_dim + (head - num_q_heads) * head_dim);
 
+  __shared__ float warp_sq[4];
+  if (tid < 4) warp_sq[tid] = 0.0f;
+  __syncthreads();
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  if (qk_norm_before_rope != 0) {
+    float x0 = 0.0f, x1 = 0.0f, sq = 0.0f;
+    if (tid < half) {
+      x0 = x[tid];
+      x1 = x[tid + half];
+      sq = x0 * x0 + x1 * x1;
+    }
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0 && wid < 4) warp_sq[wid] = sq;
+    __syncthreads();
+    if (tid == 0) {
+      warp_sq[0] = rsqrtf((warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3]) / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    const float inv = warp_sq[0];
+    if (tid < half) {
+      const float n0 = x0 * inv * w[tid];
+      const float n1 = x1 * inv * w[tid + half];
+      const float c = cos_r[tid];
+      const float sn = sin_r[tid];
+      dst[tid] = n0 * c - n1 * sn;
+      dst[tid + half] = n1 * c + n0 * sn;
+    }
+    return;
+  }
+
   float r0 = 0.0f, r1 = 0.0f, sq = 0.0f;
   if (tid < half) {
     const float x0 = x[tid];
@@ -622,11 +655,6 @@ __global__ void hunyuanRopeQkNormKernel(
     sq = r0 * r0 + r1 * r1;
   }
   for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-  __shared__ float warp_sq[4];
-  if (tid < 4) warp_sq[tid] = 0.0f;
-  __syncthreads();
-  const int wid = tid >> 5;
-  const int lane = tid & 31;
   if (lane == 0 && wid < 4) warp_sq[wid] = sq;
   __syncthreads();
   if (tid == 0) {
@@ -2222,7 +2250,8 @@ class CudaLlmEngine {
       const int rope_threads = std::max(32, cfg_.headDim / 2);
       hunyuanRopeQkNormKernel<<<dim3(total_heads, M), rope_threads>>>(
           d_qkv_, d_pos_ids_, d_cos_, d_sin_, ly.qn, ly.kn,
-          cfg_.numAttentionHeads, cfg_.numKeyValueHeads, cfg_.headDim, cfg_.rmsNormEps, M,
+          cfg_.numAttentionHeads, cfg_.numKeyValueHeads, cfg_.headDim, cfg_.rmsNormEps,
+          cfg_.qkNormBeforeRope ? 1 : 0, M,
           d_q_, d_k_, d_v_);
 
       writeKvCacheF16BatchKernel<<<(M * kv_dim + 255) / 256, 256>>>(

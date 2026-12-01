@@ -23,7 +23,7 @@ $(OUTPUT)/llm_ops_avx2.o: llm_ops_avx2.cc llm_ops_internal.h | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_AVX2 -mavx2 -mfma -c $< -o $@
 
 $(OUTPUT)/llm_ops_vnni.o: llm_ops_vnni.cc llm_ops_internal.h | $(OUTPUT)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_VNNI -mavx2 -mavxvnni -mfma -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_VNNI -mavx2 -mavxvnni -mfma -mf16c -c $< -o $@
 
 $(OUTPUT)/llm-ops-test: llm_ops.cc llm_ops_test.cc llm_ops.h llm_ops_internal.h $(OUTPUT)/llm_ops_avx2.o $(OUTPUT)/llm_ops_vnni.o | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_AVX2 -DMTRAN_LLM_HAVE_VNNI llm_ops.cc llm_ops_test.cc $(OUTPUT)/llm_ops_avx2.o $(OUTPUT)/llm_ops_vnni.o $(LDFLAGS) -o $@
@@ -32,7 +32,7 @@ $(OUTPUT)/llm_ops_avx2-sanitize.o: llm_ops_avx2.cc llm_ops_internal.h | $(OUTPUT
 	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_AVX2 -mavx2 -mfma -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
 
 $(OUTPUT)/llm_ops_vnni-sanitize.o: llm_ops_vnni.cc llm_ops_internal.h | $(OUTPUT)
-	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_VNNI -mavx2 -mavxvnni -mfma -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_VNNI -mavx2 -mavxvnni -mfma -mf16c -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
 
 $(OUTPUT)/llm-ops-test-sanitize: llm_ops.cc llm_ops_test.cc llm_ops.h llm_ops_internal.h $(OUTPUT)/llm_ops_avx2-sanitize.o $(OUTPUT)/llm_ops_vnni-sanitize.o | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_AVX2 -DMTRAN_LLM_HAVE_VNNI -fsanitize=address,undefined -fno-omit-frame-pointer llm_ops.cc llm_ops_test.cc $(OUTPUT)/llm_ops_avx2-sanitize.o $(OUTPUT)/llm_ops_vnni-sanitize.o $(LDFLAGS) -o $@

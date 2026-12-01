@@ -65,8 +65,30 @@ inline void ropeNormSingleHead128(
     const float* sin_row,
     const float* weight,
     float eps,
-    float* out) noexcept {
+    float* out,
+    bool qk_norm_before_rope) noexcept {
   // NeoX half-split: 64 pairs (i, i+64), 8 iterations of 8 floats.
+  if (qk_norm_before_rope) {
+    __m256 sq0 = _mm256_setzero_ps();
+    __m256 sq1 = _mm256_setzero_ps();
+    for (std::size_t i = 0; i < 64; i += 8) {
+      const __m256 x0 = _mm256_loadu_ps(x + i);
+      const __m256 x1 = _mm256_loadu_ps(x + 64 + i);
+      sq0 = _mm256_fmadd_ps(x0, x0, sq0);
+      sq1 = _mm256_fmadd_ps(x1, x1, sq1);
+    }
+    const float sum_sq = hsum256Ps(_mm256_add_ps(sq0, sq1));
+    const __m256 vinv = _mm256_set1_ps(1.0f / std::sqrt(sum_sq * (1.0f / 128.0f) + eps));
+    for (std::size_t i = 0; i < 64; i += 8) {
+      const __m256 n0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i), vinv), _mm256_loadu_ps(weight + i));
+      const __m256 n1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + 64 + i), vinv), _mm256_loadu_ps(weight + 64 + i));
+      const __m256 c = _mm256_loadu_ps(cos_row + i);
+      const __m256 s = _mm256_loadu_ps(sin_row + i);
+      _mm256_storeu_ps(out + i, _mm256_fmsub_ps(n0, c, _mm256_mul_ps(n1, s)));
+      _mm256_storeu_ps(out + 64 + i, _mm256_fmadd_ps(n1, c, _mm256_mul_ps(n0, s)));
+    }
+    return;
+  }
   alignas(32) float r0_buf[64];
   alignas(32) float r1_buf[64];
   __m256 sq0 = _mm256_setzero_ps();
@@ -189,15 +211,16 @@ void ropeQkNormToken128Avx2(
     float eps,
     float* q_out,
     float* k_out,
-    float* v_out) noexcept {
+    float* v_out,
+    bool qk_norm_before_rope) noexcept {
   const std::size_t q_dim = num_q_heads * 128;
   const std::size_t kv_dim = num_kv_heads * 128;
   for (std::size_t h = 0; h < num_q_heads; ++h) {
-    ropeNormSingleHead128(qkv + h * 128, cos_row, sin_row, q_w, eps, q_out + h * 128);
+    ropeNormSingleHead128(qkv + h * 128, cos_row, sin_row, q_w, eps, q_out + h * 128, qk_norm_before_rope);
   }
   const float* k_in = qkv + q_dim;
   for (std::size_t h = 0; h < num_kv_heads; ++h) {
-    ropeNormSingleHead128(k_in + h * 128, cos_row, sin_row, k_w, eps, k_out + h * 128);
+    ropeNormSingleHead128(k_in + h * 128, cos_row, sin_row, k_w, eps, k_out + h * 128, qk_norm_before_rope);
   }
   std::memcpy(v_out, qkv + q_dim + kv_dim, kv_dim * sizeof(float));
 }
@@ -331,7 +354,7 @@ void lmHeadQ4ScoreTileAvx2(
       }
       out_logits[idx - begin] = acc;
     } else {
-      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float acc[32] = {};
       for (std::size_t b = 0; b < nb; ++b) {
         const __m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wq + b * 32));
         const __m256i w_even = _mm256_and_si256(p, mask_lo);

@@ -17,7 +17,8 @@ void ropeQkNormToken128Avx2(
     float eps,
     float* q_out,
     float* k_out,
-    float* v_out) noexcept;
+    float* v_out,
+    bool qk_norm_before_rope = false) noexcept;
 
 void swigluRowAvx2(
     const float* gate,

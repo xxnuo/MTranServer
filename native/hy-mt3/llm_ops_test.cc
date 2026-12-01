@@ -119,6 +119,52 @@ void testRopeQkNorm() {
       assert(v_out[t * kv_dim + d] == row[q_dim + kv_dim + d]);
     }
   }
+
+  // Test qk_norm_before_rope = true: RMSNorm FIRST, RoPE SECOND (hy_v3 30B-A3B).
+  std::fill(q_out.begin(), q_out.end(), 0.0f);
+  std::fill(k_out.begin(), k_out.end(), 0.0f);
+  std::fill(v_out.begin(), v_out.end(), 0.0f);
+  hunyuanRopeQkNorm(
+      qkv.data(), pos_ids.data(), cos_cache.data(), sin_cache.data(), max_pos,
+      qw.data(), kw.data(), B, S, nqh, nkvh, hd, eps,
+      q_out.data(), k_out.data(), v_out.data(), par, /*qk_norm_before_rope=*/true);
+  for (std::size_t t = 0; t < B * S; ++t) {
+    const std::size_t p = static_cast<std::size_t>(pos_ids[t]);
+    const float* c = cos_cache.data() + p * 64;
+    const float* s = sin_cache.data() + p * 64;
+    const float* row = qkv.data() + t * qkv_dim;
+    for (std::size_t h = 0; h < nqh; ++h) {
+      const float* x = row + h * hd;
+      float sq = 0.0f;
+      for (std::size_t d = 0; d < 128; ++d) sq += x[d] * x[d];
+      const float inv = 1.0f / std::sqrt(sq / 128.0f + eps);
+      float n[128];
+      for (std::size_t d = 0; d < 128; ++d) n[d] = x[d] * inv * qw[d];
+      for (std::size_t i = 0; i < 64; ++i) {
+        const float r0 = n[i] * c[i] - n[i + 64] * s[i];
+        const float r1 = n[i + 64] * c[i] + n[i] * s[i];
+        assert(std::abs(q_out[t * q_dim + h * 128 + i] - r0) < 1e-5f);
+        assert(std::abs(q_out[t * q_dim + h * 128 + i + 64] - r1) < 1e-5f);
+      }
+    }
+    for (std::size_t h = 0; h < nkvh; ++h) {
+      const float* x = row + q_dim + h * hd;
+      float sq = 0.0f;
+      for (std::size_t d = 0; d < 128; ++d) sq += x[d] * x[d];
+      const float inv = 1.0f / std::sqrt(sq / 128.0f + eps);
+      float n[128];
+      for (std::size_t d = 0; d < 128; ++d) n[d] = x[d] * inv * kw[d];
+      for (std::size_t i = 0; i < 64; ++i) {
+        const float r0 = n[i] * c[i] - n[i + 64] * s[i];
+        const float r1 = n[i + 64] * c[i] + n[i] * s[i];
+        assert(std::abs(k_out[t * kv_dim + h * 128 + i] - r0) < 1e-5f);
+        assert(std::abs(k_out[t * kv_dim + h * 128 + i + 64] - r1) < 1e-5f);
+      }
+    }
+    for (std::size_t d = 0; d < kv_dim; ++d) {
+      assert(v_out[t * kv_dim + d] == row[q_dim + kv_dim + d]);
+    }
+  }
   std::cout << "[PASS] testRopeQkNorm\n";
 }
 
@@ -147,13 +193,11 @@ void testSwiGLU() {
   std::cout << "[PASS] testSwiGLU\n";
 }
 
-void testShortlistLmHeadQ4() {
-  std::mt19937 rng(999);
+void testShortlistLmHeadQ4Case(std::size_t B, std::size_t S) {
+  std::mt19937 rng(static_cast<std::uint32_t>(999 + B * 17 + S));
   std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
   std::uniform_int_distribution<int> byte_dist(0, 255);
 
-  constexpr std::size_t B = 2;
-  constexpr std::size_t S = 5;
   constexpr std::size_t H = 256;
   constexpr std::size_t V = 600;
   constexpr float rep = 1.25f;
@@ -166,7 +210,8 @@ void testShortlistLmHeadQ4() {
   std::vector<float> lm_scales(V * (H / 64));
   for (float& s : lm_scales) s = 0.02f + std::abs(fdist(rng)) * 0.1f;
 
-  std::vector<std::int64_t> input_ids = {10, 25, 300, 10, 400, 5, 6, 7, 8, 9};
+  std::vector<std::int64_t> input_ids(B * S);
+  for (std::size_t i = 0; i < B * S; ++i) input_ids[i] = static_cast<std::int64_t>((i * 37 + 5) % V);
   std::vector<std::int32_t> penalized_ids = {12, 45, 500};
   std::vector<std::int32_t> shortlist_ids = {5, 10, 12, 25, 45, 100, 250, 300, 400, 500, 599};
 
@@ -227,7 +272,12 @@ void testShortlistLmHeadQ4() {
     const auto ref = scalar_ref(sl);
     assert(got == ref);
   }
-  std::cout << "[PASS] testShortlistLmHeadQ4\n";
+  std::cout << "[PASS] testShortlistLmHeadQ4Case(" << B << "x" << S << ")\n";
+}
+
+void testShortlistLmHeadQ4() {
+  testShortlistLmHeadQ4Case(2, 5);
+  testShortlistLmHeadQ4Case(7, 5);  // K_tile=32 + 3 tail
 }
 
 std::size_t align64(std::size_t v) { return (v + 63) & ~std::size_t(63); }
@@ -557,7 +607,7 @@ void testQuantizedMatmulAndGqaF16() {
   constexpr std::size_t K = 256;
   constexpr std::size_t N = 19;  // non-multiple of 4 to test tails
   constexpr std::size_t nb = K / 64;
-  for (std::size_t M : {std::size_t(1), std::size_t(4), std::size_t(7)}) {
+  for (std::size_t M : {std::size_t(1), std::size_t(4), std::size_t(7), std::size_t(35)}) {
     std::vector<float> x(M * K), bias(N);
     for (float& v : x) v = fdist(rng);
     for (float& v : bias) v = fdist(rng) * 0.2f;

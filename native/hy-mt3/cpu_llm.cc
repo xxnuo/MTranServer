@@ -36,7 +36,7 @@ int computeAutoCpuThreads() noexcept {
   const unsigned cores = std::thread::hardware_concurrency();
   if (cores == 0) return 4;
   if (cores >= 12) {
-    return std::min<int>(10, std::max<int>(1, static_cast<int>(cores) - 6));
+    return std::min<int>(8, std::max<int>(1, static_cast<int>(cores) - 6));
   }
   return std::max<int>(1, static_cast<int>(cores) - 1);
 }
@@ -156,8 +156,14 @@ class SpinBarrierPool {
       cv_.notify_all();
     }
     fn(ctx, 0, nthreads_);
+    std::uint32_t spins = 0;
     while (done_count_.load(std::memory_order_acquire) < static_cast<std::uint64_t>(nthreads_ - 1)) {
-      cpuPause();
+      if (++spins >= 4096) {
+        std::this_thread::yield();
+        spins = 0;
+      } else {
+        cpuPause();
+      }
     }
   }
 
@@ -172,7 +178,11 @@ class SpinBarrierPool {
           break;
         }
         if (!keep_spinning_.load(std::memory_order_relaxed)) break;
-        cpuPause();
+        if ((s & 4095) == 4095) {
+          std::this_thread::yield();
+        } else {
+          cpuPause();
+        }
       }
       if (!ready) {
         parked_count_.fetch_add(1, std::memory_order_seq_cst);
@@ -583,7 +593,7 @@ void DirectCpuLlmEngine::forwardTokens(
     // 2b. HunyuanRoPEQKNorm.
     ops::hunyuanRopeQkNorm(
         qkv_.data(), pos_ids, cos_, sin_, max_pos_, ly.qn, ly.kn,
-        1, M, nqh, nkvh, hd, eps, q_.data(), k_.data(), v_.data(), par);
+        1, M, nqh, nkvh, hd, eps, q_.data(), k_.data(), v_.data(), par, cfg_.qkNormBeforeRope);
 
     // 2c. Write FP16 KV cache.
     pool_->parallelFor(M * nkvh, [&](std::size_t idx) {
@@ -681,13 +691,17 @@ void DirectCpuLlmEngine::forwardTokens(
       const std::size_t down_q_bytes = moe_archive_->downQBytes();
       const std::size_t nb_mi = moe_I / 64;
 
-      if (!is_q4) {
-        pool_->parallelFor(M, [&](std::size_t t) {
+      pool_->parallelFor(M, [&](std::size_t t) {
+        if (is_q4) {
+          ops::quantizeRowBlock64EvenOdd(
+              normed_.data() + t * H, H,
+              moe_xq_.data() + t * H, moe_xs_.data() + t * nb_h, moe_xsum_.data() + t * nb_h);
+        } else {
           ops::quantizeRowBlock64Mod4(
               normed_.data() + t * H, H,
               moe_xq_.data() + t * H, moe_xs_.data() + t * nb_h, moe_xsum_.data() + t * nb_h);
-        });
-      }
+        }
+      });
 
       struct RouteEntry {
         std::size_t token;
@@ -735,9 +749,9 @@ void DirectCpuLlmEngine::forwardTokens(
       }
       std::vector<float> partials(expert_out_offsets.back() * H);
 
-      const std::int8_t* xq_src = is_q4 ? xq_eo_.data() : moe_xq_.data();
-      const float* xs_src = is_q4 ? xs_eo_.data() : moe_xs_.data();
-      const std::int32_t* xsum_src = is_q4 ? xsum8_.data() : moe_xsum_.data();
+      const std::int8_t* xq_src = moe_xq_.data();
+      const float* xs_src = moe_xs_.data();
+      const std::int32_t* xsum_src = moe_xsum_.data();
 
       pool_->parallelFor(kActive, [&](std::size_t idx) {
         const std::size_t e = active_experts[idx];
@@ -889,7 +903,7 @@ LlmTranslateResult DirectCpuLlmEngine::translate(const LlmTranslateRequest& req)
     res.stats.generatedTokens = bres.stats.generatedTokens;
     res.stats.acceptedDraftTokens = bres.stats.acceptedDraftTokens;
     res.stats.speculativeSteps = bres.stats.forwardCalls > 0 ? bres.stats.forwardCalls - 1 : 0;
-    res.stats.ttftMs = bres.stats.totalMs;
+    res.stats.ttftMs = bres.stats.ttftMs;
     res.stats.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     return res;
   }
@@ -1190,6 +1204,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatch(const LlmBatchTransla
                 pack_lm_idx.data(), pack_lm_pens.data(), pack_lm_extras.data(), pack_lm_extra_cnts.data(), B,
                 req.shortlistIds.data(), req.shortlistIds.size(), rep_penalty, cur_toks.data());
   res.stats.forwardCalls++;
+  res.stats.ttftMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
   for (std::size_t i = 0; i < B; ++i) {
     for (std::int32_t tok : eff_suffixes[i]) markBit(slot_pen_bits[i], tok);
   }
