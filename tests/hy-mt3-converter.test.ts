@@ -32,6 +32,7 @@ import {
   resolveHyMt3Variant,
   shouldUseChinesePrompt,
 } from '../src/hy-mt3/index.js';
+import { unionSourceTokensIntoShortlist } from '../src/hy-mt3/languages.js';
 import { GgmlType, GgufValueType } from '../src/hy-mt3/types.js';
 
 const ModelProto = protobuf.Root.fromJSON(schema).lookupType('onnx.ModelProto');
@@ -388,6 +389,124 @@ describe('Hy-MT3 102-language registry & shortlist', () => {
     const ruShortlist = tok.buildShortlist('ru');
     expect(ruShortlist).toBeNull();
     expect(tok.buildShortlist('xx')).toBeNull();
+  });
+
+  test('CJK/ru/ar shortlists exclude multi-char ASCII Latin words and unionSourceTokensIntoShortlist preserves source ASCII', () => {
+    const vocab = buildMiniBpeVocab();
+    const tokens = [...vocab.tokens];
+    const tokenTypes = [...vocab.tokenTypes];
+    const enc = new TextEncoder();
+
+    const latinWordIds: number[] = [];
+    for (let i = 0; i < 300; i++) {
+      latinWordIds.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(`word${i}`)));
+      tokenTypes.push(1);
+    }
+    const hanIds: number[] = [];
+    for (let i = 0; i < 400; i++) {
+      hanIds.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(`词${i}`)));
+      tokenTypes.push(1);
+    }
+    const kanaIds: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      kanaIds.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(`あ${i}`)));
+      tokenTypes.push(1);
+    }
+    const hangulIds: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      hangulIds.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(`한${i}`)));
+      tokenTypes.push(1);
+    }
+    const cyrlIds: number[] = [];
+    for (let i = 0; i < 400; i++) {
+      cyrlIds.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(`слово${i}`)));
+      tokenTypes.push(1);
+    }
+    const arabIds: number[] = [];
+    for (let i = 0; i < 400; i++) {
+      arabIds.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(`كلمة${i}`)));
+      tokenTypes.push(1);
+    }
+
+    const tok = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens,
+      tokenTypes,
+      merges: vocab.merges,
+      bosTokenId: vocab.bosId,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      arch: 'hunyuan-dense',
+    });
+
+    const zhShortlist = tok.buildShortlist('zh-Hans');
+    const jaShortlist = tok.buildShortlist('ja');
+    const koShortlist = tok.buildShortlist('ko');
+    const yueShortlist = tok.buildShortlist('yue');
+    const ruShortlist = tok.buildShortlist('ru');
+    const arShortlist = tok.buildShortlist('ar');
+    const frShortlist = tok.buildShortlist('fr');
+
+    expect(zhShortlist).not.toBeNull();
+    expect(jaShortlist).not.toBeNull();
+    expect(koShortlist).not.toBeNull();
+    expect(yueShortlist).not.toBeNull();
+    expect(ruShortlist).not.toBeNull();
+    expect(arShortlist).not.toBeNull();
+    expect(frShortlist).not.toBeNull();
+
+    expect(zhShortlist!.length).toBeLessThan(tokens.length * 0.4);
+    expect(ruShortlist!.length).toBeLessThan(tokens.length * 0.4);
+    expect(arShortlist!.length).toBeLessThan(tokens.length * 0.4);
+    expect(frShortlist!.length).toBeLessThan(tokens.length * 0.4);
+    expect(frShortlist!.length).toBeGreaterThan(latinWordIds.length);
+
+    expect(Array.from(zhShortlist!)).toContain(hanIds[0]);
+    expect(Array.from(zhShortlist!)).not.toContain(latinWordIds[0]);
+    expect(Array.from(jaShortlist!)).toContain(kanaIds[0]);
+    expect(Array.from(jaShortlist!)).not.toContain(latinWordIds[0]);
+    expect(Array.from(koShortlist!)).toContain(hangulIds[0]);
+    expect(Array.from(koShortlist!)).not.toContain(latinWordIds[0]);
+    expect(Array.from(ruShortlist!)).toContain(cyrlIds[0]);
+    expect(Array.from(ruShortlist!)).not.toContain(latinWordIds[0]);
+    expect(Array.from(arShortlist!)).toContain(arabIds[0]);
+    expect(Array.from(arShortlist!)).not.toContain(latinWordIds[0]);
+
+    // Source token + space/case variant preservation via unionSourceTokensIntoShortlist
+    const srcWord0 = latinWordIds[0];
+    const srcSpaceWord0 = tokens.length;
+    tokens.push(bytesToGpt2String(enc.encode(' word0')));
+    tokenTypes.push(1);
+    const srcUpperWord0 = tokens.length;
+    tokens.push(bytesToGpt2String(enc.encode('WORD0')));
+    tokenTypes.push(1);
+
+    const tok2 = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens,
+      tokenTypes,
+      merges: vocab.merges,
+      bosTokenId: vocab.bosId,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      arch: 'hunyuan-dense',
+    });
+    const baseZh = tok2.buildShortlist('zh-Hans')!;
+    const mergedZh = unionSourceTokensIntoShortlist(tok2.shortlistIndex!, baseZh, [srcWord0]);
+    expect(mergedZh).not.toBeNull();
+    expect(Array.from(mergedZh!)).toContain(srcWord0);
+    expect(Array.from(mergedZh!)).toContain(srcSpaceWord0);
+    expect(Array.from(mergedZh!)).toContain(srcUpperWord0);
+    // Base shortlist stays unpolluted
+    expect(Array.from(tok2.buildShortlist('zh-Hans')!)).not.toContain(srcWord0);
   });
 });
 
@@ -1228,14 +1347,17 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(thinkTok.decode(plainThinkIds, { skipSpecialTokens: false })).toBe('<think:abcd>\n</think:abcd>Hello');
 
     // Mock GPU worker handling both cmd=1 and cmd=3
+    const mockBatchLogPath = path.join(TEST_TMP_ROOT, 'mock-batch-frames.jsonl');
     const mockBatchWorkerPath = path.join(TEST_TMP_ROOT, 'mock-batch-worker.mjs');
     const helloTokId = tok.encodePlain('Hello')[0];
     const worldTokId = tok.encodePlain('world')[0];
     await fs.writeFile(
       mockBatchWorkerPath,
       `#!/usr/bin/env node
+      import fs from 'node:fs';
       const u32 = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
       const dev = Buffer.from('Mock Batch GPU', 'utf8');
+      const logPath = ${JSON.stringify(mockBatchLogPath)};
       process.stdout.write(Buffer.concat([u32(0), u32(dev.length), dev]));
       let acc = Buffer.alloc(0);
       process.stdin.on('data', chunk => {
@@ -1262,6 +1384,11 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
             const stLen = acc.readUInt32LE(off); off += 4;
             if (!need(stLen * 4 + 16)) return;
             off += stLen * 4 + 16;
+            const flags = acc.readUInt32LE(off - 4);
+            if ((flags & 2) !== 0) {
+              if (!need(16)) return;
+              off += 16;
+            }
             acc = acc.subarray(off);
             const out = Buffer.alloc(4);
             out.writeInt32LE(${helloTokId}, 0);
@@ -1280,12 +1407,15 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
             if (!need(shLen * 4 + 4)) return;
             off += shLen * 4;
             const stLen = acc.readUInt32LE(off); off += 4;
-            if (!need(stLen * 4 + 16)) return;
+            if (!need(stLen * 4 + 12)) return;
             off += stLen * 4;
             off += 12; // eos + repPenalty + flags
             const flags = acc.readUInt32LE(off - 4);
-            if (((flags >> 8) & 0xff) !== 8) process.exit(3);
+            const hasTrailer = (flags & 2) !== 0;
+            const hasPerItemMeta = (flags & 8) !== 0;
             const drafts = [];
+            const itemPrefixes = [];
+            const itemShortlists = [];
             for (let b = 0; b < batchSize; b++) {
               if (!need(4)) return;
               const sLen = acc.readUInt32LE(off); off += 4;
@@ -1297,7 +1427,52 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
               for (let k = 0; k < dLen; k++) dArr.push(acc.readInt32LE(off + k * 4));
               drafts.push(dArr);
               off += dLen * 4 + 4; // draft + maxNewTokens
+              if (hasPerItemMeta) {
+                if (!need(4)) return;
+                const ipLen = acc.readUInt32LE(off); off += 4;
+                if (!need(ipLen * 4 + 4)) return;
+                const ipArr = [];
+                for (let k = 0; k < ipLen; k++) ipArr.push(acc.readInt32LE(off + k * 4));
+                itemPrefixes.push(ipArr);
+                off += ipLen * 4;
+                const isLen = acc.readUInt32LE(off); off += 4;
+                if (!need(isLen * 4)) return;
+                const isArr = [];
+                for (let k = 0; k < isLen; k++) isArr.push(acc.readInt32LE(off + k * 4));
+                itemShortlists.push(isArr);
+                off += isLen * 4;
+              }
             }
+            let specJudgeMargin = 0;
+            let moeTopKThreshold = 1.0;
+            let moeMinTopK = 2;
+            let oneShotDraftPrefill = true;
+            if (hasTrailer) {
+              if (!need(16)) return;
+              specJudgeMargin = acc.readFloatLE(off);
+              moeTopKThreshold = acc.readFloatLE(off + 4);
+              moeMinTopK = acc.readUInt32LE(off + 8);
+              oneShotDraftPrefill = (acc.readUInt32LE(off + 12) & 1) !== 0;
+              off += 16;
+            }
+            fs.appendFileSync(logPath, JSON.stringify({
+              cmd: 3,
+              batchSize,
+              flags,
+              specDraftLen: (flags >> 8) & 0xff,
+              ngramSpeculative: (flags & 1) !== 0,
+              hasTrailer,
+              explicitZeroSpec: (flags & 4) !== 0,
+              hasPerItemMeta,
+              specJudgeMargin,
+              moeTopKThreshold,
+              moeMinTopK,
+              oneShotDraftPrefill,
+              sharedPrefixLen: pLen,
+              sharedShortlistLen: shLen,
+              itemPrefixes,
+              itemShortlists,
+            }) + '\\n');
             acc = acc.subarray(off);
             const parts = [u32(0), u32(batchSize)];
             for (let b = 0; b < batchSize; b++) {
@@ -1444,6 +1619,79 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(batchCalls).toBe(1);
     expect(lastBatchSize).toBe(2);
 
+    // 4. Cross-language co-batching: en->fr, en->de, fr->en coalesce into ONE translateBatch with flags & 8 per-item metadata
+    batchCalls = 0;
+    const crossLang = await Promise.all([
+      engine.translateAsync('en', 'fr', 'Hello'),
+      engine.translateAsync('en', 'de', 'world'),
+      engine.translateAsync('fr', 'en', 'Hello'),
+    ]);
+    expect(crossLang).toEqual(['Hello', 'world', 'Hello']);
+    expect(batchCalls).toBe(1);
+    expect(lastBatchSize).toBe(3);
+
+    // 5. Adaptive K(B): GPU batchSize >= 8 sets specDraftLen = 0 (flags & 4u) and bypasses draftBatchProvider completely
+    batchCalls = 0;
+    const beforeSkipDrafts = draftBatchCalls;
+    const gpuCutoffOut = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => engine.translateAsync('en', 'fr', i % 2 === 0 ? 'Hello' : 'world'))
+    );
+    const fallbackTokStr = tok.decode(Int32Array.of(worldTokId));
+    expect(gpuCutoffOut).toEqual(Array.from({ length: 8 }, () => fallbackTokStr));
+    expect(batchCalls).toBe(1);
+    expect(lastBatchSize).toBe(8);
+    expect(draftBatchCalls).toBe(beforeSkipDrafts);
+
+    // 6. Extended scalar trailer roundtrip (flags & 2u) over GpuWorkerClient.translateBatch
+    await client.translateBatch({
+      sharedPrefixIds: Int32Array.of(1),
+      items: [{ suffixIds: Int32Array.of(3), draftIds: Int32Array.of(helloTokId), maxNewTokens: 16 }],
+      shortlistIds: null,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      repetitionPenalty: 1.0,
+      ngramSpeculative: false,
+      specDraftLen: 16,
+      specJudgeMargin: 0.25,
+      moeTopKThreshold: 0.85,
+      moeMinTopK: 3,
+      oneShotDraftPrefill: false,
+    });
+
+    const frames = (await fs.readFile(mockBatchLogPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line));
+    // Frame 0: directBatch (specDraftLen=8, default trailer omitted)
+    expect(frames[0].specDraftLen).toBe(8);
+    expect(frames[0].hasTrailer).toBe(false);
+    expect(frames[0].hasPerItemMeta).toBe(false);
+    // Frame 1: bOut (B=2 w/ Bergamot draft -> adaptive specDraftLen=32, oneShotDraftPrefill=true)
+    expect(frames[1].batchSize).toBe(2);
+    expect(frames[1].specDraftLen).toBe(32);
+    expect(frames[1].oneShotDraftPrefill).toBe(true);
+    // Frame 4: cross-language co-batch -> flags & 8u per-item prefixIds & shortlistIds
+    const crossFrame = frames.find(f => f.batchSize === 3 && f.hasPerItemMeta);
+    expect(crossFrame).toBeDefined();
+    expect(crossFrame.sharedPrefixLen).toBe(0);
+    expect(crossFrame.itemPrefixes).toHaveLength(3);
+    expect(crossFrame.itemPrefixes.every((p: number[]) => p.length > 0)).toBe(true);
+    expect(crossFrame.itemPrefixes[0]).not.toEqual(crossFrame.itemPrefixes[1]);
+    // Frame 5: GPU B=8 -> adaptive specDraftLen=0 (flags & 4u)
+    const gpuCutoffFrame = frames.find(f => f.batchSize === 8);
+    expect(gpuCutoffFrame).toBeDefined();
+    expect(gpuCutoffFrame.specDraftLen).toBe(0);
+    expect(gpuCutoffFrame.explicitZeroSpec).toBe(true);
+    expect(gpuCutoffFrame.ngramSpeculative).toBe(false);
+    // Last frame: flags & 2u extended trailer values
+    const trailerFrame = frames.at(-1);
+    expect(trailerFrame.hasTrailer).toBe(true);
+    expect(trailerFrame.specDraftLen).toBe(16);
+    expect(trailerFrame.specJudgeMargin).toBeCloseTo(0.25, 4);
+    expect(trailerFrame.moeTopKThreshold).toBeCloseTo(0.85, 4);
+    expect(trailerFrame.moeMinTopK).toBe(3);
+    expect(trailerFrame.oneShotDraftPrefill).toBe(false);
+
     await engine.destroy();
   });
 
@@ -1576,7 +1824,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(gpu.getStats().batchSizes).toEqual([64]);
     await gpu.engine.destroy();
 
-    // 2. 64 concurrent translateAsync calls on native-llm coalesce into 2 x B=32 waves with 2-stage pipeline overlap
+    // 2. 64 concurrent translateAsync calls on native-llm coalesce into 2 x B=32 waves with adaptive specDraftLen=0 (Bergamot skipped)
     const cpu = makeEchoEngine('native-llm', 8);
     const variedInputs = Array.from({ length: 64 }, (_, i) =>
       i % 3 === 0 ? 'A' : i % 3 === 1 ? 'Hello world' : 'Hello world Hello world Hello'
@@ -1586,12 +1834,33 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const cpuStats = cpu.getStats();
     expect(cpuStats.singleCalls).toBe(0);
     expect(cpuStats.batchSizes).toEqual([32, 32]);
-    // Verify Wave 2 prep started BEFORE Wave 1 hardware completed (2-stage overlap)
-    const hwStart1 = cpuStats.events.indexOf('hw_start:32');
-    const hwEnd1 = cpuStats.events.indexOf('hw_end:32');
-    const secondPrep = cpuStats.events.indexOf('prep:32', hwStart1);
+    // Adaptive K(B): B=32 >= 6 CPU cutoff skips draftBatchProvider completely
+    expect(cpuStats.draftStarts).toEqual([]);
+    // Verify 2-stage pipeline overlap when two small draft-enabled waves (B=4 <= 4) run back-to-back
+    const overlap = makeEchoEngine('native-llm', 10);
+    const w1 = Promise.all([
+      overlap.engine.translateAsync('en', 'fr', 'Hello'),
+      overlap.engine.translateAsync('en', 'fr', 'world'),
+      overlap.engine.translateAsync('en', 'fr', 'Hello'),
+      overlap.engine.translateAsync('en', 'fr', 'world'),
+    ]);
+    await new Promise(r => setTimeout(r, 2));
+    const w2 = Promise.all([
+      overlap.engine.translateAsync('en', 'fr', 'Hello'),
+      overlap.engine.translateAsync('en', 'fr', 'world'),
+      overlap.engine.translateAsync('en', 'fr', 'Hello'),
+      overlap.engine.translateAsync('en', 'fr', 'world'),
+    ]);
+    await Promise.all([w1, w2]);
+    const ovStats = overlap.getStats();
+    expect(ovStats.batchSizes).toEqual([4, 4]);
+    expect(ovStats.draftStarts).toEqual([4, 4]);
+    const hwStart1 = ovStats.events.indexOf('hw_start:4');
+    const hwEnd1 = ovStats.events.indexOf('hw_end:4');
+    const secondPrep = ovStats.events.indexOf('prep:4', hwStart1);
     expect(secondPrep).toBeGreaterThan(hwStart1);
     expect(secondPrep).toBeLessThan(hwEnd1);
+    await overlap.engine.destroy();
     // Verify length-sorted wave bucketing: shortest items first, sorted within each wave
     for (const lens of cpuStats.sortedLengthsPerBatch) {
       for (let i = 1; i < lens.length; i++) {
@@ -1621,14 +1890,14 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     }
     await fused.engine.destroy();
 
-    // 4. Round-robin fairness across language pairs + clean rejection on destroy()
+    // 4. Cross-language co-batching merges different language pairs into maxBatch waves (40 en->fr + 4 en->de => 32 + 12) + clean rejection on destroy()
     const rr = makeEchoEngine('native-llm', 10);
     const frWave = Array.from({ length: 40 }, () => rr.engine.translateAsync('en', 'fr', 'Hello'));
     const deWave = Array.from({ length: 4 }, () => rr.engine.translateAsync('en', 'de', 'world'));
     const [frRes, deRes] = await Promise.all([Promise.all(frWave), Promise.all(deWave)]);
     expect(frRes).toHaveLength(40);
     expect(deRes).toHaveLength(4);
-    expect(rr.getStats().batchSizes).toEqual([32, 4, 8]);
+    expect(rr.getStats().batchSizes).toEqual([32, 12]);
 
     // destroy() rejects queued items cleanly
     const pendingDestroy = rr.engine.translateAsync('en', 'fr', 'Hello');

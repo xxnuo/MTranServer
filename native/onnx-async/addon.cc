@@ -1723,6 +1723,17 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
           if (getOptionalProp(env, args[2], "provider", &prop)) {
             job->options.provider = readString(env, prop);
           }
+          if (getOptionalProp(env, args[2], "moeTopKThreshold", &prop)) {
+            double v = 1.0;
+            checkNapi(napi_get_value_double(env, prop, &v));
+            if (!std::isfinite(v) || v <= 0.0) throw std::runtime_error("moeTopKThreshold must be > 0");
+            job->options.moeTopKThreshold = static_cast<float>(v);
+          }
+          if (getOptionalProp(env, args[2], "moeMinTopK", &prop)) {
+            const int64_t v = readInt64Scalar(env, prop, "moeMinTopK");
+            if (v < 1) throw std::runtime_error("moeMinTopK must be >= 1");
+            job->options.moeMinTopK = static_cast<int>(v);
+          }
         }
       }
       std::erase_if(context->llmStates, [](const auto &p) { return p.expired(); });
@@ -1781,6 +1792,17 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         if (v < 0) throw std::runtime_error("specDraftLen must be >= 0");
         job->req.specDraftLen = static_cast<size_t>(v);
       }
+      if (getOptionalProp(env, args[1], "specJudgeMargin", &prop)) {
+        double v = 0.0;
+        checkNapi(napi_get_value_double(env, prop, &v));
+        if (!std::isfinite(v) || v < 0.0) throw std::runtime_error("specJudgeMargin must be >= 0");
+        job->req.specJudgeMargin = static_cast<float>(v);
+      }
+      if (getOptionalProp(env, args[1], "oneShotDraftPrefill", &prop)) {
+        bool b = true;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->req.oneShotDraftPrefill = b;
+      }
 
       state->inflight++;
       accepted = true;
@@ -1827,6 +1849,28 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         if (v < 0) throw std::runtime_error("specDraftLen must be >= 0");
         job->batchReq.specDraftLen = static_cast<size_t>(v);
       }
+      if (getOptionalProp(env, args[1], "specJudgeMargin", &prop)) {
+        double v = 0.0;
+        checkNapi(napi_get_value_double(env, prop, &v));
+        if (!std::isfinite(v) || v < 0.0) throw std::runtime_error("specJudgeMargin must be >= 0");
+        job->batchReq.specJudgeMargin = static_cast<float>(v);
+      }
+      if (getOptionalProp(env, args[1], "oneShotDraftPrefill", &prop)) {
+        bool b = true;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->batchReq.oneShotDraftPrefill = b;
+      }
+      if (getOptionalProp(env, args[1], "moeTopKThreshold", &prop)) {
+        double v = 1.0;
+        checkNapi(napi_get_value_double(env, prop, &v));
+        if (!std::isfinite(v) || v <= 0.0) throw std::runtime_error("moeTopKThreshold must be > 0");
+        job->batchReq.moeTopKThreshold = static_cast<float>(v);
+      }
+      if (getOptionalProp(env, args[1], "moeMinTopK", &prop)) {
+        const int64_t v = readInt64Scalar(env, prop, "moeMinTopK");
+        if (v < 0) throw std::runtime_error("moeMinTopK must be >= 0");
+        job->batchReq.moeMinTopK = static_cast<int>(v);
+      }
 
       napi_value items_val = nullptr;
       if (!getOptionalProp(env, args[1], "items", &items_val))
@@ -1846,10 +1890,14 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         checkNapi(napi_typeof(env, el, &evt));
         if (evt != napi_object) throw std::runtime_error("llmTranslateBatch item must be an object");
         auto &dst = job->batchReq.items[i];
+        if (getOptionalProp(env, el, "prefixIds", &prop))
+          dst.prefixIds = readTokenVector<int64_t>(env, prop, "prefixIds");
         if (getOptionalProp(env, el, "suffixIds", &prop))
           dst.suffixIds = readTokenVector<int64_t>(env, prop, "suffixIds");
-        if (dst.suffixIds.empty() && job->batchReq.sharedPrefixIds.empty())
-          throw std::runtime_error("llmTranslateBatch item requires non-empty suffixIds or sharedPrefixIds");
+        if (dst.suffixIds.empty() && dst.prefixIds.empty() && job->batchReq.sharedPrefixIds.empty())
+          throw std::runtime_error("llmTranslateBatch item requires non-empty suffixIds, prefixIds, or sharedPrefixIds");
+        if (getOptionalProp(env, el, "shortlistIds", &prop))
+          dst.shortlistIds = readTokenVector<int32_t>(env, prop, "shortlistIds");
         if (getOptionalProp(env, el, "draftIds", &prop))
           dst.draftIds = readTokenVector<int64_t>(env, prop, "draftIds");
         if (getOptionalProp(env, el, "maxNewTokens", &prop)) {

@@ -115,6 +115,10 @@ export interface HyMt3SharedEngineOptions {
   device?: HyMt3Device;
   url?: string;
   idleTimeoutSec?: number;
+  prefixCacheCapacity?: number;
+  specJudgeMargin?: number;
+  moeTopKThreshold?: number;
+  moeMinTopK?: number;
   draftProvider?: HyMt3DraftProvider;
   draftBatchProvider?: HyMt3DraftBatchProvider;
 }

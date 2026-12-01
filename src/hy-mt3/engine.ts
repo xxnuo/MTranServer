@@ -5,7 +5,12 @@ import fs from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createNativeLlmSession, hasNativeLlm } from '../core/native-llm.js';
+import {
+  createNativeLlmSession,
+  hasNativeLlm,
+  resolveNativeLlmEnvDefaults,
+  type NativeLlmEnvDefaults,
+} from '../core/native-llm.js';
 import * as logger from '../logger/index.js';
 import { normalizeGlossaryPairs } from './languages.js';
 import { prepareHyMt3Model, resolveHyMt3Variant } from './model-manager.js';
@@ -43,10 +48,16 @@ interface TranslateBackendRequest {
   draftIds?: Int32Array | null;
   ngramSpeculative?: boolean;
   specDraftLen?: number;
+  specJudgeMargin?: number;
+  oneShotDraftPrefill?: boolean;
+  moeTopKThreshold?: number;
+  moeMinTopK?: number;
 }
 
 interface TranslateBatchBackendItem {
+  prefixIds?: Int32Array;
   suffixIds: Int32Array;
+  shortlistIds?: Int32Array | null;
   draftIds?: Int32Array | null;
   maxNewTokens?: number;
 }
@@ -60,6 +71,10 @@ interface TranslateBatchBackendRequest {
   repetitionPenalty: number;
   ngramSpeculative?: boolean;
   specDraftLen?: number;
+  specJudgeMargin?: number;
+  oneShotDraftPrefill?: boolean;
+  moeTopKThreshold?: number;
+  moeMinTopK?: number;
 }
 
 interface LlmBackendSession {
@@ -240,6 +255,16 @@ export class GpuWorkerClient implements LlmBackendSession {
       const shortlist = req.shortlistIds ?? new Int32Array(0);
       const draft = req.draftIds ?? new Int32Array(0);
       const stop = req.stopTokenIds ?? [req.eosTokenId];
+      const specDraftLen = Math.max(0, Math.min(64, req.specDraftLen ?? 8));
+      const specJudgeMargin = req.specJudgeMargin ?? 0;
+      const moeTopKThreshold = req.moeTopKThreshold ?? 1.0;
+      const moeMinTopK = req.moeMinTopK && req.moeMinTopK > 0 ? req.moeMinTopK : 2;
+      const oneShotDraftPrefill = req.oneShotDraftPrefill ?? true;
+      const hasExtTrailer =
+        specJudgeMargin !== 0 ||
+        moeTopKThreshold !== 1.0 ||
+        moeMinTopK !== 2 ||
+        !oneShotDraftPrefill;
 
       const headerBytes =
         4 + // cmd
@@ -251,7 +276,8 @@ export class GpuWorkerClient implements LlmBackendSession {
         4 + // eosTokenId
         4 + // maxNewTokens
         4 + // repetitionPenalty
-        4; // flags
+        4 + // flags
+        (hasExtTrailer ? 16 : 0);
 
       const buf = Buffer.allocUnsafe(headerBytes);
       let off = 0;
@@ -272,9 +298,18 @@ export class GpuWorkerClient implements LlmBackendSession {
       writeU32(req.maxNewTokens ?? 2048);
       buf.writeFloatLE(Math.fround(req.repetitionPenalty), off);
       off += 4;
-      const specDraftLen = Math.max(1, Math.min(255, req.specDraftLen ?? 8));
-      const flags = (req.ngramSpeculative === false ? 0 : 1) | ((specDraftLen & 0xff) << 8);
+      const flags =
+        (req.ngramSpeculative === false ? 0 : 1) |
+        (hasExtTrailer ? 2 : 0) |
+        (specDraftLen === 0 ? 4 : 0) |
+        ((specDraftLen & 0xff) << 8);
       writeU32(flags);
+      if (hasExtTrailer) {
+        buf.writeFloatLE(Math.fround(specJudgeMargin), off); off += 4;
+        buf.writeFloatLE(Math.fround(moeTopKThreshold), off); off += 4;
+        writeU32(moeMinTopK);
+        writeU32(oneShotDraftPrefill ? 1 : 0);
+      }
 
       await this.writeStdin(buf);
 
@@ -305,6 +340,19 @@ export class GpuWorkerClient implements LlmBackendSession {
       const shortlist = req.shortlistIds ?? new Int32Array(0);
       const stop = req.stopTokenIds ?? [req.eosTokenId];
       const batchSize = req.items.length;
+      const specDraftLen = Math.max(0, Math.min(64, req.specDraftLen ?? 8));
+      const specJudgeMargin = req.specJudgeMargin ?? 0;
+      const moeTopKThreshold = req.moeTopKThreshold ?? 1.0;
+      const moeMinTopK = req.moeMinTopK && req.moeMinTopK > 0 ? req.moeMinTopK : 2;
+      const oneShotDraftPrefill = req.oneShotDraftPrefill ?? true;
+      const hasPerItemMeta = req.items.some(
+        it => (it.prefixIds !== undefined && it.prefixIds.length > 0) || (it.shortlistIds !== undefined && it.shortlistIds !== null)
+      );
+      const hasExtTrailer =
+        specJudgeMargin !== 0 ||
+        moeTopKThreshold !== 1.0 ||
+        moeMinTopK !== 2 ||
+        !oneShotDraftPrefill;
 
       let totalBytes =
         4 + // cmd = 3
@@ -314,9 +362,13 @@ export class GpuWorkerClient implements LlmBackendSession {
         4 + stop.length * 4 +
         4 + // eosTokenId
         4 + // repPenalty
-        4; // flags
+        4 + // flags
+        (hasExtTrailer ? 16 : 0);
       for (const item of req.items) {
         totalBytes += 4 + item.suffixIds.length * 4 + 4 + (item.draftIds?.length ?? 0) * 4 + 4;
+        if (hasPerItemMeta) {
+          totalBytes += 4 + (item.prefixIds?.length ?? 0) * 4 + 4 + (item.shortlistIds?.length ?? 0) * 4;
+        }
       }
 
       const buf = Buffer.allocUnsafe(totalBytes);
@@ -336,14 +388,28 @@ export class GpuWorkerClient implements LlmBackendSession {
       writeI32(req.eosTokenId);
       buf.writeFloatLE(Math.fround(req.repetitionPenalty), off);
       off += 4;
-      const specDraftLen = Math.max(1, Math.min(255, req.specDraftLen ?? 8));
-      const flags = (req.ngramSpeculative === false ? 0 : 1) | ((specDraftLen & 0xff) << 8);
+      const flags =
+        (req.ngramSpeculative === false ? 0 : 1) |
+        (hasExtTrailer ? 2 : 0) |
+        (specDraftLen === 0 ? 4 : 0) |
+        (hasPerItemMeta ? 8 : 0) |
+        ((specDraftLen & 0xff) << 8);
       writeU32(flags);
 
       for (const item of req.items) {
         writeI32Arr(item.suffixIds);
         writeI32Arr(item.draftIds ?? new Int32Array(0));
         writeU32(item.maxNewTokens ?? 2048);
+        if (hasPerItemMeta) {
+          writeI32Arr(item.prefixIds ?? new Int32Array(0));
+          writeI32Arr(item.shortlistIds ?? new Int32Array(0));
+        }
+      }
+      if (hasExtTrailer) {
+        buf.writeFloatLE(Math.fround(specJudgeMargin), off); off += 4;
+        buf.writeFloatLE(Math.fround(moeTopKThreshold), off); off += 4;
+        writeU32(moeMinTopK);
+        writeU32(oneShotDraftPrefill ? 1 : 0);
       }
 
       await this.writeStdin(buf);
@@ -526,9 +592,9 @@ async function createOrtSession(
       for (const item of req.items) {
         results.push(
           await runTranslate({
-            prefixIds: req.sharedPrefixIds,
+            prefixIds: item.prefixIds ?? req.sharedPrefixIds,
             suffixIds: item.suffixIds,
-            shortlistIds: req.shortlistIds,
+            shortlistIds: item.shortlistIds !== undefined ? item.shortlistIds : req.shortlistIds,
             penalizedIds: null,
             eosTokenId: req.eosTokenId,
             stopTokenIds: req.stopTokenIds,
@@ -537,6 +603,8 @@ async function createOrtSession(
             draftIds: item.draftIds,
             ngramSpeculative: req.ngramSpeculative,
             specDraftLen: req.specDraftLen,
+            specJudgeMargin: req.specJudgeMargin,
+            oneShotDraftPrefill: req.oneShotDraftPrefill,
           })
         );
       }
@@ -562,6 +630,12 @@ interface SegmentInput {
 }
 
 interface CoalesceItem extends SegmentInput {
+  fromLang: string;
+  toLang: string;
+  glossary?: HyMt3GlossaryInput;
+  context?: string;
+  chatPrefixIds?: Int32Array;
+  targetLangHint?: string;
   preEncodedSuffixIds?: Int32Array;
   maxTokens?: number;
   repetitionPenalty?: number;
@@ -572,12 +646,6 @@ interface CoalesceItem extends SegmentInput {
 
 interface WaveSpec {
   kind: 'translate' | 'chat';
-  fromLang: string;
-  toLang: string;
-  glossary?: HyMt3GlossaryInput;
-  context?: string;
-  chatPrefixIds?: Int32Array;
-  targetLangHint?: string;
   items: CoalesceItem[];
 }
 
@@ -586,18 +654,18 @@ interface CoalesceGroup extends WaveSpec {}
 interface PreparedWave {
   items: CoalesceItem[];
   order: number[];
-  sharedPrefixIds: Int32Array;
-  shortlistIds: Int32Array | null;
   repetitionPenalty: number;
   singleRequest?: TranslateBackendRequest;
   batchRequest?: TranslateBatchBackendRequest;
 }
 
-function buildPromptOptionsKey(glossary?: HyMt3GlossaryInput, context?: string): string {
-  const pairs = normalizeGlossaryPairs(glossary);
-  const ctx = typeof context === 'string' ? context.trim() : '';
-  if (pairs.length === 0 && !ctx) return '';
-  return `${JSON.stringify(pairs)}\0${ctx}`;
+function int32ArraysEqual(a: Int32Array | undefined, b: Int32Array | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 export class HyMt3EngineImpl implements HyMt3ServiceEngine {
@@ -606,6 +674,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   public lastActiveAt = Date.now();
 
   private readonly maxBatch: number;
+  private readonly llmTuningOverrides?: Partial<NativeLlmEnvDefaults>;
   private closing = false;
   private closed?: Promise<void>;
   private draftProvider?: HyMt3DraftProvider;
@@ -629,12 +698,14 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     private readonly session: LlmBackendSession,
     runtimeInfo: HyMt3RuntimeInfo,
     draftProvider?: HyMt3DraftProvider,
-    draftBatchProvider?: HyMt3DraftBatchProvider
+    draftBatchProvider?: HyMt3DraftBatchProvider,
+    llmTuningOverrides?: Partial<NativeLlmEnvDefaults>
   ) {
     this.identity = prepared.identity;
     this.backend = runtimeInfo;
     this.draftProvider = draftProvider;
     this.draftBatchProvider = draftBatchProvider;
+    this.llmTuningOverrides = llmTuningOverrides;
     this.maxBatch =
       runtimeInfo.runtime === 'native-cuda' || runtimeInfo.runtime === 'native-metal' ? 64 : 32;
   }
@@ -645,6 +716,16 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
 
   setDraftBatchProvider(provider?: HyMt3DraftBatchProvider): void {
     this.draftBatchProvider = provider;
+  }
+
+  private resolveLlmTuning(): NativeLlmEnvDefaults {
+    const env = resolveNativeLlmEnvDefaults();
+    return {
+      prefixCacheCapacity: this.llmTuningOverrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
+      specJudgeMargin: this.llmTuningOverrides?.specJudgeMargin ?? env.specJudgeMargin,
+      moeTopKThreshold: this.llmTuningOverrides?.moeTopKThreshold ?? env.moeTopKThreshold,
+      moeMinTopK: this.llmTuningOverrides?.moeMinTopK ?? env.moeMinTopK,
+    };
   }
 
   private async resolveDraftTexts(
@@ -675,6 +756,31 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     return new Array<undefined>(contents.length);
   }
 
+  private async resolveWaveDraftTexts(items: CoalesceItem[]): Promise<Array<string | undefined>> {
+    const out = new Array<string | undefined>(items.length);
+    const byPair = new Map<string, { fromLang: string; toLang: string; indices: number[]; contents: string[] }>();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const pairKey = `${it.fromLang}\0${it.toLang}`;
+      let bucket = byPair.get(pairKey);
+      if (!bucket) {
+        bucket = { fromLang: it.fromLang, toLang: it.toLang, indices: [], contents: [] };
+        byPair.set(pairKey, bucket);
+      }
+      bucket.indices.push(i);
+      bucket.contents.push(it.content);
+    }
+    await Promise.all(
+      [...byPair.values()].map(async bucket => {
+        const drafts = await this.resolveDraftTexts(bucket.fromLang, bucket.toLang, bucket.contents);
+        for (let j = 0; j < bucket.indices.length; j++) {
+          out[bucket.indices[j]] = drafts[j];
+        }
+      })
+    );
+    return out;
+  }
+
   private hasFullBatchReady(): boolean {
     for (let i = 0; i < this.groupQueue.length; i++) {
       const g = this.pendingGroups.get(this.groupQueue[i]);
@@ -697,12 +803,6 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         this.groupQueue.push(key);
         return {
           kind: group.kind,
-          fromLang: group.fromLang,
-          toLang: group.toLang,
-          glossary: group.glossary,
-          context: group.context,
-          chatPrefixIds: group.chatPrefixIds,
-          targetLangHint: group.targetLangHint,
           items,
         };
       }
@@ -713,28 +813,29 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   }
 
   private async buildPreparedWave(wave: WaveSpec): Promise<PreparedWave> {
-    const { items, fromLang, toLang, glossary, context } = wave;
+    const { items } = wave;
     const defaultRepPenalty =
       this.prepared.config.recommendedRepetitionPenalty ??
       (this.prepared.config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
+    const isGpu = this.backend.runtime === 'native-cuda' || this.backend.runtime === 'native-metal';
+    const specCutoff = isGpu ? 8 : 6;
+    const tuning = this.resolveLlmTuning();
 
     if (wave.kind === 'chat') {
-      const sharedPrefixIds = wave.chatPrefixIds!;
       const repPenalty = items[0]?.repetitionPenalty ?? defaultRepPenalty;
       if (items.length === 1) {
         const item = items[0];
-        const shortlistIds = wave.targetLangHint
-          ? this.tokenizer.buildShortlist(wave.targetLangHint, item.sourceIds)
+        const prefixIds = item.chatPrefixIds!;
+        const shortlistIds = item.targetLangHint
+          ? this.tokenizer.buildShortlist(item.targetLangHint, item.sourceIds)
           : null;
         const maxNewTokens = Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(128, item.sourceIds.length * 4 + 64)));
         return {
           items,
           order: [0],
-          sharedPrefixIds,
-          shortlistIds,
           repetitionPenalty: repPenalty,
           singleRequest: {
-            prefixIds: sharedPrefixIds,
+            prefixIds,
             suffixIds: item.preEncodedSuffixIds!,
             shortlistIds,
             penalizedIds: null,
@@ -745,20 +846,40 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
             draftIds: null,
             ngramSpeculative: true,
             specDraftLen: 8,
+            specJudgeMargin: tuning.specJudgeMargin,
+            oneShotDraftPrefill: true,
+            moeTopKThreshold: tuning.moeTopKThreshold,
+            moeMinTopK: tuning.moeMinTopK,
           },
         };
       }
 
+      const firstPrefixIds = items[0].chatPrefixIds!;
+      const firstHint = items[0].targetLangHint;
+      let allSamePrefix = true;
+      let allSameHint = true;
       let totalSourceLen = 0;
-      for (let i = 0; i < items.length; i++) totalSourceLen += items[i].sourceIds.length;
-      const unionSourceIds = new Int32Array(totalSourceLen);
+      for (let i = 0; i < items.length; i++) {
+        totalSourceLen += items[i].sourceIds.length;
+        if (allSamePrefix && !int32ArraysEqual(items[i].chatPrefixIds, firstPrefixIds)) allSamePrefix = false;
+        if (allSameHint && items[i].targetLangHint !== firstHint) allSameHint = false;
+      }
+
+      const useSharedMeta = allSamePrefix && allSameHint;
+      const unionSourceIds = useSharedMeta ? new Int32Array(totalSourceLen) : null;
       let unionOff = 0;
       const rawItems: TranslateBatchBackendItem[] = new Array(items.length);
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
-        unionSourceIds.set(item.sourceIds, unionOff);
-        unionOff += item.sourceIds.length;
+        if (unionSourceIds) {
+          unionSourceIds.set(item.sourceIds, unionOff);
+          unionOff += item.sourceIds.length;
+        }
         rawItems[i] = {
+          ...(useSharedMeta ? {} : {
+            prefixIds: item.chatPrefixIds!,
+            shortlistIds: item.targetLangHint ? this.tokenizer.buildShortlist(item.targetLangHint, item.sourceIds) : null,
+          }),
           suffixIds: item.preEncodedSuffixIds!,
           draftIds: null,
           maxNewTokens: Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(128, item.sourceIds.length * 4 + 64))),
@@ -767,59 +888,59 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const order = Array.from({ length: items.length }, (_, idx) => idx);
       order.sort((a, b) => rawItems[a].suffixIds.length - rawItems[b].suffixIds.length);
       const sortedItems = order.map(idx => rawItems[idx]);
-      const shortlistIds = wave.targetLangHint
-        ? this.tokenizer.buildShortlist(wave.targetLangHint, unionSourceIds)
+      const batchShortlist = useSharedMeta && firstHint
+        ? this.tokenizer.buildShortlist(firstHint, unionSourceIds!)
         : null;
+      const enableSpec = items.length < specCutoff;
       return {
         items,
         order,
-        sharedPrefixIds,
-        shortlistIds,
         repetitionPenalty: repPenalty,
         batchRequest: {
-          sharedPrefixIds,
+          ...(useSharedMeta ? { sharedPrefixIds: firstPrefixIds } : {}),
           items: sortedItems,
-          shortlistIds,
+          shortlistIds: batchShortlist,
           eosTokenId: this.tokenizer.eosTokenId,
           stopTokenIds: this.tokenizer.stopTokenIds,
           repetitionPenalty: repPenalty,
-          ngramSpeculative: true,
-          specDraftLen: 8,
+          ngramSpeculative: enableSpec,
+          specDraftLen: enableSpec ? 8 : 0,
+          specJudgeMargin: tuning.specJudgeMargin,
+          oneShotDraftPrefill: enableSpec,
+          moeTopKThreshold: tuning.moeTopKThreshold,
+          moeMinTopK: tuning.moeMinTopK,
         },
       };
     }
 
     const repPenalty = defaultRepPenalty;
-    const promptOpts = (glossary || context) ? { glossary, context } : undefined;
-    const firstPrompt = this.tokenizer.encodeTranslationPrompt(
-      fromLang,
-      toLang,
-      items[0].content,
-      items[0].sourceIds,
-      promptOpts
-    );
-    const sharedPrefixIds = firstPrompt.prefixIds;
-    const draftTexts = await this.resolveDraftTexts(
-      fromLang,
-      toLang,
-      items.map(s => s.content)
-    );
+    const allowDraft = items.length < specCutoff;
+    const draftTexts = allowDraft
+      ? await this.resolveWaveDraftTexts(items)
+      : new Array<string | undefined>(items.length);
 
     if (items.length === 1) {
       const item = items[0];
-      const shortlistIds = this.tokenizer.buildShortlist(toLang, item.sourceIds);
+      const promptOpts = (item.glossary || item.context) ? { glossary: item.glossary, context: item.context } : undefined;
+      const prompt = this.tokenizer.encodeTranslationPrompt(
+        item.fromLang,
+        item.toLang,
+        item.content,
+        item.sourceIds,
+        promptOpts
+      );
+      const shortlistIds = this.tokenizer.buildShortlist(item.toLang, item.sourceIds);
       const draftText = draftTexts[0];
       const draftIds = draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
+      const hasDraft = Boolean(draftIds && draftIds.length > 0);
       const maxNewTokens = Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(64, item.sourceIds.length * 4 + 64)));
       return {
         items,
         order: [0],
-        sharedPrefixIds,
-        shortlistIds,
         repetitionPenalty: repPenalty,
         singleRequest: {
-          prefixIds: sharedPrefixIds,
-          suffixIds: firstPrompt.suffixIds,
+          prefixIds: prompt.prefixIds,
+          suffixIds: prompt.suffixIds,
           shortlistIds,
           penalizedIds: null,
           eosTokenId: this.tokenizer.eosTokenId,
@@ -828,30 +949,62 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           repetitionPenalty: repPenalty,
           draftIds,
           ngramSpeculative: true,
-          specDraftLen: 8,
+          specDraftLen: hasDraft ? 32 : 8,
+          specJudgeMargin: tuning.specJudgeMargin,
+          oneShotDraftPrefill: true,
+          moeTopKThreshold: tuning.moeTopKThreshold,
+          moeMinTopK: tuning.moeMinTopK,
         },
       };
     }
 
+    const encodedPrompts = new Array<ReturnType<HyMt3Tokenizer['encodeTranslationPrompt']>>(items.length);
     let totalSourceLen = 0;
+    let allSamePrefix = true;
+    let allSameTargetLang = true;
     for (let i = 0; i < items.length; i++) {
-      totalSourceLen += items[i].sourceIds.length;
+      const item = items[i];
+      totalSourceLen += item.sourceIds.length;
+      const promptOpts = (item.glossary || item.context) ? { glossary: item.glossary, context: item.context } : undefined;
+      const prompt = this.tokenizer.encodeTranslationPrompt(
+        item.fromLang,
+        item.toLang,
+        item.content,
+        item.sourceIds,
+        promptOpts
+      );
+      encodedPrompts[i] = prompt;
+      if (i > 0) {
+        if (allSamePrefix && !int32ArraysEqual(prompt.prefixIds, encodedPrompts[0].prefixIds)) {
+          allSamePrefix = false;
+        }
+        if (allSameTargetLang && item.toLang !== items[0].toLang) {
+          allSameTargetLang = false;
+        }
+      }
     }
-    const unionSourceIds = new Int32Array(totalSourceLen);
+
+    const useSharedMeta = allSamePrefix && allSameTargetLang;
+    const unionSourceIds = useSharedMeta ? new Int32Array(totalSourceLen) : null;
     let unionOff = 0;
+    let hasAnyDraft = false;
     const rawItems: TranslateBatchBackendItem[] = new Array(items.length);
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      unionSourceIds.set(item.sourceIds, unionOff);
-      unionOff += item.sourceIds.length;
-      const prompt =
-        i === 0
-          ? firstPrompt
-          : this.tokenizer.encodeTranslationPrompt(fromLang, toLang, item.content, item.sourceIds, promptOpts);
+      const prompt = encodedPrompts[i];
+      if (unionSourceIds) {
+        unionSourceIds.set(item.sourceIds, unionOff);
+        unionOff += item.sourceIds.length;
+      }
       const draftText = draftTexts[i];
-      const draftIds = draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
+      const draftIds = allowDraft && draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
+      if (draftIds && draftIds.length > 0) hasAnyDraft = true;
       const maxNewTokens = Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(64, item.sourceIds.length * 4 + 64)));
       rawItems[i] = {
+        ...(useSharedMeta ? {} : {
+          prefixIds: prompt.prefixIds,
+          shortlistIds: this.tokenizer.buildShortlist(item.toLang, item.sourceIds),
+        }),
         suffixIds: prompt.suffixIds,
         draftIds,
         maxNewTokens,
@@ -861,23 +1014,31 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     const order = Array.from({ length: items.length }, (_, idx) => idx);
     order.sort((a, b) => rawItems[a].suffixIds.length - rawItems[b].suffixIds.length);
     const sortedItems = order.map(idx => rawItems[idx]);
-    const shortlistIds = this.tokenizer.buildShortlist(toLang, unionSourceIds);
+    const batchShortlist = useSharedMeta
+      ? this.tokenizer.buildShortlist(items[0].toLang, unionSourceIds!)
+      : null;
+
+    const specDraftLen = !allowDraft ? 0 : (items.length <= 4 && hasAnyDraft ? 32 : 8);
+    const oneShotDraftPrefill = allowDraft;
+    const ngramSpeculative = allowDraft;
 
     return {
       items,
       order,
-      sharedPrefixIds,
-      shortlistIds,
       repetitionPenalty: repPenalty,
       batchRequest: {
-        sharedPrefixIds,
+        ...(useSharedMeta ? { sharedPrefixIds: encodedPrompts[0].prefixIds } : {}),
         items: sortedItems,
-        shortlistIds,
+        shortlistIds: batchShortlist,
         eosTokenId: this.tokenizer.eosTokenId,
         stopTokenIds: this.tokenizer.stopTokenIds,
         repetitionPenalty: repPenalty,
-        ngramSpeculative: true,
-        specDraftLen: 8,
+        ngramSpeculative,
+        specDraftLen,
+        specJudgeMargin: tuning.specJudgeMargin,
+        oneShotDraftPrefill,
+        moeTopKThreshold: tuning.moeTopKThreshold,
+        moeMinTopK: tuning.moeMinTopK,
       },
     };
   }
@@ -1013,16 +1174,16 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       return Promise.reject(new Error('Hy-MT3 engine is closing'));
     }
     this.lastActiveAt = Date.now();
-    const extraKey = buildPromptOptionsKey(options.glossary, options.context);
-    const key = extraKey ? `${fromLang}\0${toLang}\0${extraKey}` : `${fromLang}\0${toLang}`;
+    const key = 'translate';
+    const hasExtras = Boolean(
+      (options.glossary && normalizeGlossaryPairs(options.glossary).length > 0) ||
+      (typeof options.context === 'string' && options.context.trim().length > 0)
+    );
     return new Promise<string>((resolve, reject) => {
       let group = this.pendingGroups.get(key);
       if (!group) {
         group = {
           kind: 'translate',
-          fromLang,
-          toLang,
-          ...(extraKey ? { glossary: options.glossary, context: options.context } : {}),
           items: [],
         };
         this.pendingGroups.set(key, group);
@@ -1030,6 +1191,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       }
       group.items.push({
         ...segment,
+        fromLang,
+        toLang,
+        ...(hasExtras ? { glossary: options.glossary, context: options.context } : {}),
         ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
         resolve,
         reject,
@@ -1048,17 +1212,12 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     this.lastActiveAt = Date.now();
     const encoded = this.tokenizer.encodeChatPrompt(messages);
     const repKey = options.repetitionPenalty ?? '';
-    const langKey = options.targetLangHint ?? '';
-    const key = `chat\0${encoded.prefixKey}\0${langKey}\0${repKey}`;
+    const key = `chat\0${repKey}`;
     return new Promise<HyMt3ChatResult>((resolve, reject) => {
       let group = this.pendingGroups.get(key);
       if (!group) {
         group = {
           kind: 'chat',
-          fromLang: 'auto',
-          toLang: langKey || 'auto',
-          chatPrefixIds: encoded.prefixIds,
-          targetLangHint: options.targetLangHint,
           items: [],
         };
         this.pendingGroups.set(key, group);
@@ -1068,6 +1227,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         before: '',
         content: '',
         after: '',
+        fromLang: 'auto',
+        toLang: options.targetLangHint || 'auto',
+        chatPrefixIds: encoded.prefixIds,
+        targetLangHint: options.targetLangHint,
         sourceIds: encoded.userIds,
         preEncodedSuffixIds: encoded.suffixIds,
         maxTokens: options.maxTokens,
@@ -1235,6 +1398,7 @@ async function tryCpuSession(
   cpuThreads: number,
   memLimitMb: number,
   useLutGemm: boolean,
+  tuning: NativeLlmEnvDefaults,
   forceCustomOps?: boolean
 ): Promise<LlmBackendSession> {
   if (forceCustomOps !== false && prepared.customOps && hasNativeLlm()) {
@@ -1246,26 +1410,12 @@ async function tryCpuSession(
       intraOpThreads: cpuThreads,
       interOpThreads: 1,
       useLutGemm,
-      prefixCacheCapacity: 16,
+      prefixCacheCapacity: tuning.prefixCacheCapacity,
       memLimitMb,
+      moeTopKThreshold: tuning.moeTopKThreshold,
+      moeMinTopK: tuning.moeMinTopK,
     });
     if (native) {
-      const nativeWithBatch = native as typeof native & {
-        translateBatch?: (req: {
-          sharedPrefixIds?: Int32Array | BigInt64Array;
-          items: Array<{
-            suffixIds: Int32Array | BigInt64Array;
-            draftIds?: Int32Array | BigInt64Array | null;
-            maxNewTokens?: number;
-          }>;
-          shortlistIds?: Int32Array | null;
-          eosTokenId: number;
-          stopTokenIds?: Int32Array | number[];
-          repetitionPenalty?: number;
-          ngramSpeculative?: boolean;
-          specDraftLen?: number;
-        }) => Promise<{ tokens: Int32Array[] }>;
-      };
       return {
         provider: 'cpu',
         runtime: 'native-llm',
@@ -1278,18 +1428,23 @@ async function tryCpuSession(
             eosTokenId: req.eosTokenId,
             stopTokenIds: req.stopTokenIds,
             maxNewTokens: req.maxNewTokens,
+            repetitionPenalty: req.repetitionPenalty,
             draftIds: req.draftIds,
             ngramSpeculative: req.ngramSpeculative,
             specDraftLen: req.specDraftLen,
+            specJudgeMargin: req.specJudgeMargin,
+            oneShotDraftPrefill: req.oneShotDraftPrefill,
           });
           return res.tokens;
         },
         async translateBatch(req) {
-          if (nativeWithBatch.translateBatch) {
-            const res = await nativeWithBatch.translateBatch({
+          if (native.translateBatch) {
+            const res = await native.translateBatch({
               sharedPrefixIds: req.sharedPrefixIds,
               items: req.items.map(it => ({
+                ...(it.prefixIds ? { prefixIds: it.prefixIds } : {}),
                 suffixIds: it.suffixIds,
+                ...(it.shortlistIds !== undefined ? { shortlistIds: it.shortlistIds } : {}),
                 draftIds: it.draftIds,
                 maxNewTokens: it.maxNewTokens,
               })),
@@ -1299,22 +1454,29 @@ async function tryCpuSession(
               repetitionPenalty: req.repetitionPenalty,
               ngramSpeculative: req.ngramSpeculative,
               specDraftLen: req.specDraftLen,
+              specJudgeMargin: req.specJudgeMargin,
+              oneShotDraftPrefill: req.oneShotDraftPrefill,
+              moeTopKThreshold: req.moeTopKThreshold,
+              moeMinTopK: req.moeMinTopK,
             });
             return res.tokens;
           }
           const out: Int32Array[] = [];
           for (const item of req.items) {
             const res = await native.translate({
-              prefixIds: req.sharedPrefixIds,
+              prefixIds: item.prefixIds ?? req.sharedPrefixIds,
               suffixIds: item.suffixIds,
-              shortlistIds: req.shortlistIds,
+              shortlistIds: item.shortlistIds !== undefined ? item.shortlistIds : req.shortlistIds,
               penalizedIds: null,
               eosTokenId: req.eosTokenId,
               stopTokenIds: req.stopTokenIds,
               maxNewTokens: item.maxNewTokens,
+              repetitionPenalty: req.repetitionPenalty,
               draftIds: item.draftIds,
               ngramSpeculative: req.ngramSpeculative,
               specDraftLen: req.specDraftLen,
+              specJudgeMargin: req.specJudgeMargin,
+              oneShotDraftPrefill: req.oneShotDraftPrefill,
             });
             out.push(res.tokens);
           }
@@ -1340,12 +1502,13 @@ async function selectBackendSession(
   cpuThreads: number,
   memLimitMb: number,
   useLutGemm: boolean,
+  tuning: NativeLlmEnvDefaults,
   forceCustomOps?: boolean
 ): Promise<LlmBackendSession> {
   const effectiveDevice: HyMt3DeviceMode = process.env.MT_CPU_ONLY === 'true' ? 'cpu' : deviceMode;
 
   if (effectiveDevice === 'cpu') {
-    return tryCpuSession(prepared, cpuThreads, memLimitMb, useLutGemm, forceCustomOps);
+    return tryCpuSession(prepared, cpuThreads, memLimitMb, useLutGemm, tuning, forceCustomOps);
   }
 
   if (effectiveDevice === 'cuda') {
@@ -1423,7 +1586,7 @@ async function selectBackendSession(
     }
   }
 
-  return tryCpuSession(prepared, cpuThreads, memLimitMb, useLutGemm, forceCustomOps);
+  return tryCpuSession(prepared, cpuThreads, memLimitMb, useLutGemm, tuning, forceCustomOps);
 }
 
 export async function createHyMt3Engine(
@@ -1442,6 +1605,19 @@ export async function createHyMt3Engine(
   const cpuThreads = options.intraOpThreads ?? defaultIntraOpThreads();
   const memLimitMb = options.memLimitMb ?? 0;
   const deviceMode: HyMt3DeviceMode = options.device ?? 'auto';
+  const envDefaults = resolveNativeLlmEnvDefaults();
+  const tuningOverrides: Partial<NativeLlmEnvDefaults> = {
+    ...(options.prefixCacheCapacity !== undefined ? { prefixCacheCapacity: options.prefixCacheCapacity } : {}),
+    ...(options.specJudgeMargin !== undefined ? { specJudgeMargin: options.specJudgeMargin } : {}),
+    ...(options.moeTopKThreshold !== undefined ? { moeTopKThreshold: options.moeTopKThreshold } : {}),
+    ...(options.moeMinTopK !== undefined ? { moeMinTopK: options.moeMinTopK } : {}),
+  };
+  const resolvedTuning: NativeLlmEnvDefaults = {
+    prefixCacheCapacity: tuningOverrides.prefixCacheCapacity ?? envDefaults.prefixCacheCapacity,
+    specJudgeMargin: tuningOverrides.specJudgeMargin ?? envDefaults.specJudgeMargin,
+    moeTopKThreshold: tuningOverrides.moeTopKThreshold ?? envDefaults.moeTopKThreshold,
+    moeMinTopK: tuningOverrides.moeMinTopK ?? envDefaults.moeMinTopK,
+  };
 
   const session = await selectBackendSession(
     prepared,
@@ -1449,6 +1625,7 @@ export async function createHyMt3Engine(
     cpuThreads,
     memLimitMb,
     options.useLutGemm ?? false,
+    resolvedTuning,
     options.customOps
   );
 
@@ -1476,7 +1653,8 @@ export async function createHyMt3Engine(
     session,
     runtimeInfo,
     options.draftProvider,
-    options.draftBatchProvider
+    options.draftBatchProvider,
+    Object.keys(tuningOverrides).length > 0 ? tuningOverrides : undefined
   );
 }
 

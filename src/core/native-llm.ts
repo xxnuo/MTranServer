@@ -12,6 +12,8 @@ export type LlmInitOptions = {
   prefixCacheCapacity?: number;
   memLimitMb?: number;
   provider?: 'cpu' | 'webgpu' | 'cuda' | 'dml' | 'coreml';
+  moeTopKThreshold?: number;
+  moeMinTopK?: number;
 };
 
 export type LlmTranslateRequest = {
@@ -26,10 +28,14 @@ export type LlmTranslateRequest = {
   draftIds?: Int32Array | BigInt64Array | number[] | null;
   ngramSpeculative?: boolean;
   specDraftLen?: number;
+  specJudgeMargin?: number;
+  oneShotDraftPrefill?: boolean;
 };
 
 export type LlmBatchTranslateItem = {
+  prefixIds?: Int32Array | BigInt64Array | number[];
   suffixIds: Int32Array | BigInt64Array | number[];
+  shortlistIds?: Int32Array | null;
   draftIds?: Int32Array | BigInt64Array | number[] | null;
   maxNewTokens?: number;
 };
@@ -43,6 +49,10 @@ export type LlmBatchTranslateRequest = {
   repetitionPenalty?: number;
   ngramSpeculative?: boolean;
   specDraftLen?: number;
+  specJudgeMargin?: number;
+  oneShotDraftPrefill?: boolean;
+  moeTopKThreshold?: number;
+  moeMinTopK?: number;
 };
 
 export type LlmBatchTranslateStats = {
@@ -90,6 +100,37 @@ export function getNativeLlmBackend() {
   return loadNativeBinding()?.llmBackend;
 }
 
+export type NativeLlmEnvDefaults = {
+  prefixCacheCapacity: number;
+  specJudgeMargin: number;
+  moeTopKThreshold: number;
+  moeMinTopK: number;
+};
+
+function parseNonNegIntEnv(raw: string | undefined, fallback: number, minVal = 0): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= minVal ? n : fallback;
+}
+
+function parseFloatEnv(raw: string | undefined, fallback: number, minExclusive: boolean, minVal: number, maxVal = Infinity): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  if (minExclusive ? n <= minVal : n < minVal) return fallback;
+  return Math.min(maxVal, n);
+}
+
+/** Read Hy-MT3 performance tuning env vars with safe lossless defaults. */
+export function resolveNativeLlmEnvDefaults(): NativeLlmEnvDefaults {
+  return {
+    prefixCacheCapacity: parseNonNegIntEnv(process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY, 128, 0),
+    specJudgeMargin: parseFloatEnv(process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN, 0.0, false, 0.0),
+    moeTopKThreshold: parseFloatEnv(process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD, 1.0, true, 0.0, 1.0),
+    moeMinTopK: parseNonNegIntEnv(process.env.MTRAN_LLM_MOE_MIN_TOPK, 2, 1),
+  };
+}
+
 export async function createNativeLlmSession(
   model: string,
   options: LlmInitOptions = {},
@@ -100,7 +141,14 @@ export async function createNativeLlmSession(
   if (!binding || binding.llmVersion !== 1 || !binding.llmInit || !binding.llmTranslate || !binding.llmClose) return;
   try {
     const library = resolveOrtLibraryPath();
-    const resolvedOptions: LlmInitOptions = { ...options, useLutGemm: options.useLutGemm ?? false };
+    const envDefaults = resolveNativeLlmEnvDefaults();
+    const resolvedOptions: LlmInitOptions = {
+      ...options,
+      useLutGemm: options.useLutGemm ?? false,
+      prefixCacheCapacity: options.prefixCacheCapacity ?? envDefaults.prefixCacheCapacity,
+      moeTopKThreshold: options.moeTopKThreshold ?? envDefaults.moeTopKThreshold,
+      moeMinTopK: options.moeMinTopK ?? envDefaults.moeMinTopK,
+    };
     const handle = await binding.llmInit(model, library, resolvedOptions);
     let closed: Promise<void> | undefined;
     return {
@@ -108,7 +156,10 @@ export async function createNativeLlmSession(
       translate: async (request: LlmTranslateRequest) => {
         if (closed) throw new Error('LLM session is closing');
         try {
-          return await binding.llmTranslate!(handle, request);
+          const req: LlmTranslateRequest = request.specJudgeMargin === undefined && envDefaults.specJudgeMargin > 0
+            ? { ...request, specJudgeMargin: envDefaults.specJudgeMargin }
+            : request;
+          return await binding.llmTranslate!(handle, req);
         } catch (error) {
           throw new NativeRunError(String(error));
         }
@@ -118,7 +169,13 @@ export async function createNativeLlmSession(
             translateBatch: async (request: LlmBatchTranslateRequest) => {
               if (closed) throw new Error('LLM session is closing');
               try {
-                return await binding.llmTranslateBatch!(handle, request);
+                const req: LlmBatchTranslateRequest = {
+                  ...request,
+                  specJudgeMargin: request.specJudgeMargin ?? envDefaults.specJudgeMargin,
+                  moeTopKThreshold: request.moeTopKThreshold ?? envDefaults.moeTopKThreshold,
+                  moeMinTopK: request.moeMinTopK ?? envDefaults.moeMinTopK,
+                };
+                return await binding.llmTranslateBatch!(handle, req);
               } catch (error) {
                 throw new NativeRunError(String(error));
               }

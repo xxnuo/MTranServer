@@ -8,9 +8,11 @@ import {
   HY_MT3_LANGUAGE_CODES,
   getHyMt3LanguagePairs,
   getHyMt3SupportedLanguages,
+  getSharedHyMt3Engine,
   isHyMt3LanguageSupported,
   setHyMt3AdapterForTests,
   type HyMt3Adapter,
+  type HyMt3SharedEngineOptions,
 } from '../src/hy-mt3-bridge.js';
 import { runDownloadCommand } from '../src/server/download.js';
 import { runLanguagesCommand } from '../src/server/languages.js';
@@ -809,3 +811,48 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
     }
   `);
 }, 15000);
+
+test('HyMt3SharedEngineOptions forwards Wave 2.1 tuning fields through hy-mt3-bridge', async () => {
+  const seenOpts: HyMt3SharedEngineOptions[] = [];
+  const adapter: HyMt3Adapter = {
+    async prepareHyMt3Model(opts) {
+      return { identity: `mock:${opts.spec}` };
+    },
+    async getSharedHyMt3Engine(opts = {}) {
+      seenOpts.push(opts);
+      return {
+        identity: `mock:${opts.spec ?? '1.8b'}`,
+        variant: '1.8b',
+        provider: 'cpu',
+        runtime: 'native-llm',
+        async translateAsync(from, to, text) {
+          return `[${from}->${to}:${text}]`;
+        },
+        async translateBatchAsync(from, to, texts) {
+          return texts.map(t => `[${from}->${to}:${t}]`);
+        },
+        async destroy() {},
+      };
+    },
+    async cleanupSharedHyMt3Engine() {},
+    getSharedHyMt3RuntimeInfo() {
+      return null;
+    },
+  };
+
+  setHyMt3AdapterForTests(adapter);
+  const eng = await getSharedHyMt3Engine({
+    spec: '30b-a3b',
+    device: 'cpu',
+    prefixCacheCapacity: 128,
+    specJudgeMargin: 0.15,
+    moeTopKThreshold: 0.9,
+    moeMinTopK: 2,
+  });
+  expect(seenOpts).toHaveLength(1);
+  expect(seenOpts[0].prefixCacheCapacity).toBe(128);
+  expect(seenOpts[0].specJudgeMargin).toBe(0.15);
+  expect(seenOpts[0].moeTopKThreshold).toBe(0.9);
+  expect(seenOpts[0].moeMinTopK).toBe(2);
+  expect(await eng.translateAsync('en', 'zh-Hans', 'hello')).toBe('[en->zh-Hans:hello]');
+});

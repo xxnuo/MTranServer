@@ -6,7 +6,7 @@ import path from 'node:path';
 import protobuf from 'protobufjs';
 import schema from '../src/converter/schema.json';
 import { buildNative } from '../scripts/build-native';
-import { createNativeLlmSession, hasNativeLlm } from '../src/core/native-llm';
+import { createNativeLlmSession, hasNativeLlm, resolveNativeLlmEnvDefaults } from '../src/core/native-llm';
 
 const root = path.resolve(import.meta.dir, '..');
 const supported = ['linux', 'darwin', 'win32'].includes(process.platform) && ['x64', 'arm64'].includes(process.arch);
@@ -1015,8 +1015,143 @@ test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft r
   const addon = require(path.join(root, 'dist', `onnx-async-${process.platform}-${process.arch}.node`));
   const libName = process.platform === 'win32' ? 'onnxruntime.dll' : process.platform === 'darwin' ? 'libonnxruntime.1.dylib' : 'libonnxruntime.so.1';
   const libPath = path.resolve(path.dirname(require.resolve('onnxruntime-node')), '../bin/napi-v6', process.platform, process.arch, libName);
-  const h = await addon.llmInit(directDenseModel, libPath);
+  const h = await addon.llmInit(directDenseModel, libPath, {
+    prefixCacheCapacity: 128,
+    moeTopKThreshold: 0.9,
+    moeMinTopK: 2,
+  });
   await assert.rejects(addon.llmTranslateBatch(h, { items: [], eosTokenId: 2 }));
+  await assert.rejects(
+    addon.llmTranslate(h, { suffixIds: Int32Array.of(5), eosTokenId: 2, specJudgeMargin: -0.1 }),
+    /specJudgeMargin/i,
+  );
+  await assert.rejects(
+    addon.llmTranslateBatch(h, {
+      items: [{ suffixIds: Int32Array.of(5) }],
+      eosTokenId: 2,
+      moeTopKThreshold: 0,
+    }),
+    /moeTopKThreshold/i,
+  );
+  await assert.rejects(
+    addon.llmTranslateBatch(h, {
+      items: [{ suffixIds: Int32Array.of(5) }],
+      eosTokenId: 2,
+      moeMinTopK: -1,
+    }),
+    /moeMinTopK/i,
+  );
+
+  // Per-item prefixIds & shortlistIds + specJudgeMargin / oneShotDraftPrefill / specDraftLen=0 vs 32
+  const crossSess = await createNativeLlmSession(directDenseModel, {
+    provider: 'cpu',
+    intraOpThreads: 2,
+    prefixCacheCapacity: 128,
+    moeTopKThreshold: 1.0,
+    moeMinTopK: 2,
+  });
+  assert(crossSess);
+  try {
+    const crossBatch = await crossSess.translateBatch({
+      items: [
+        {
+          prefixIds: Int32Array.of(3),
+          suffixIds: Int32Array.of(5),
+          shortlistIds: Int32Array.of(2, 10, 11, 12, 13, 14, 15),
+          draftIds: Int32Array.of(10, 11, 12, 13, 14, 15),
+          maxNewTokens: 16,
+        },
+        {
+          prefixIds: Int32Array.of(3),
+          suffixIds: Int32Array.of(24),
+          shortlistIds: Int32Array.of(2, 25, 26),
+          maxNewTokens: 16,
+        },
+      ],
+      eosTokenId: 2,
+      ngramSpeculative: false,
+      specDraftLen: 32,
+      oneShotDraftPrefill: true,
+      specJudgeMargin: 0,
+      moeTopKThreshold: 1.0,
+      moeMinTopK: 2,
+    });
+    assert.deepEqual(Array.from(crossBatch.tokens[0]), [10, 11, 12, 13, 14, 15]);
+    assert.deepEqual(Array.from(crossBatch.tokens[1]), [25, 26]);
+    assert(crossBatch.stats.acceptedDraftTokens >= 1);
+
+    const noSpecBatch = await crossSess.translateBatch({
+      items: [
+        {
+          prefixIds: Int32Array.of(3),
+          suffixIds: Int32Array.of(5),
+          draftIds: Int32Array.of(10, 11, 12, 13, 14, 15),
+          maxNewTokens: 16,
+        },
+      ],
+      eosTokenId: 2,
+      ngramSpeculative: false,
+      specDraftLen: 0,
+      oneShotDraftPrefill: false,
+    });
+    assert.deepEqual(Array.from(noSpecBatch.tokens[0]), [10, 11, 12, 13, 14, 15]);
+    assert.equal(noSpecBatch.stats.acceptedDraftTokens, 0);
+  } finally {
+    await crossSess.close();
+  }
+
   await addon.llmClose(h);
   await assert.rejects(addon.llmTranslateBatch(h, { items: [{ suffixIds: Int32Array.of(5) }], eosTokenId: 2 }), /closing|closed/);
+});
+
+test('resolveNativeLlmEnvDefaults parses and defaults Wave 2.1 tuning env vars safely', () => {
+  const saved = {
+    cap: process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY,
+    margin: process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN,
+    thr: process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD,
+    minK: process.env.MTRAN_LLM_MOE_MIN_TOPK,
+  };
+  try {
+    delete process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY;
+    delete process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN;
+    delete process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD;
+    delete process.env.MTRAN_LLM_MOE_MIN_TOPK;
+    assert.deepEqual(resolveNativeLlmEnvDefaults(), {
+      prefixCacheCapacity: 128,
+      specJudgeMargin: 0,
+      moeTopKThreshold: 1.0,
+      moeMinTopK: 2,
+    });
+
+    process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY = '64';
+    process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = '0.25';
+    process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = '0.85';
+    process.env.MTRAN_LLM_MOE_MIN_TOPK = '3';
+    assert.deepEqual(resolveNativeLlmEnvDefaults(), {
+      prefixCacheCapacity: 64,
+      specJudgeMargin: 0.25,
+      moeTopKThreshold: 0.85,
+      moeMinTopK: 3,
+    });
+
+    process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY = '-5';
+    process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = '-1';
+    process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = '0';
+    process.env.MTRAN_LLM_MOE_MIN_TOPK = '0';
+    assert.deepEqual(resolveNativeLlmEnvDefaults(), {
+      prefixCacheCapacity: 128,
+      specJudgeMargin: 0,
+      moeTopKThreshold: 1.0,
+      moeMinTopK: 2,
+    });
+  } finally {
+    if (saved.cap === undefined) delete process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY;
+    else process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY = saved.cap;
+    if (saved.margin === undefined) delete process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN;
+    else process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = saved.margin;
+    if (saved.thr === undefined) delete process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD;
+    else process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = saved.thr;
+    if (saved.minK === undefined) delete process.env.MTRAN_LLM_MOE_MIN_TOPK;
+    else process.env.MTRAN_LLM_MOE_MIN_TOPK = saved.minK;
+  }
 });

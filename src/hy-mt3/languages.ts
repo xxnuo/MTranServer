@@ -342,8 +342,12 @@ function matchesRanges(cp: number, ranges: readonly UnicodeRange[]): boolean {
   return false;
 }
 
+function isAsciiLetter(cp: number): boolean {
+  return (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+}
+
 function isCommonPunctOrSymbol(cp: number): boolean {
-  if (cp <= 0x7f) return true;
+  if (cp <= 0x7f) return !isAsciiLetter(cp);
   if (cp >= 0x2000 && cp <= 0x206f) return true; // General Punctuation
   if (cp >= 0x20a0 && cp <= 0x20cf) return true; // Currency Symbols
   if (cp >= 0x00a0 && cp <= 0x00bf) return true; // Latin-1 punctuation/symbols
@@ -355,6 +359,8 @@ export interface VocabShortlistIndex {
   readonly baseIds: Int32Array;
   readonly scriptTokens: Map<HyMt3ScriptFamily, Int32Array>;
   readonly wordCount: number;
+  readonly sourceVariantTokens?: Map<number, Int32Array>;
+  readonly targetBitsetCache?: Map<string, { words: Uint32Array; count: number }>;
 }
 
 export function buildVocabShortlistIndex(
@@ -372,6 +378,7 @@ export function buildVocabShortlistIndex(
   const scriptBuckets = new Map<HyMt3ScriptFamily, number[]>();
   const scriptFamilies = Object.keys(SCRIPT_RANGES) as Array<Exclude<HyMt3ScriptFamily, 'other'>>;
   for (const s of scriptFamilies) scriptBuckets.set(s, []);
+  const asciiVariantGroups = new Map<string, number[]>();
 
   for (let id = 0; id < vocabSize; id++) {
     const isSpecial = tokenTypes !== undefined && tokenTypes[id] === 3;
@@ -386,12 +393,17 @@ export function buildVocabShortlistIndex(
       continue;
     }
 
-    let allCommon = true;
+    let asciiLetters = 0;
+    let nonCommonCount = 0;
     const matchedScripts = new Set<HyMt3ScriptFamily>();
     for (const ch of text) {
       const cp = ch.codePointAt(0)!;
+      if (isAsciiLetter(cp)) {
+        asciiLetters++;
+        continue;
+      }
       if (isCommonPunctOrSymbol(cp)) continue;
-      allCommon = false;
+      nonCommonCount++;
       for (const s of scriptFamilies) {
         if (matchesRanges(cp, SCRIPT_RANGES[s])) {
           matchedScripts.add(s);
@@ -399,8 +411,24 @@ export function buildVocabShortlistIndex(
       }
     }
 
-    if (allCommon) {
-      baseList.push(id);
+    if (nonCommonCount === 0) {
+      if (asciiLetters === 0) {
+        baseList.push(id);
+      } else if (asciiLetters === 1 && text.trim().length === 1) {
+        // Keep single ASCII letters in base set as safe fallback while excluding 62k+ multi-char English/Latin words
+        baseList.push(id);
+      } else {
+        scriptBuckets.get('latn')!.push(id);
+        const norm = text.trim().toLowerCase();
+        if (norm.length >= 2) {
+          let grp = asciiVariantGroups.get(norm);
+          if (!grp) {
+            grp = [];
+            asciiVariantGroups.set(norm, grp);
+          }
+          grp.push(id);
+        }
+      }
     } else {
       for (const s of matchedScripts) {
         scriptBuckets.get(s)!.push(id);
@@ -413,29 +441,34 @@ export function buildVocabShortlistIndex(
     scriptTokens.set(s, Int32Array.from(arr));
   }
 
+  const sourceVariantTokens = new Map<number, Int32Array>();
+  for (const grp of asciiVariantGroups.values()) {
+    if (grp.length <= 1 || grp.length > 16) continue;
+    const packed = Int32Array.from(grp);
+    for (let i = 0; i < grp.length; i++) {
+      sourceVariantTokens.set(grp[i], packed);
+    }
+  }
+
   return {
     vocabSize,
     baseIds: Int32Array.from(baseList),
     scriptTokens,
     wordCount: (vocabSize + 31) >>> 5,
+    sourceVariantTokens,
+    targetBitsetCache: new Map(),
   };
 }
 
-export function buildTargetShortlist(
+function getBaseTargetBitset(
   index: VocabShortlistIndex,
-  toLang: string,
-  sourceIds?: ArrayLike<number>,
-  maxFraction = 0.6
-): Int32Array | null {
-  const entry = resolveHyMt3Language(toLang);
-  if (!entry || entry.script === 'other') {
-    return null;
-  }
+  entry: HyMt3LanguageEntry
+): { words: Uint32Array; count: number } | null {
+  const cached = index.targetBitsetCache?.get(entry.code);
+  if (cached) return cached;
 
   const scriptArr = index.scriptTokens.get(entry.script);
-  if (!scriptArr) {
-    return null;
-  }
+  if (!scriptArr) return null;
 
   const words = new Uint32Array(index.wordCount);
   let count = 0;
@@ -458,14 +491,13 @@ export function buildTargetShortlist(
       for (let i = 0; i < latnArr.length; i++) addId(latnArr[i]);
     }
   }
-  if (sourceIds) {
-    for (let i = 0; i < sourceIds.length; i++) addId(sourceIds[i]);
-  }
 
-  if (count === 0 || count > Math.floor(index.vocabSize * maxFraction)) {
-    return null;
-  }
+  const built = { words, count };
+  index.targetBitsetCache?.set(entry.code, built);
+  return built;
+}
 
+function extractSortedIds(words: Uint32Array, count: number): Int32Array {
   const out = new Int32Array(count);
   let pos = 0;
   for (let w = 0; w < words.length; w++) {
@@ -478,4 +510,91 @@ export function buildTargetShortlist(
     }
   }
   return out;
+}
+
+/**
+ * Union dynamic per-request source tokens (plus leading-space/case variants for ASCII words)
+ * into a precomputed target shortlist without bloating universal baseIds.
+ */
+export function unionSourceTokensIntoShortlist(
+  index: VocabShortlistIndex,
+  baseShortlist: Int32Array | null,
+  sourceIds?: ArrayLike<number>,
+  maxFraction = 0.6
+): Int32Array | null {
+  if (!baseShortlist) return null;
+  if (!sourceIds || sourceIds.length === 0) return baseShortlist;
+
+  const words = new Uint32Array(index.wordCount);
+  let count = 0;
+  const addId = (id: number) => {
+    if (id < 0 || id >= index.vocabSize) return;
+    const w = id >>> 5;
+    const b = 1 << (id & 31);
+    if ((words[w] & b) === 0) {
+      words[w] |= b;
+      count++;
+    }
+  };
+
+  for (let i = 0; i < baseShortlist.length; i++) addId(baseShortlist[i]);
+  for (let i = 0; i < sourceIds.length; i++) {
+    const sid = sourceIds[i];
+    addId(sid);
+    const variants = index.sourceVariantTokens?.get(sid);
+    if (variants) {
+      for (let j = 0; j < variants.length; j++) addId(variants[j]);
+    }
+  }
+
+  if (count === 0 || count > Math.floor(index.vocabSize * maxFraction)) {
+    return null;
+  }
+  return extractSortedIds(words, count);
+}
+
+export function buildTargetShortlist(
+  index: VocabShortlistIndex,
+  toLang: string,
+  sourceIds?: ArrayLike<number>,
+  maxFraction = 0.6
+): Int32Array | null {
+  const entry = resolveHyMt3Language(toLang);
+  if (!entry || entry.script === 'other') {
+    return null;
+  }
+
+  const baseTarget = getBaseTargetBitset(index, entry);
+  if (!baseTarget) {
+    return null;
+  }
+
+  const words = baseTarget.words.slice();
+  let count = baseTarget.count;
+  const addId = (id: number) => {
+    if (id < 0 || id >= index.vocabSize) return;
+    const w = id >>> 5;
+    const b = 1 << (id & 31);
+    if ((words[w] & b) === 0) {
+      words[w] |= b;
+      count++;
+    }
+  };
+
+  if (sourceIds) {
+    for (let i = 0; i < sourceIds.length; i++) {
+      const sid = sourceIds[i];
+      addId(sid);
+      const variants = index.sourceVariantTokens?.get(sid);
+      if (variants) {
+        for (let j = 0; j < variants.length; j++) addId(variants[j]);
+      }
+    }
+  }
+
+  if (count === 0 || count > Math.floor(index.vocabSize * maxFraction)) {
+    return null;
+  }
+
+  return extractSortedIds(words, count);
 }
