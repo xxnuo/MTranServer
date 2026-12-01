@@ -121,3 +121,82 @@
   1. 导出原生 **Q2/Q3 分组重排 MoE 权重**，将 `30B` 解码权重读带宽再压缩 1.5x–2x。
   2. 在 Blackwell（`sm_110` Thor / `sm_120` RTX 5060）上适配原生 **FP4 Tensor Core**。
   3. 对高置信度简单句启用 **Bergamot 免检快路径**，绕过逐 token 验证以突破单并发内存带宽上限。
+
+---
+
+## 五、Phase 5 实测成果：全硬件 20x+ 冲刺（`546fbee` → `0d96a0a..ff6f3db`）
+
+Phase 5 围绕上述演进方向完成了跨 CPU、算法/导出、CUDA、Metal+ANE 与 Vulkan 1.4 的全面突破，关键提交包括：`546fbee`（自适应 Judge 与 `specFullPassAccept` 协议契约）、`0d96a0a`（CPU）、`07af347`（算法与导出）、`a19b8ae`（CUDA）、`d7ebabf`（Metal + ANE NPU）与 `ff6f3db`（Vulkan 1.4 核显）。
+
+### 1. Phase 5 核心工程突破
+
+1. **算法、协议与原生 Q2/Q3 MoE 导出（`07af347`）**：
+   - 在 `addon.cc`、`native-llm.ts`、`engine.ts` 与 `gpu_protocol.h`（`flags & 16`）全链路打通 **熵自适应 1-Shot Bergamot Judge**（`specJudgeStrictMargin` / `specJudgeUncertainMargin` / `specFullPassAccept`，支持环境变量 `MTRAN_LLM_SPEC_*`），并将 GPU `specCutoff` 从 `8` 提升至 `16`。
+   - 引入长度分桶波次调度（`max(baseLen*2, baseLen+32)` + 等待轮次 `>= 4` 防饥饿）。
+   - 分层 CJK Shortlist（默认 `safe` 模式保持 `0.00 chrF++` 零退化与 `0% UNK`；可选 `MTRAN_LLM_CJK_SHORTLIST=tight` / cap `18000` 可将 `zh/ja/ko` shortlist 压缩至 `18,032`，但 FLORES-200 N=50 实测 `1.8B` 会因 BPE ID 分散下降 `2.9–6.3 chrF++`，故默认保持 `safe`）。
+   - 支持 **MSE Lloyd-Max Q2（`flags=3`）、Q3（`flags=3`）与非对称 FP16（`flags=7`）MoE 导出**（`MTRAN_EXPORT_MOE_BITS=2|3|4`、`MTRAN_EXPORT_MOE_ASYM=1`），导出真实 `30B-A3B Q2` 权重（`experts.mtran.bin` 7.5 GiB，总目录 8.4 GiB）。
+2. **CPU（Intel i5-14400 AVX-VNNI，`0d96a0a`）**：
+   - 在 `shortlistLmHeadQuantizedCore` 融合精确在线 `max_prob` 计算（零额外权重读取）；升级 `Q2` AVX-VNNI 微内核（`matmulQ2Block64M1Vnni` / `MultiVnni`、`packQ2Block64ToN8K16` + `matmulQ2N8K16RangeVnni`、融合 `swigluQuantizeBlock64Mod4`）；连续批 Slot 提前退场与零分配步进循环。
+   - 单线程 `Q2` 微内核（`K=2048, N=1536`）相对 `Q4_Block64` 提速 **`1.26x–2.71x`**（`M=12`: `0.575ms -> 0.212ms`），VNNI 与标量误差 `max_diff = 7.15e-06`。
+3. **NVIDIA CUDA（RTX 5060 / Thor / Orin，`a19b8ae`）**：
+   - 全卡 5 架构编译（`sm_75,sm_87,sm_89,sm_110,sm_120`），新增 `group32` `__nv_fp8_e4m3` KV Cache（`sm_89+`，可通过 `MTRAN_CUDA_FP8_KV=0` 回退 FP16 KV）、融合在线 Argmax `max_prob` 与自适应 `B<=16` 1-Shot、`K_chunk=1` 紧凑持久化解码、`M<=128` Tensor Core GEMM 占用率修复、`Q2` 分组 MoE Tensor Core / GEMV 内核，以及 Orin `/proc/meminfo` `MemAvailable` 显存检测。
+4. **Apple Silicon Metal 4 + 16 核 ANE NPU（`d7ebabf`）**：
+   - 纯 C++ 生成 `.mlpackage` 并行编译与磁盘缓存，通过 **`IOSurface` 零拷贝桥接**（`MTLBuffer` ↔ `CVPixelBuffer` ↔ `MLMultiArray` + `MLPredictionOptions.outputBackings`）将 `1.8B` Dense `M >= 48` 阶段的 FFN 卸载至 **16 核 ANE**；新增对称 Per-Head-Token INT8 KV Cache（支持 M4 32 GiB 上运行 `B=128`，`MTRAN_METAL_KV_INT8=0` 可关闭）及 `Q2` Metal MoE SIMD 解包内核。
+5. **Vulkan 1.4 通用核显（Intel UHD 730 & AMD Radeon 610M，`ff6f3db`）**：
+   - 端到端全 `float16_t` 激活与 FP16 KV Slab、加载期 `uvec4` GPU 权重重排（`repack_q4` / `repack_q2`）、按 `M=1..3`（FP16 `q4_gemv_fp16*` Split-K）与 `M>=4`（`quantize_q8_repacked` + INT8 `dotPacked4x8EXT` GEMM/LM-Head）分流、多步单 CommandBuffer GPU 自控解码循环（`step_ctrl_prep` / `step_ctrl_finish`）及 `Q2` 分组 MoE Shader；同时通过 `glslc` 与 `glslangValidator` 双编译器构建验证。
+
+### 2. Phase 5 多硬件实测汇总
+
+#### （1）NVIDIA CUDA（5 卡架构全对齐；`FP16 KV` 下三卡均 `7/7 exact=True`）
+
+| 平台 | 模型 | `B=1 no_draft` | `B=1 1shot` (`adap_fpa / d2.0`) | `B=16 1shot` | `B=64` | `B=128` (`agg / dec`) | 相对 `b01f493` `B=64` 提升 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **RTX 5060 (`sm_120`, FP8 KV)** | `1.8B` | 290.50 / 346.38 | **505.97 / 751.60** | 1579.13 / 2708.38 | 3237.79 / 5468.58 | **3770.09 / 7077.03** | **2.41x** *(vs `B=1`: **17.2x / 28.0x dec**)* |
+| **NVIDIA Thor (`sm_110`, FP8 KV)** | `1.8B` | 172.11 / 204.09 | **312.92 / 462.44** | 1094.72 / 1695.92 | 2245.43 / 3449.23 | **2632.63 / 4432.82** | **4.30x** *(vs `B=1`: **20.7x**)* |
+| **Jetson Orin (`sm_87`, FP16 KV)** | `1.8B` | 111.65 / 132.21 | **191.71 / 280.85** | 679.93 / 1061.65 | 1320.88 / 1965.89 | **1455.45 / 2265.21** | **3.42x** *(vs `B=1`: **16.6x**)* |
+| **NVIDIA Thor (`sm_110`, FP16 KV)** | `30B-A3B Q4` | 81.28 / 111.69 | **92.45 / 149.73** | 273.75 / 374.04 | 633.21 / 909.07 | **866.66 / 1417.47** | **20.1x** agg / **14.9x** dec |
+| **NVIDIA Thor (`sm_110`, FP16 KV)** | `30B-A3B Q2` | 95.39 / 130.93 | **107.19 / 175.27** | 325.49 / 467.89 | 685.43 / 1005.68 | **945.19 / 1622.45** | **21.9x** agg / **17.1x** dec *(vs `B=1` **41.1x**)* |
+| **Jetson Orin (`sm_87`, FP16 KV)** | `30B-A3B Q4` | 52.79 / 71.74 | **60.51 / 98.02** | 175.09 / 244.90 | 399.42 / 586.51 | **522.47 / 858.64** | **18.2x** agg / **13.5x** dec |
+| **Jetson Orin (`sm_87`, FP16 KV)** | `30B-A3B Q2` | 61.23 / 85.71 | **66.94 / 111.46** | 193.29 / 282.62 | 422.90 / 644.70 | **540.96 / 928.49** | **18.9x** agg / **14.6x** dec *(vs `B=1` **33.0x**)* |
+
+*(注：Thor / Orin 在 `30B-A3B` Q4 与 Q2 下通过 `UNIT full_pass_accept` `acc=14/14`、`11/11` 校验；RTX 5060 `group32` FP8 KV 为 `6/7 exact=True`，`MTRAN_CUDA_FP8_KV=0` 为 `7/7 exact=True`。)*
+
+#### （2）Apple Silicon M4（Metal 4 GPU + 16 核 ANE NPU，`7/7 exact=True`）
+
+- **IOSurface 零拷贝 ANE 混合 Prefill（`1.8B`, `MTRAN_METAL_ANE`: `0 -> 1`）**：
+  - `B=1 M=112`：`157.6 -> 89.4ms`（**1.76x**）；`B=64 M=896`：`979.2 -> 482.5ms`（**2.03x**）；`B=128 M=1792`：`1947.1 -> 979.6ms`（**1.99x**），`agg = 585.1 tok/s`。
+- **`1.8B` 端到端解码与批处理（INT8 KV + ANE=1）**：
+  - `B=1` `1shot-d2.0`：`86.1 [102.0] -> 171.7 [249.7]`（**2.0x**）；`fullPassAccept` 单 Pass 完成 `fw=1, pref=75.0ms`，**`613.2 tok/s`**。
+  - `B=16 fullPassAccept`：**`535.2 agg / 985.1 decTok/s`**；`B=64 1shot-d1.5`：**`590.5 agg / 927.4 decTok/s`**（`d2.0` `929.4 decTok/s`）。
+  - `B=128`（INT8 KV 新解锁）`sl=4096 no-draft`：**`650.1 agg / 750.2 decTok/s`**。
+- **合成 30B Q2 MoE（`synth-moe-30b-q2`）**：`B=1` `420.0 -> 658.7 decTok/s`（**1.57x**），`B=128` **`6719.3 decTok/s`**。
+
+#### （3）Vulkan 1.4 核显（AMD Radeon 610M & Intel UHD 730，`1.8B` 双平台均 `7/7 exact=True`）
+
+- **AMD Radeon 610M**：
+  - `1.8B`（15 句 `en→zh-Hans`）：`no_draft` `33.44 tok/s (fw=192, chrF++=65.68)` → `adapt15_25+full` **`42.89 tok/s (fw=59)`**；`B=32` **`77.20 agg / 152.9 decTok/s`**。
+  - `30B-A3B Q4`（`thr=1.00 / 0.90`）：`B=1` `12.17 / 13.02 decTok/s` → `B=32` **`22.56 / 38.01`** 与 **`24.32 / 41.14 tok/s`**（`chrF++ = 67.61 / 63.62`）。
+  - `30B-A3B Q2`（`thr=1.00 / 0.90`，相对 `546fbee` 基线 `B=1: 3.67`, `B=32: 7.79`）：`B=1` **`14.81 / 16.26`**（`adapt_05_20` 峰值 **`21.77 decTok/s`**，相对基线 **5.93x**）→ `B=32` **`28.39 agg / 51.16 decTok/s`**（**3.64x / 6.57x**，`chrF++ = 50.83 / 49.56`）。
+- **Intel UHD 730**（宿主机同期存在 `ffmpeg` 与多进程负载）：
+  - `B=32` 混跑（`1.8B`）：`32CPU+0GPU` `19.19 tok/s` vs **`28CPU+4GPU` `21.62 tok/s`（+12.7%）**；`Q2 MoE` 分组算子与 CPU 标量最大误差 `0.014729`。
+
+#### （4）x86 CPU（Intel i5-14400）与 FLORES-200 质量对照
+
+*(注：Phase 5 验收期间宿主机存在高负载 `ffmpeg` 等并行任务，`load average ≈ 10.5–24`，因此同步给出前向调用降幅与合并后 `main` 复测对照。)*
+
+- **自适应 Judge 前向次数与结构性提速（N=30 `bench_phase5_cpu.ts` + 合并后 `main` 3 句复测）**：
+  - `1.8B B=1`（30 句均值）：`no_draft` `fwds10=122`（`chrF++`: `enZh=69.09 / zhEn=75.56`）→ `adapt_1.5_2.5_3.5_fp` **`fwds10=40`（`3.05x` 更少前向，`enZh=73.87` `+4.78`, `zhEn=71.97`）**；合并后 `main` 实测（`load 10.54`）：`no_draft` `44 fwds / 5.35 tok/s` → `adapt_1.5_2.5_3.5_fp` **`9 fwds / 17.03 tok/s`（`3.18x`）**。
+  - `30B-A3B Q4`（`thr=0.90`）：30 句 `no_draft` `fwds10=134`（`enZh=66.36 / zhEn=74.93`）→ `adapt_1.5_2.5_3.5_fp` **`fwds10=62`（`2.16x`，`enZh=70.63 / zhEn=75.56`）**；合并后 `main` `B=1` `1.57 -> 3.71 tok/s`（`51 -> 19 fwds`），`B=32` `20.44 agg tok/s`。
+  - `30B-A3B Q2`（`thr=0.90`）：30 句 `no_draft` `fwds10=130`（`enZh=63.80 / zhEn=71.13`）→ `adapt_1.5_2.5_3.5_fp` **`fwds10=60`（`2.17x`，`enZh=65.25 / zhEn=70.01`）**；高并发 `B=32` 同语种 / 混批相比 `Q4` 在宿主高负载下提速 **`+30.4% ~ +39.5%`**（合并后 `main` `B=1` `5.88 tok/s`、`B=32` `25.63 agg tok/s`，**`+25.4%` vs `Q4`**）。
+- **质量与生产默认策略结论**：
+  - `30B-A3B Q4` 仍是**默认高质量推荐权重**；`30B-A3B Q2` 在 `Thor` 达到 **`945.19 agg / 1622.45 decTok/s`（21.9x vs `b01f493` `B=64`）** 并可将 MoE 权重体积与显存降至 `7.5 GiB`，但 FLORES-200 `chrF++` 有显著下降（CPU 30 句 `enZh` `66.36 -> 63.80`；Radeon 15 句 `67.61 -> 50.83`），适合高吞吐 / 低内存场景按需显式导出启用。
+
+### 3. Phase 5 新增运行时与导出环境变量
+
+- **自适应投机采样与 CJK 词表**：
+  - `MTRAN_LLM_SPEC_JUDGE_MARGIN`、`MTRAN_LLM_SPEC_STRICT_MARGIN`、`MTRAN_LLM_SPEC_UNCERTAIN_MARGIN`、`MTRAN_LLM_SPEC_FULL_PASS`
+  - `MTRAN_LLM_CJK_SHORTLIST=safe|tight`（默认 `safe`）、`MTRAN_LLM_CJK_SHORTLIST_CAP`
+- **MoE 导出与 GPU / ANE 后端调优**：
+  - `MTRAN_EXPORT_MOE_BITS=2|3|4`、`MTRAN_EXPORT_MOE_ASYM=1`
+  - `MTRAN_CUDA_FP8_KV=0|1`（`sm_89+` 默认启用，设 `0` 强制 FP16 KV 严格对齐）
+  - `MTRAN_METAL_KV_INT8=0|1`、`MTRAN_METAL_ANE=0|1`、`MTRAN_ANE_CACHE_DIR=<path>`
