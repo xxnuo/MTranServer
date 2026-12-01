@@ -138,7 +138,7 @@ async function main() {
   args.push(...archs.map(arch => `--${arch}`))
 
   console.log('Building Electron app...')
-  await run(bunBin, args, { env })
+  await run('node', args, { env })
 }
 
 if (import.meta.main) main().catch((e) => {
