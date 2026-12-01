@@ -67,7 +67,7 @@ function getHfEndpoints(): string[] {
   const endpoints: string[] = [];
   const envEndpoint = process.env.HF_ENDPOINT?.trim().replace(/\/+$/, '');
   if (envEndpoint) endpoints.push(envEndpoint);
-  for (const fallback of ['https://huggingface.co', 'https://hf-mirror.com']) {
+  for (const fallback of ['https://hf-mirror.com', 'https://huggingface.co']) {
     if (!endpoints.includes(fallback)) endpoints.push(fallback);
   }
   return endpoints;

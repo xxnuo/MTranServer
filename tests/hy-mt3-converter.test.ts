@@ -18,6 +18,7 @@ import {
   GpuWorkerClient,
   HyMt3EngineImpl,
   HyMt3Tokenizer,
+  buildDownloadBaseCandidates,
   buildHyMt3PromptParts,
   bytesToGpt2String,
   cleanupSharedHyMt3Engine,
@@ -608,6 +609,123 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     await expect(
       prepareHyMt3Model({ spec: '/some/dir/model.gguf', modelDir: TEST_TMP_ROOT, offline: true })
     ).rejects.toThrow(/offline/i);
+  });
+
+  test('orders mirrors as ModelScope -> hf-mirror -> HuggingFace and fails over on HTTP 503', async () => {
+    const prevEnv = {
+      HF_ENDPOINT: process.env.HF_ENDPOINT,
+      MT_MODELSCOPE_ENDPOINT: process.env.MT_MODELSCOPE_ENDPOINT,
+      MT_HY_MT3_URL: process.env.MT_HY_MT3_URL,
+    };
+    delete process.env.HF_ENDPOINT;
+    delete process.env.MT_MODELSCOPE_ENDPOINT;
+    delete process.env.MT_HY_MT3_URL;
+
+    const origFetch = globalThis.fetch;
+    try {
+      expect(buildDownloadBaseCandidates()).toEqual([
+        'https://modelscope.cn/models/Area4343/mtran-hy-mt3/resolve/master',
+        'https://hf-mirror.com/xxnuo/mtran-hy-mt3/resolve/main',
+        'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main',
+      ]);
+
+      process.env.MT_MODELSCOPE_ENDPOINT = 'https://ms-proxy.example.com/';
+      process.env.HF_ENDPOINT = 'https://custom-hf.example.com/';
+      expect(buildDownloadBaseCandidates()).toEqual([
+        'https://ms-proxy.example.com/models/Area4343/mtran-hy-mt3/resolve/master',
+        'https://modelscope.cn/models/Area4343/mtran-hy-mt3/resolve/master',
+        'https://custom-hf.example.com/xxnuo/mtran-hy-mt3/resolve/main',
+        'https://hf-mirror.com/xxnuo/mtran-hy-mt3/resolve/main',
+        'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main',
+      ]);
+      delete process.env.MT_MODELSCOPE_ENDPOINT;
+      delete process.env.HF_ENDPOINT;
+
+      expect(buildDownloadBaseCandidates('https://huggingface.co/org/repo/resolve/main/')).toEqual([
+        'https://huggingface.co/org/repo/resolve/main',
+        'https://hf-mirror.com/org/repo/resolve/main',
+      ]);
+
+      // Verify runtime automatic failover: ModelScope (503) -> hf-mirror (503) -> HuggingFace (200)
+      const { createHash } = await import('node:crypto');
+      const fakeOnnx = Buffer.from('fake-onnx');
+      const fakeData = Buffer.from('fake-data');
+      const fakeTok = Buffer.from('{"tokens":[]}');
+      const sha = (buf: Buffer) => createHash('sha256').update(buf).digest('hex');
+      const manifestBody = JSON.stringify({
+        schema: 1,
+        identity: 'failover-test-id',
+        variant: '1.8b',
+        arch: 'hunyuan-dense',
+        customOps: true,
+        config: {
+          arch: 'hunyuan-dense',
+          modelType: 'hunyuan_v1_dense',
+          modelName: 'Hy-MT3 1.8B',
+          vocabSize: 1,
+          hiddenSize: 64,
+          intermediateSize: 128,
+          numHiddenLayers: 1,
+          numAttentionHeads: 2,
+          numKeyValueHeads: 2,
+          headDim: 32,
+          rmsNormEps: 1e-6,
+          ropeTheta: 10000,
+          ropeScalingAlpha: 1,
+          maxPositionEmbeddings: 256,
+          tieWordEmbeddings: true,
+          bosTokenId: 0,
+          eosTokenId: 0,
+          stopTokenIds: [0],
+          recommendedRepetitionPenalty: 1.05,
+        },
+        files: [
+          { name: 'model.onnx', size: fakeOnnx.length, sha256: sha(fakeOnnx) },
+          { name: 'model.onnx.data', size: fakeData.length, sha256: sha(fakeData) },
+          { name: 'tokenizer.json', size: fakeTok.length, sha256: sha(fakeTok) },
+        ],
+        tensors: [],
+      });
+
+      const requestedUrls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url.startsWith('https://modelscope.cn/') || url.startsWith('https://hf-mirror.com/')) {
+          return new Response('Service Unavailable', { status: 503, statusText: 'Service Unavailable' });
+        }
+        if (url === 'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main/hy-mt3-1.8b/manifest.json') {
+          return new Response(manifestBody, { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url === 'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main/hy-mt3-1.8b/model.onnx') {
+          return new Response(fakeOnnx, { status: 200 });
+        }
+        if (url === 'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main/hy-mt3-1.8b/model.onnx.data') {
+          return new Response(fakeData, { status: 200 });
+        }
+        if (url === 'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main/hy-mt3-1.8b/tokenizer.json') {
+          return new Response(fakeTok, { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch;
+
+      const failoverDir = path.join(TEST_TMP_ROOT, 'failover-models');
+      const res = await prepareHyMt3Model({ spec: '1.8b', modelDir: failoverDir });
+      expect(res.identity).toBe('failover-test-id');
+      expect(requestedUrls.slice(0, 3)).toEqual([
+        'https://modelscope.cn/models/Area4343/mtran-hy-mt3/resolve/master/hy-mt3-1.8b/manifest.json',
+        'https://hf-mirror.com/xxnuo/mtran-hy-mt3/resolve/main/hy-mt3-1.8b/manifest.json',
+        'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main/hy-mt3-1.8b/manifest.json',
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevEnv.HF_ENDPOINT === undefined) delete process.env.HF_ENDPOINT;
+      else process.env.HF_ENDPOINT = prevEnv.HF_ENDPOINT;
+      if (prevEnv.MT_MODELSCOPE_ENDPOINT === undefined) delete process.env.MT_MODELSCOPE_ENDPOINT;
+      else process.env.MT_MODELSCOPE_ENDPOINT = prevEnv.MT_MODELSCOPE_ENDPOINT;
+      if (prevEnv.MT_HY_MT3_URL === undefined) delete process.env.MT_HY_MT3_URL;
+      else process.env.MT_HY_MT3_URL = prevEnv.MT_HY_MT3_URL;
+    }
   });
 
   test('exports dual model.onnx + model.gpu.onnx + manifest.json, verifies parity & HTTP hosted download', async () => {

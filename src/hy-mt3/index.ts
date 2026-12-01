@@ -13,7 +13,7 @@ export {
 } from './languages.js';
 
 export { HyMt3Tokenizer, translateHtmlPreservingStructure, bytesToGpt2String, gpt2StringToBytes } from './tokenizer.js';
-export { resolveHyMt3Variant, prepareHyMt3Model } from './model-manager.js';
+export { resolveHyMt3Variant, prepareHyMt3Model, buildDownloadBaseCandidates } from './model-manager.js';
 export {
   HyMt3EngineImpl,
   GpuWorkerClient,

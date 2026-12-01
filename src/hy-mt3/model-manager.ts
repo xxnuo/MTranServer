@@ -14,7 +14,9 @@ import type {
   PrepareHyMt3ModelOptions,
 } from './types.js';
 
-const DEFAULT_HF_REPO_BASE = 'https://huggingface.co/xxnuo/Hy-MT3-ONNX/resolve/main';
+export const DEFAULT_MODELSCOPE_REPO_BASE = 'https://modelscope.cn/models/Area4343/mtran-hy-mt3/resolve/master';
+export const DEFAULT_HF_MIRROR_REPO_BASE = 'https://hf-mirror.com/xxnuo/mtran-hy-mt3/resolve/main';
+export const DEFAULT_HF_REPO_BASE = 'https://huggingface.co/xxnuo/mtran-hy-mt3/resolve/main';
 
 const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
   '1.8b': {
@@ -149,7 +151,7 @@ export function resolveHyMt3Variant(spec?: string | false, modelDir?: string): H
   throw new Error(`Unsupported Hy-MT3 variant: ${raw}`);
 }
 
-function buildDownloadBaseCandidates(customUrl?: string): string[] {
+export function buildDownloadBaseCandidates(customUrl?: string): string[] {
   const candidates: string[] = [];
   const pushUnique = (u: string) => {
     const clean = u.replace(/\/+$/, '');
@@ -157,6 +159,7 @@ function buildDownloadBaseCandidates(customUrl?: string): string[] {
   };
 
   const envEndpoint = process.env.HF_ENDPOINT?.trim().replace(/\/+$/, '');
+  const msEndpoint = process.env.MT_MODELSCOPE_ENDPOINT?.trim().replace(/\/+$/, '');
   const baseUrl = customUrl?.trim() || process.env.MT_HY_MT3_URL?.trim() || '';
 
   if (baseUrl) {
@@ -170,17 +173,21 @@ function buildDownloadBaseCandidates(customUrl?: string): string[] {
     return candidates;
   }
 
-  if (envEndpoint) {
-    pushUnique(`${envEndpoint}/xxnuo/Hy-MT3-ONNX/resolve/main`);
+  if (msEndpoint) {
+    pushUnique(`${msEndpoint}/models/Area4343/mtran-hy-mt3/resolve/master`);
   }
+  pushUnique(DEFAULT_MODELSCOPE_REPO_BASE);
+  if (envEndpoint) {
+    pushUnique(`${envEndpoint}/xxnuo/mtran-hy-mt3/resolve/main`);
+  }
+  pushUnique(DEFAULT_HF_MIRROR_REPO_BASE);
   pushUnique(DEFAULT_HF_REPO_BASE);
-  pushUnique('https://hf-mirror.com/xxnuo/Hy-MT3-ONNX/resolve/main');
   return candidates;
 }
 
 async function fetchJson(url: string): Promise<unknown> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 30_000);
+  const timeoutId = setTimeout(() => controller.abort(), 15_000);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -221,6 +228,11 @@ async function downloadFileWithVerify(
       throw new Error(`HTTP ${response.status}: ${response.statusText}`);
     }
     const reader = response.body.getReader();
+    const headerSize = Number(response.headers.get('content-length') ?? 0);
+    const totalBytes = expectedSize ?? (Number.isFinite(headerSize) && headerSize > 0 ? headerSize : 0);
+    const shouldLogProgress = totalBytes >= 50 * 1024 * 1024;
+    let nextLogPct = 10;
+    const fileLabel = path.basename(destPath);
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -231,6 +243,15 @@ async function downloadFileWithVerify(
         while (written < value.byteLength) {
           const res = await fh.write(value, written, value.byteLength - written);
           written += res.bytesWritten;
+        }
+        if (shouldLogProgress) {
+          const pct = Math.min(100, Math.floor((received * 100) / totalBytes));
+          while (pct >= nextLogPct) {
+            const dlMb = (received / (1024 * 1024)).toFixed(1);
+            const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
+            logger.info(`Downloading ${fileLabel}: ${nextLogPct}% (${dlMb}/${totMb} MB)`);
+            nextLogPct += 10;
+          }
         }
       }
     }
