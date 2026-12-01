@@ -110,7 +110,12 @@ RUN HY_MT3_CUDA_SKIP_CHECK=1 bun scripts/build-hy-mt3-cuda.ts
 FROM scratch AS cuda-worker
 COPY --from=cuda-builder /native/dist/cuda/ /
 
+FROM scratch AS cuda-workers
+ARG TARGETARCH
+COPY --from=cuda-worker / /cuda-worker-${TARGETARCH}/
+
 FROM runtime AS cuda
-COPY --from=cuda-worker / ./cuda/
+ARG TARGETARCH
+COPY --from=cuda-workers --chmod=755 /cuda-worker-${TARGETARCH}/hy-mt3-cuda-worker ./cuda/hy-mt3-cuda-worker
 
 FROM runtime AS cpu

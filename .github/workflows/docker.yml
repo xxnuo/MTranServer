@@ -10,9 +10,31 @@ permissions:
   packages: write
 
 jobs:
+  cuda-worker:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker buildx build --target cuda-worker --output type=local,dest=.tmp/cuda-worker .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-worker-${{ matrix.arch }}
+          path: .tmp/cuda-worker/hy-mt3-cuda-worker
+          include-hidden-files: true
+          if-no-files-found: error
+
   docker:
+    needs: cuda-worker
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: cpu
@@ -49,6 +71,13 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Download native CUDA workers
+        if: matrix.target == 'cuda'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cuda-worker-*
+          path: .tmp/cuda-workers
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -94,6 +123,7 @@ jobs:
           context: .
           target: ${{ matrix.target }}
           platforms: ${{ matrix.platforms }}
+          build-contexts: ${{ matrix.target == 'cuda' && 'cuda-workers=.tmp/cuda-workers' || '' }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
