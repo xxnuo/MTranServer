@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 
 const base = 'https://developer.download.nvidia.com/compute/cuda/redist';
@@ -34,6 +34,10 @@ try {
     const archive = path.join(staging, path.basename(entry.relative_path));
     download(entry.relative_path, archive, entry.sha256);
     run(tar, ['-xf', archive, '--strip-components', '1', '-C', destination]);
+  }
+  if (process.platform === 'linux' && !existsSync(path.join(destination, 'lib64'))) {
+    // The redistributable archives use lib, while nvcc's linker profile uses lib64.
+    symlinkSync('lib', path.join(destination, 'lib64'));
   }
 } finally {
   rmSync(staging, { recursive: true, force: true });
