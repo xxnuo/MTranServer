@@ -1,0 +1,194 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t xq_words_addr;
+    uint64_t x_scales_addr;
+    uint64_t x_sums8_addr;
+    uint64_t lm_q4_addr;
+    uint64_t lm_scales_addr;
+    uint64_t shortlist_addr;
+    uint64_t pen_bits_slot_addr;
+    uint64_t extra_pen_addr;
+    uint64_t draft_logit_out_addr;
+    uint64_t stage_vals_addr;
+    uint64_t stage_keys_addr;
+    uint ex_cnt;
+    float rep_penalty;
+    uint count;
+    uint H;
+    int draft_check_tok;
+} pc;
+
+shared int sx_even[32 * 8];
+shared int sx_odd[32 * 8];
+shared float sx_scale[32];
+shared int sx_sum8[32];
+shared float s_vals[16];
+shared int s_keys[16];
+
+float applyRepPenalty(float val, int v) {
+    if (pc.rep_penalty == 1.0) return val;
+    bool pen = false;
+    if (pc.pen_bits_slot_addr != 0ul) {
+        uint w = BufU32(pc.pen_bits_slot_addr).v[uint(v) >> 5];
+        pen = ((w >> (uint(v) & 31u)) & 1u) != 0u;
+    }
+    if (!pen && pc.extra_pen_addr != 0ul) {
+        BufI32 ex = BufI32(pc.extra_pen_addr);
+        for (uint j = 0u; j < pc.ex_cnt; ++j) {
+            if (ex.v[j] == v) { pen = true; break; }
+        }
+    }
+    return pen ? ((val > 0.0) ? (val / pc.rep_penalty) : (val * pc.rep_penalty)) : val;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint k0_row = gl_WorkGroupID.x * 16u + sg_id * 2u;
+    uint k1_row = k0_row + 1u;
+
+    int v0 = -1, v1 = -1;
+    if (k0_row < pc.count) {
+        v0 = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[k0_row] : int(k0_row);
+    }
+    if (k1_row < pc.count) {
+        v1 = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[k1_row] : int(k1_row);
+    }
+
+    uint nb = pc.H >> 6;
+    BufI32 xq_buf = BufI32(pc.xq_words_addr);
+    BufF32 xs_buf = BufF32(pc.x_scales_addr);
+    BufI32 xm_buf = BufI32(pc.x_sums8_addr);
+    BufU4 lm_buf = BufU4(pc.lm_q4_addr);
+    BufF32 ls_buf = BufF32(pc.lm_scales_addr);
+
+    uint r0_u4_base = (v0 >= 0) ? (uint(v0) * nb * 2u) : 0u;
+    uint r1_u4_base = (v1 >= 0) ? (uint(v1) * nb * 2u) : 0u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint blk_base = 0u; blk_base < nb; blk_base += 32u) {
+        uint chunk_blocks = min(32u, nb - blk_base);
+        uint total_words = chunk_blocks * 8u;
+        for (uint idx = tid; idx < total_words; idx += 256u) {
+            uint b = idx >> 3;
+            uint w = idx & 7u;
+            uint wb = (blk_base + b) * 16u;
+            sx_even[idx] = xq_buf.v[wb + w];
+            sx_odd[idx] = xq_buf.v[wb + 8u + w];
+        }
+        if (tid < chunk_blocks) {
+            sx_scale[tid] = xs_buf.v[blk_base + tid];
+            sx_sum8[tid] = xm_buf.v[blk_base + tid];
+        }
+        barrier();
+
+        for (uint b = lane; b < chunk_blocks; b += 32u) {
+            float xs = sx_scale[b];
+            int xsum = sx_sum8[b];
+            uint gb = blk_base + b;
+            uint sb = b * 8u;
+            if (v0 >= 0) {
+                uvec4 u0 = lm_buf.v[r0_u4_base + gb * 2u];
+                int dot = dotPacked4x8EXT(int(u0.x & 0x0F0F0F0Fu), sx_even[sb + 0u])
+                        + dotPacked4x8EXT(int((u0.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 0u])
+                        + dotPacked4x8EXT(int(u0.y & 0x0F0F0F0Fu), sx_even[sb + 1u])
+                        + dotPacked4x8EXT(int((u0.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 1u])
+                        + dotPacked4x8EXT(int(u0.z & 0x0F0F0F0Fu), sx_even[sb + 2u])
+                        + dotPacked4x8EXT(int((u0.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 2u])
+                        + dotPacked4x8EXT(int(u0.w & 0x0F0F0F0Fu), sx_even[sb + 3u])
+                        + dotPacked4x8EXT(int((u0.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 3u]);
+                uvec4 u1 = lm_buf.v[r0_u4_base + gb * 2u + 1u];
+                dot += dotPacked4x8EXT(int(u1.x & 0x0F0F0F0Fu), sx_even[sb + 4u])
+                     + dotPacked4x8EXT(int((u1.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 4u])
+                     + dotPacked4x8EXT(int(u1.y & 0x0F0F0F0Fu), sx_even[sb + 5u])
+                     + dotPacked4x8EXT(int((u1.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 5u])
+                     + dotPacked4x8EXT(int(u1.z & 0x0F0F0F0Fu), sx_even[sb + 6u])
+                     + dotPacked4x8EXT(int((u1.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 6u])
+                     + dotPacked4x8EXT(int(u1.w & 0x0F0F0F0Fu), sx_even[sb + 7u])
+                     + dotPacked4x8EXT(int((u1.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 7u]);
+                acc0 += float(dot - xsum) * (xs * ls_buf.v[uint(v0) * nb + gb]);
+            }
+            if (v1 >= 0) {
+                uvec4 u0 = lm_buf.v[r1_u4_base + gb * 2u];
+                int dot = dotPacked4x8EXT(int(u0.x & 0x0F0F0F0Fu), sx_even[sb + 0u])
+                        + dotPacked4x8EXT(int((u0.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 0u])
+                        + dotPacked4x8EXT(int(u0.y & 0x0F0F0F0Fu), sx_even[sb + 1u])
+                        + dotPacked4x8EXT(int((u0.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 1u])
+                        + dotPacked4x8EXT(int(u0.z & 0x0F0F0F0Fu), sx_even[sb + 2u])
+                        + dotPacked4x8EXT(int((u0.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 2u])
+                        + dotPacked4x8EXT(int(u0.w & 0x0F0F0F0Fu), sx_even[sb + 3u])
+                        + dotPacked4x8EXT(int((u0.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 3u]);
+                uvec4 u1 = lm_buf.v[r1_u4_base + gb * 2u + 1u];
+                dot += dotPacked4x8EXT(int(u1.x & 0x0F0F0F0Fu), sx_even[sb + 4u])
+                     + dotPacked4x8EXT(int((u1.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 4u])
+                     + dotPacked4x8EXT(int(u1.y & 0x0F0F0F0Fu), sx_even[sb + 5u])
+                     + dotPacked4x8EXT(int((u1.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 5u])
+                     + dotPacked4x8EXT(int(u1.z & 0x0F0F0F0Fu), sx_even[sb + 6u])
+                     + dotPacked4x8EXT(int((u1.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 6u])
+                     + dotPacked4x8EXT(int(u1.w & 0x0F0F0F0Fu), sx_even[sb + 7u])
+                     + dotPacked4x8EXT(int((u1.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 7u]);
+                acc1 += float(dot - xsum) * (xs * ls_buf.v[uint(v1) * nb + gb]);
+            }
+        }
+        barrier();
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+
+    if (lane == 0u) {
+        if (v0 >= 0) {
+            float val0 = applyRepPenalty(acc0, v0);
+            if (pc.draft_logit_out_addr != 0ul && v0 == pc.draft_check_tok) {
+                BufOutF32(pc.draft_logit_out_addr).v[0] = val0;
+            }
+            s_vals[sg_id * 2u] = val0;
+            s_keys[sg_id * 2u] = int(k0_row);
+        } else {
+            s_vals[sg_id * 2u] = -3.4028234e38;
+            s_keys[sg_id * 2u] = 0x7FFFFFFF;
+        }
+        if (v1 >= 0) {
+            float val1 = applyRepPenalty(acc1, v1);
+            if (pc.draft_logit_out_addr != 0ul && v1 == pc.draft_check_tok) {
+                BufOutF32(pc.draft_logit_out_addr).v[0] = val1;
+            }
+            s_vals[sg_id * 2u + 1u] = val1;
+            s_keys[sg_id * 2u + 1u] = int(k1_row);
+        } else {
+            s_vals[sg_id * 2u + 1u] = -3.4028234e38;
+            s_keys[sg_id * 2u + 1u] = 0x7FFFFFFF;
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float bv = s_vals[0];
+        int bk = s_keys[0];
+        for (uint i = 1u; i < 16u; ++i) {
+            if (s_vals[i] > bv || (s_vals[i] == bv && s_keys[i] < bk)) {
+                bv = s_vals[i];
+                bk = s_keys[i];
+            }
+        }
+        BufOutF32(pc.stage_vals_addr).v[gl_WorkGroupID.x] = bv;
+        BufOutI32(pc.stage_keys_addr).v[gl_WorkGroupID.x] = bk;
+    }
+}

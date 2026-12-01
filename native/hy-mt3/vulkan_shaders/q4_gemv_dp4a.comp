@@ -1,0 +1,135 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOut { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t xq_words_addr;
+    uint64_t x_scales_addr;
+    uint64_t x_sums8_addr;
+    uint64_t w_q4_addr;
+    uint64_t w_scales_addr;
+    uint64_t bias_addr;
+    uint64_t out_addr;
+    uint N;
+    uint K;
+} pc;
+
+shared int sx_even[32 * 8];
+shared int sx_odd[32 * 8];
+shared float sx_scale[32];
+shared int sx_sum8[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row0 = gl_WorkGroupID.x * 16u + sg_id * 2u;
+    uint row1 = row0 + 1u;
+    uint nb = pc.K >> 6;
+
+    BufI32 xq_buf = BufI32(pc.xq_words_addr);
+    BufF32 xs_buf = BufF32(pc.x_scales_addr);
+    BufI32 xm_buf = BufI32(pc.x_sums8_addr);
+    BufU4 wq_buf = BufU4(pc.w_q4_addr);
+    BufF32 ws_buf = BufF32(pc.w_scales_addr);
+
+    bool has_r0 = row0 < pc.N;
+    bool has_r1 = row1 < pc.N;
+    uint r0_u4_base = row0 * nb * 2u;
+    uint r1_u4_base = row1 * nb * 2u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint blk_base = 0u; blk_base < nb; blk_base += 32u) {
+        uint chunk_blocks = min(32u, nb - blk_base);
+        uint total_words = chunk_blocks * 8u;
+        for (uint idx = tid; idx < total_words; idx += 256u) {
+            uint b = idx >> 3;
+            uint w = idx & 7u;
+            uint wb = (blk_base + b) * 16u;
+            sx_even[idx] = xq_buf.v[wb + w];
+            sx_odd[idx] = xq_buf.v[wb + 8u + w];
+        }
+        if (tid < chunk_blocks) {
+            sx_scale[tid] = xs_buf.v[blk_base + tid];
+            sx_sum8[tid] = xm_buf.v[blk_base + tid];
+        }
+        barrier();
+
+        for (uint b = lane; b < chunk_blocks; b += 32u) {
+            float xs = sx_scale[b];
+            int xsum = sx_sum8[b];
+            uint gb = blk_base + b;
+            uint sb = b * 8u;
+            if (has_r0) {
+                uvec4 u0 = wq_buf.v[r0_u4_base + gb * 2u];
+                int dot = dotPacked4x8EXT(int(u0.x & 0x0F0F0F0Fu), sx_even[sb + 0u])
+                        + dotPacked4x8EXT(int((u0.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 0u])
+                        + dotPacked4x8EXT(int(u0.y & 0x0F0F0F0Fu), sx_even[sb + 1u])
+                        + dotPacked4x8EXT(int((u0.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 1u])
+                        + dotPacked4x8EXT(int(u0.z & 0x0F0F0F0Fu), sx_even[sb + 2u])
+                        + dotPacked4x8EXT(int((u0.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 2u])
+                        + dotPacked4x8EXT(int(u0.w & 0x0F0F0F0Fu), sx_even[sb + 3u])
+                        + dotPacked4x8EXT(int((u0.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 3u]);
+                uvec4 u1 = wq_buf.v[r0_u4_base + gb * 2u + 1u];
+                dot += dotPacked4x8EXT(int(u1.x & 0x0F0F0F0Fu), sx_even[sb + 4u])
+                     + dotPacked4x8EXT(int((u1.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 4u])
+                     + dotPacked4x8EXT(int(u1.y & 0x0F0F0F0Fu), sx_even[sb + 5u])
+                     + dotPacked4x8EXT(int((u1.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 5u])
+                     + dotPacked4x8EXT(int(u1.z & 0x0F0F0F0Fu), sx_even[sb + 6u])
+                     + dotPacked4x8EXT(int((u1.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 6u])
+                     + dotPacked4x8EXT(int(u1.w & 0x0F0F0F0Fu), sx_even[sb + 7u])
+                     + dotPacked4x8EXT(int((u1.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 7u]);
+                acc0 += float(dot - xsum) * (xs * ws_buf.v[row0 * nb + gb]);
+            }
+            if (has_r1) {
+                uvec4 u0 = wq_buf.v[r1_u4_base + gb * 2u];
+                int dot = dotPacked4x8EXT(int(u0.x & 0x0F0F0F0Fu), sx_even[sb + 0u])
+                        + dotPacked4x8EXT(int((u0.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 0u])
+                        + dotPacked4x8EXT(int(u0.y & 0x0F0F0F0Fu), sx_even[sb + 1u])
+                        + dotPacked4x8EXT(int((u0.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 1u])
+                        + dotPacked4x8EXT(int(u0.z & 0x0F0F0F0Fu), sx_even[sb + 2u])
+                        + dotPacked4x8EXT(int((u0.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 2u])
+                        + dotPacked4x8EXT(int(u0.w & 0x0F0F0F0Fu), sx_even[sb + 3u])
+                        + dotPacked4x8EXT(int((u0.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 3u]);
+                uvec4 u1 = wq_buf.v[r1_u4_base + gb * 2u + 1u];
+                dot += dotPacked4x8EXT(int(u1.x & 0x0F0F0F0Fu), sx_even[sb + 4u])
+                     + dotPacked4x8EXT(int((u1.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 4u])
+                     + dotPacked4x8EXT(int(u1.y & 0x0F0F0F0Fu), sx_even[sb + 5u])
+                     + dotPacked4x8EXT(int((u1.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 5u])
+                     + dotPacked4x8EXT(int(u1.z & 0x0F0F0F0Fu), sx_even[sb + 6u])
+                     + dotPacked4x8EXT(int((u1.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 6u])
+                     + dotPacked4x8EXT(int(u1.w & 0x0F0F0F0Fu), sx_even[sb + 7u])
+                     + dotPacked4x8EXT(int((u1.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 7u]);
+                acc1 += float(dot - xsum) * (xs * ws_buf.v[row1 * nb + gb]);
+            }
+        }
+        barrier();
+    }
+
+    if (has_r0) {
+        acc0 = subgroupAdd(acc0);
+        if (lane == 0u) {
+            float bv = (pc.bias_addr != 0ul) ? BufF32(pc.bias_addr).v[row0] : 0.0;
+            BufOut(pc.out_addr).v[row0] = acc0 + bv;
+        }
+    }
+    if (has_r1) {
+        acc1 = subgroupAdd(acc1);
+        if (lane == 0u) {
+            float bv = (pc.bias_addr != 0ul) ? BufF32(pc.bias_addr).v[row1] : 0.0;
+            BufOut(pc.out_addr).v[row1] = acc1 + bv;
+        }
+    }
+}

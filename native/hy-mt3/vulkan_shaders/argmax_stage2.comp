@@ -1,0 +1,76 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t stage_vals_addr;
+    uint64_t stage_keys_addr;
+    uint64_t shortlist_addr;
+    uint64_t out_tokens_addr;
+    uint64_t out_best_logits_addr;
+    uint nchunks;
+    uint M;
+} pc;
+
+shared float s_vals[8];
+shared int s_keys[8];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= pc.M) return;
+
+    BufF32 sv = BufF32(pc.stage_vals_addr);
+    BufI32 sk = BufI32(pc.stage_keys_addr);
+    uint64_t base = uint64_t(m) * uint64_t(pc.nchunks);
+
+    float best_v = -3.4028234e38;
+    int best_k = 0x7FFFFFFF;
+    for (uint i = tid; i < pc.nchunks; i += 256u) {
+        float val = sv.v[uint(base + i)];
+        int key = sk.v[uint(base + i)];
+        if (val > best_v || (val == best_v && key < best_k)) {
+            best_v = val;
+            best_k = key;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = subgroupShuffleXor(best_v, off);
+        int ok = subgroupShuffleXor(best_k, off);
+        if (ov > best_v || (ov == best_v && ok < best_k)) {
+            best_v = ov;
+            best_k = ok;
+        }
+    }
+
+    if (gl_SubgroupInvocationID == 0u) {
+        s_vals[gl_SubgroupID] = best_v;
+        s_keys[gl_SubgroupID] = best_k;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float fv = s_vals[0];
+        int fk = s_keys[0];
+        for (uint w = 1u; w < 8u; ++w) {
+            if (s_vals[w] > fv || (s_vals[w] == fv && s_keys[w] < fk)) {
+                fv = s_vals[w];
+                fk = s_keys[w];
+            }
+        }
+        int tok = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[fk] : fk;
+        BufOutI32(pc.out_tokens_addr).v[m] = tok;
+        if (pc.out_best_logits_addr != 0ul) {
+            BufOutF32(pc.out_best_logits_addr).v[m] = fv;
+        }
+    }
+}

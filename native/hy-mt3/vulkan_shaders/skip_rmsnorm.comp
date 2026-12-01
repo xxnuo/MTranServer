@@ -1,0 +1,55 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufRW { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufRO { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t residual_addr;
+    uint64_t branch_addr;
+    uint64_t w_addr;
+    uint64_t normed_addr;
+    uint H;
+    float eps;
+} pc;
+
+shared float sg_sums[8];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint64_t base = uint64_t(m) * uint64_t(pc.H);
+    BufRW r_buf = BufRW(pc.residual_addr);
+    BufRO b_buf = BufRO(pc.branch_addr);
+    BufRO w_buf = BufRO(pc.w_addr);
+    BufRW n_buf = BufRW(pc.normed_addr);
+
+    float sq = 0.0;
+    for (uint i = tid; i < pc.H; i += 256u) {
+        float sum = r_buf.v[uint(base + i)] + b_buf.v[uint(base + i)];
+        r_buf.v[uint(base + i)] = sum;
+        sq += sum * sum;
+    }
+    sq = subgroupAdd(sq);
+    if (gl_SubgroupInvocationID == 0u) {
+        sg_sums[gl_SubgroupID] = sq;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < 8u; ++s) tot += sg_sums[s];
+        sg_sums[0] = inversesqrt(tot / float(pc.H) + pc.eps);
+    }
+    barrier();
+
+    float inv = sg_sums[0];
+    for (uint i = tid; i < pc.H; i += 256u) {
+        n_buf.v[uint(base + i)] = r_buf.v[uint(base + i)] * inv * w_buf.v[i];
+    }
+}

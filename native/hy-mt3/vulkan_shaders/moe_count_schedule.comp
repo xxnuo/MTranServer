@@ -1,0 +1,84 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufRWI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t top_exp_addr;
+    uint64_t top_w_addr;
+    uint64_t tile_exp_addr;
+    uint64_t tile_m0_addr;
+    uint64_t tile_cnt_addr;
+    uint64_t out_num_tiles_addr;
+    uint64_t sorted_tok_addr;
+    uint64_t sorted_w_addr;
+    uint64_t tok_assign_cnt_addr;
+    uint64_t tok_assign_pos_addr;
+    uint num_assign;
+    uint E;
+    uint top_k;
+    uint M;
+} pc;
+
+shared int s_cnt[512];
+shared int s_wr[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint e = tid; e < pc.E; e += 256u) s_cnt[e] = 0;
+    BufRWI32 tcnt = BufRWI32(pc.tok_assign_cnt_addr);
+    for (uint m = tid; m < pc.M; m += 256u) tcnt.v[m] = 0;
+    memoryBarrierBuffer();
+    barrier();
+
+    BufI32 te = BufI32(pc.top_exp_addr);
+    for (uint a = tid; a < pc.num_assign; a += 256u) {
+        int e = te.v[a];
+        if (e >= 0 && uint(e) < pc.E) atomicAdd(s_cnt[e], 1);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        int sum = 0;
+        int nt = 0;
+        BufOutI32 texp = BufOutI32(pc.tile_exp_addr);
+        BufOutI32 tm0 = BufOutI32(pc.tile_m0_addr);
+        BufOutI32 tcnt_out = BufOutI32(pc.tile_cnt_addr);
+        for (uint e = 0u; e < pc.E; ++e) {
+            s_wr[e] = sum;
+            int c = s_cnt[e];
+            for (int m0 = 0; m0 < c; m0 += 16) {
+                texp.v[nt] = int(e);
+                tm0.v[nt] = sum + m0;
+                tcnt_out.v[nt] = min(16, c - m0);
+                nt++;
+            }
+            sum += c;
+        }
+        BufOutI32(pc.out_num_tiles_addr).v[0] = nt;
+    }
+    barrier();
+
+    BufF32 tw = BufF32(pc.top_w_addr);
+    BufOutI32 stok = BufOutI32(pc.sorted_tok_addr);
+    BufOutF32 sw = BufOutF32(pc.sorted_w_addr);
+    BufOutI32 tpos = BufOutI32(pc.tok_assign_pos_addr);
+    for (uint a = tid; a < pc.num_assign; a += 256u) {
+        int e = te.v[a];
+        if (e >= 0 && uint(e) < pc.E) {
+            int pos = atomicAdd(s_wr[e], 1);
+            int tok = int(a / pc.top_k);
+            stok.v[pos] = tok;
+            sw.v[pos] = tw.v[a];
+            int idx = atomicAdd(tcnt.v[tok], 1);
+            tpos.v[uint(uint64_t(tok) * uint64_t(pc.top_k) + uint64_t(idx))] = pos;
+        }
+    }
+}

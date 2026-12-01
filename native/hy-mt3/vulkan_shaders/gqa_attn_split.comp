@@ -1,0 +1,163 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BufU64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_in_addr;
+    uint64_t k_slab_addr;
+    uint64_t v_slab_addr;
+    uint64_t pref_k_ptrs_addr;
+    uint64_t pref_v_ptrs_addr;
+    uint64_t slot_pref_len_addr;
+    uint64_t slot_ids_addr;
+    uint64_t kv_wpos_addr;
+    uint64_t attn_out_addr;
+    uint64_t split_m_addr;
+    uint64_t split_l_addr;
+    uint64_t split_o_addr;
+    uint layer_idx;
+    uint num_layers;
+    uint M;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint kv_seq_cap;
+    uint head_dim;
+    uint num_splits;
+} pc;
+
+shared float sm[4];
+shared float sl[4];
+shared float so[4][128];
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint sp = gl_WorkGroupID.z;
+    uint d = gl_LocalInvocationID.x;
+    if (m >= pc.M || kvh >= pc.num_kv_heads || sp >= pc.num_splits) return;
+
+    uint group_size = pc.num_q_heads / pc.num_kv_heads;
+    uint qh_base = kvh * group_size;
+    uint q_dim = pc.num_q_heads * pc.head_dim;
+    float scale = inversesqrt(float(pc.head_dim));
+    int slot = BufI32(pc.slot_ids_addr).v[m];
+    int valid_len = BufI32(pc.kv_wpos_addr).v[m] + 1;
+    int pref_len = (pc.slot_pref_len_addr != 0ul) ? BufI32(pc.slot_pref_len_addr).v[slot] : 0;
+
+    uint64_t pk_base_addr = 0ul;
+    uint64_t pv_base_addr = 0ul;
+    if (pref_len > 0 && pc.pref_k_ptrs_addr != 0ul) {
+        uint64_t pk_ptr = BufU64(pc.pref_k_ptrs_addr).v[slot];
+        uint64_t pv_ptr = BufU64(pc.pref_v_ptrs_addr).v[slot];
+        if (pk_ptr != 0ul && pv_ptr != 0ul) {
+            uint64_t p_off = (uint64_t(pc.layer_idx) * uint64_t(pc.num_kv_heads) + uint64_t(kvh)) *
+                             uint64_t(pref_len) * uint64_t(pc.head_dim) * 2ul;
+            pk_base_addr = pk_ptr + p_off;
+            pv_base_addr = pv_ptr + p_off;
+        }
+    }
+    uint64_t slab_byte_off = (((uint64_t(slot) * uint64_t(pc.num_layers) + uint64_t(pc.layer_idx)) *
+                               uint64_t(pc.num_kv_heads) + uint64_t(kvh)) * uint64_t(pc.kv_seq_cap) *
+                              uint64_t(pc.head_dim)) * 2ul;
+    uint64_t sk_base_addr = pc.k_slab_addr + slab_byte_off;
+    uint64_t sv_base_addr = pc.v_slab_addr + slab_byte_off;
+
+    int chunk = (valid_len + int(pc.num_splits) - 1) / int(pc.num_splits);
+    int t_start = int(sp) * chunk;
+    int t_end = min(valid_len, t_start + chunk);
+
+    uint wid = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
+
+    BufF32 q_buf = BufF32(pc.q_in_addr);
+    float q0[8], q1[8], q2[8], q3[8];
+    float mx[8], l[8], o0[8], o1[8], o2[8], o3[8];
+    for (uint g = 0u; g < group_size; ++g) {
+        uint64_t qb = uint64_t(m) * uint64_t(q_dim) + uint64_t(qh_base + g) * 128ul;
+        q0[g] = q_buf.v[uint(qb + d0)];
+        q1[g] = q_buf.v[uint(qb + d1)];
+        q2[g] = q_buf.v[uint(qb + d2)];
+        q3[g] = q_buf.v[uint(qb + d3)];
+        mx[g] = -1e30;
+        l[g] = 0.0;
+        o0[g] = 0.0; o1[g] = 0.0; o2[g] = 0.0; o3[g] = 0.0;
+    }
+
+    for (int t = t_start + int(wid); t < t_end; t += 4) {
+        uint64_t kt_addr = (t < pref_len)
+            ? (pk_base_addr + uint64_t(t) * 256ul)
+            : (sk_base_addr + uint64_t(t - pref_len) * 256ul);
+        uint64_t vt_addr = (t < pref_len)
+            ? (pv_base_addr + uint64_t(t) * 256ul)
+            : (sv_base_addr + uint64_t(t - pref_len) * 256ul);
+        BufF16 kt = BufF16(kt_addr);
+        BufF16 vt = BufF16(vt_addr);
+        float k0 = float(kt.v[d0]), k1 = float(kt.v[d1]), k2 = float(kt.v[d2]), k3 = float(kt.v[d3]);
+        float v0 = float(vt.v[d0]), v1 = float(vt.v[d1]), v2 = float(vt.v[d2]), v3 = float(vt.v[d3]);
+
+        for (uint g = 0u; g < group_size; ++g) {
+            float dot = q0[g] * k0 + q1[g] * k1 + q2[g] * k2 + q3[g] * k3;
+            dot = subgroupAdd(dot);
+            float score = dot * scale;
+            float m_new = max(mx[g], score);
+            float alpha = exp(mx[g] - m_new);
+            float beta = exp(score - m_new);
+            l[g] = l[g] * alpha + beta;
+            mx[g] = m_new;
+            o0[g] = o0[g] * alpha + beta * v0;
+            o1[g] = o1[g] * alpha + beta * v1;
+            o2[g] = o2[g] * alpha + beta * v2;
+            o3[g] = o3[g] * alpha + beta * v3;
+        }
+    }
+
+    for (uint g = 0u; g < group_size; ++g) {
+        if (lane == 0u) { sm[wid] = mx[g]; sl[wid] = l[g]; }
+        so[wid][d0] = o0[g]; so[wid][d1] = o1[g]; so[wid][d2] = o2[g]; so[wid][d3] = o3[g];
+        barrier();
+
+        if (wid == 0u) {
+            float gm = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+            float ws0 = (sl[0] > 0.0) ? exp(sm[0] - gm) : 0.0;
+            float ws1 = (sl[1] > 0.0) ? exp(sm[1] - gm) : 0.0;
+            float ws2 = (sl[2] > 0.0) ? exp(sm[2] - gm) : 0.0;
+            float ws3 = (sl[3] > 0.0) ? exp(sm[3] - gm) : 0.0;
+            float gl = sl[0] * ws0 + sl[1] * ws1 + sl[2] * ws2 + sl[3] * ws3;
+            uint qh = qh_base + g;
+            if (pc.num_splits == 1u) {
+                float inv_l = (gl > 0.0) ? (1.0 / gl) : 0.0;
+                uint64_t dst = uint64_t(m) * uint64_t(q_dim) + uint64_t(qh) * 128ul;
+                BufOutF32 out_buf = BufOutF32(pc.attn_out_addr);
+                out_buf.v[uint(dst + d0)] = (so[0][d0] * ws0 + so[1][d0] * ws1 + so[2][d0] * ws2 + so[3][d0] * ws3) * inv_l;
+                out_buf.v[uint(dst + d1)] = (so[0][d1] * ws0 + so[1][d1] * ws1 + so[2][d1] * ws2 + so[3][d1] * ws3) * inv_l;
+                out_buf.v[uint(dst + d2)] = (so[0][d2] * ws0 + so[1][d2] * ws1 + so[2][d2] * ws2 + so[3][d2] * ws3) * inv_l;
+                out_buf.v[uint(dst + d3)] = (so[0][d3] * ws0 + so[1][d3] * ws1 + so[2][d3] * ws2 + so[3][d3] * ws3) * inv_l;
+            } else {
+                uint64_t sp_idx = (uint64_t(m) * uint64_t(pc.num_q_heads) + uint64_t(qh)) * uint64_t(pc.num_splits) + uint64_t(sp);
+                if (lane == 0u) {
+                    BufOutF32(pc.split_m_addr).v[uint(sp_idx)] = gm;
+                    BufOutF32(pc.split_l_addr).v[uint(sp_idx)] = gl;
+                }
+                uint64_t od = sp_idx * 128ul;
+                BufOutF32 so_buf = BufOutF32(pc.split_o_addr);
+                so_buf.v[uint(od + d0)] = so[0][d0] * ws0 + so[1][d0] * ws1 + so[2][d0] * ws2 + so[3][d0] * ws3;
+                so_buf.v[uint(od + d1)] = so[0][d1] * ws0 + so[1][d1] * ws1 + so[2][d1] * ws2 + so[3][d1] * ws3;
+                so_buf.v[uint(od + d2)] = so[0][d2] * ws0 + so[1][d2] * ws1 + so[2][d2] * ws2 + so[3][d2] * ws3;
+                so_buf.v[uint(od + d3)] = so[0][d3] * ws0 + so[1][d3] * ws1 + so[2][d3] * ws2 + so[3][d3] * ws3;
+            }
+        }
+        barrier();
+    }
+}

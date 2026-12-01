@@ -1,0 +1,28 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufU32 { uint v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t ids_addr;
+    uint64_t slots_addr;
+    uint64_t pen_bits_addr;
+    uint count;
+    uint V;
+    uint pen_words_per_slot;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    int tok = BufI32(pc.ids_addr).v[i];
+    int slot = (pc.slots_addr != 0ul) ? BufI32(pc.slots_addr).v[i] : 0;
+    if (tok >= 0 && uint(tok) < pc.V) {
+        BufU32 pb = BufU32(pc.pen_bits_addr);
+        atomicOr(pb.v[uint(uint64_t(slot) * uint64_t(pc.pen_words_per_slot) + uint64_t(uint(tok) >> 5))], 1u << (uint(tok) & 31u));
+    }
+}

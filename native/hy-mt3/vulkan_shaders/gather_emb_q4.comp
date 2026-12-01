@@ -1,0 +1,45 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOut { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t emb_q4;
+    uint64_t emb_scales;
+    uint64_t input_ids;
+    uint64_t out_addr;
+    uint H;
+    uint V;
+    uint M;
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint m = gl_GlobalInvocationID.y;
+    if (m >= pc.M || d >= pc.H) return;
+
+    int tok = BufI32(pc.input_ids).v[m];
+    uint64_t out_idx = uint64_t(m) * uint64_t(pc.H) + uint64_t(d);
+    if (tok < 0 || uint(tok) >= pc.V) {
+        BufOut(pc.out_addr).v[uint(out_idx)] = 0.0;
+        return;
+    }
+
+    uint nb = pc.H >> 6;
+    uint blk = d >> 6;
+    uint in_blk = d & 63u;
+    uint word_in_blk = in_blk >> 3;
+    uint nib_idx = in_blk & 7u;
+
+    uint64_t w_off = (uint64_t(tok) * uint64_t(nb) + uint64_t(blk)) * 8ul + uint64_t(word_in_blk);
+    uint pk = BufU32(pc.emb_q4).v[uint(w_off)];
+    int nib = int((pk >> (4u * nib_idx)) & 0x0Fu);
+    float sc = BufF32(pc.emb_scales).v[uint(uint64_t(tok) * uint64_t(nb) + uint64_t(blk))];
+    BufOut(pc.out_addr).v[uint(out_idx)] = float(nib - 8) * sc;
+}

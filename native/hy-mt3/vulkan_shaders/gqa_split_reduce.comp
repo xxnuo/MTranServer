@@ -1,0 +1,48 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t split_m_addr;
+    uint64_t split_l_addr;
+    uint64_t split_o_addr;
+    uint64_t attn_out_addr;
+    uint M;
+    uint num_q_heads;
+    uint head_dim;
+    uint num_splits;
+} pc;
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationID.x;
+    if (m >= pc.M || qh >= pc.num_q_heads || d >= pc.head_dim) return;
+
+    BufF32 sm_b = BufF32(pc.split_m_addr);
+    BufF32 sl_b = BufF32(pc.split_l_addr);
+    BufF32 so_b = BufF32(pc.split_o_addr);
+
+    uint64_t base = (uint64_t(m) * uint64_t(pc.num_q_heads) + uint64_t(qh)) * uint64_t(pc.num_splits);
+    float gm = -1e30;
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+        if (sl_b.v[uint(base + s)] > 0.0) gm = max(gm, sm_b.v[uint(base + s)]);
+    }
+    float gl = 0.0;
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+        float ls = sl_b.v[uint(base + s)];
+        if (ls > 0.0) {
+            float ws = exp(sm_b.v[uint(base + s)] - gm);
+            gl += ls * ws;
+            acc += so_b.v[uint((base + s) * uint64_t(pc.head_dim) + uint64_t(d))] * ws;
+        }
+    }
+    float inv = (gl > 0.0) ? (1.0 / gl) : 0.0;
+    BufOutF32(pc.attn_out_addr).v[uint((uint64_t(m) * uint64_t(pc.num_q_heads) + uint64_t(qh)) * uint64_t(pc.head_dim) + uint64_t(d))] = acc * inv;
+}

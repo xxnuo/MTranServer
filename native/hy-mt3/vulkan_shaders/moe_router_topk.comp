@@ -1,0 +1,122 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t hidden_addr;
+    uint64_t router_w_addr;
+    uint64_t router_bias_addr;
+    uint64_t out_experts_addr;
+    uint64_t out_weights_addr;
+    uint M;
+    uint H;
+    uint E;
+    uint top_k;
+    float route_scale;
+    float topk_threshold;
+    uint min_topk;
+} pc;
+
+shared float s_probs[512];
+shared float s_scores[512];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= pc.M) return;
+
+    uint sg_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint64_t x_base = uint64_t(m) * uint64_t(pc.H);
+
+    BufF32 h_buf = BufF32(pc.hidden_addr);
+    BufF32 rw_buf = BufF32(pc.router_w_addr);
+
+    for (uint e = sg_id; e < pc.E; e += 8u) {
+        uint64_t rw_base = uint64_t(e) * uint64_t(pc.H);
+        float d = 0.0;
+        for (uint i = lane; i < pc.H; i += 32u) {
+            d += rw_buf.v[uint(rw_base + i)] * h_buf.v[uint(x_base + i)];
+        }
+        d = subgroupAdd(d);
+        if (lane == 0u) {
+            float p = 1.0 / (1.0 + exp(-d));
+            s_probs[e] = p;
+            float b = (pc.router_bias_addr != 0ul) ? BufF32(pc.router_bias_addr).v[e] : 0.0;
+            s_scores[e] = p + b;
+        }
+    }
+    barrier();
+
+    if (sg_id == 0u) {
+        int chosen_e[16];
+        float chosen_p[16];
+        float sum_all_p = 0.0;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            float local_best = -3.4028234e38;
+            int local_idx = 0;
+            for (uint e = lane; e < pc.E; e += 32u) {
+                float sc = s_scores[e];
+                if (sc > local_best || (sc == local_best && int(e) < local_idx)) {
+                    local_best = sc;
+                    local_idx = int(e);
+                }
+            }
+            for (uint off = 16u; off > 0u; off >>= 1) {
+                float ov = subgroupShuffleXor(local_best, off);
+                int oi = subgroupShuffleXor(local_idx, off);
+                if (ov > local_best || (ov == local_best && oi < local_idx)) {
+                    local_best = ov;
+                    local_idx = oi;
+                }
+            }
+            if (lane == 0u) {
+                s_scores[local_idx] = -3.4028234e38;
+                chosen_e[k] = local_idx;
+                chosen_p[k] = s_probs[local_idx];
+                sum_all_p += chosen_p[k];
+            }
+            subgroupBarrier();
+        }
+
+        if (lane == 0u) {
+            uint kept = pc.top_k;
+            float kept_sum = sum_all_p;
+            if (pc.topk_threshold < 1.0 && sum_all_p > 0.0) {
+                uint min_k = max(1u, min(pc.top_k, pc.min_topk));
+                float cutoff = pc.topk_threshold * sum_all_p;
+                float cum = 0.0;
+                kept_sum = 0.0;
+                kept = 0u;
+                for (uint k = 0u; k < pc.top_k; ++k) {
+                    cum += chosen_p[k];
+                    kept_sum += chosen_p[k];
+                    kept = k + 1u;
+                    if (kept >= min_k && cum >= cutoff) break;
+                }
+            }
+            float norm = (kept_sum > 0.0) ? (pc.route_scale / kept_sum) : (pc.route_scale / float(max(1u, kept)));
+            BufOutI32 oe = BufOutI32(pc.out_experts_addr);
+            BufOutF32 ow = BufOutF32(pc.out_weights_addr);
+            uint64_t out_base = uint64_t(m) * uint64_t(pc.top_k);
+            for (uint k = 0u; k < pc.top_k; ++k) {
+                if (k < kept) {
+                    oe.v[uint(out_base + k)] = chosen_e[k];
+                    ow.v[uint(out_base + k)] = chosen_p[k] * norm;
+                } else {
+                    oe.v[uint(out_base + k)] = -1;
+                    ow.v[uint(out_base + k)] = 0.0;
+                }
+            }
+        }
+    }
+}
