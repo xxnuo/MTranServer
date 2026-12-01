@@ -280,6 +280,9 @@ export interface GetSharedHyMt3EngineOptions {
   idleTimeoutSec?: number;
   prefixCacheCapacity?: number;
   specJudgeMargin?: number;
+  specJudgeStrictMargin?: number;
+  specJudgeUncertainMargin?: number;
+  specFullPassAccept?: boolean;
   moeTopKThreshold?: number;
   moeMinTopK?: number;
   draftProvider?: HyMt3DraftProvider;

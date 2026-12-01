@@ -2,7 +2,7 @@ import { open, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import protobuf from 'protobufjs';
 import schema from '../converter/schema.json';
-import { GgufReader, quantizeRowBlock64Q2, quantizeRowBlock64Q4 } from './gguf.js';
+import { GgufReader, float32ToFp16Bits, fp16ToFloat32, quantizeRowBlock64Q4 } from './gguf.js';
 import type { HyMt3ArchitectureConfig, HyMt3TensorManifestEntry } from './types.js';
 
 const modelType = protobuf.Root.fromJSON(schema).lookupType('onnx.ModelProto');
@@ -221,14 +221,296 @@ function buildCosSinCache(ropeTheta: number, headDim: number, maxPos: number): {
   return { cos, sin };
 }
 
+function packBlock64Bits3(qOut: Uint8Array, qBase: number, vals: Uint8Array): void {
+  // Pack 64 3-bit values (8 elements -> 3 bytes, LSB-first) into 24 bytes.
+  for (let g = 0; g < 8; g++) {
+    const p = g << 3;
+    const b0 =
+      (vals[p] & 7) |
+      ((vals[p + 1] & 7) << 3) |
+      ((vals[p + 2] & 3) << 6);
+    const b1 =
+      ((vals[p + 2] >> 2) & 1) |
+      ((vals[p + 3] & 7) << 1) |
+      ((vals[p + 4] & 7) << 4) |
+      ((vals[p + 5] & 1) << 7);
+    const b2 =
+      ((vals[p + 5] >> 1) & 3) |
+      ((vals[p + 6] & 7) << 2) |
+      ((vals[p + 7] & 7) << 5);
+    const o = qBase + g * 3;
+    qOut[o] = b0;
+    qOut[o + 1] = b1;
+    qOut[o + 2] = b2;
+  }
+}
+
+const Q3_BLOCK64_BUF = new Uint8Array(64);
+
+/** Quantize a float32 row into symmetric 3-bit block64 (zp = 4, 24B/block, FP16 scales). */
+export function quantizeRowBlock64Q3(
+  row: Float32Array,
+  cols: number,
+  qOut: Uint8Array,
+  qOutOffset: number,
+  sOut: Uint16Array,
+  sOutOffset: number
+): void {
+  const nb = (cols + 63) >> 6;
+  for (let b = 0; b < nb; b++) {
+    const start = b << 6;
+    const end = cols < start + 64 ? cols : start + 64;
+    let lo = 0;
+    let hi = 0;
+    for (let j = start; j < end; j++) {
+      const v = row[j];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    const rawScale = -lo / 4 > hi / 3 ? -lo / 4 : hi / 3;
+    const sBits = float32ToFp16Bits(rawScale);
+    sOut[sOutOffset + b] = sBits;
+    const scale = fp16ToFloat32(sBits);
+    const qBase = qOutOffset + b * 24;
+    if (scale === 0) {
+      for (let g = 0; g < 8; g++) {
+        qOut[qBase + g * 3] = 0x24;
+        qOut[qBase + g * 3 + 1] = 0x49;
+        qOut[qBase + g * 3 + 2] = 0x92;
+      }
+      continue;
+    }
+    const inv = 1 / scale;
+    for (let j = 0; j < 64; j++) {
+      const idx = start + j;
+      const v = idx < end ? row[idx] : 0;
+      let q = Math.round(v * inv) + 4;
+      if (q < 0) q = 0;
+      else if (q > 7) q = 7;
+      Q3_BLOCK64_BUF[j] = q;
+    }
+    packBlock64Bits3(qOut, qBase, Q3_BLOCK64_BUF);
+  }
+}
+
+/** Quantize a float32 row into symmetric 2-bit block64 (zp = 2, 16B/block, MSE-optimal signed FP16 scales). */
+export function quantizeRowBlock64Q2Mse(
+  row: Float32Array,
+  cols: number,
+  qOut: Uint8Array,
+  qOutOffset: number,
+  sOut: Uint16Array,
+  sOutOffset: number
+): void {
+  const nb = (cols + 63) >> 6;
+  for (let b = 0; b < nb; b++) {
+    const start = b << 6;
+    const end = cols < start + 64 ? cols : start + 64;
+    let sumSq = 0;
+    for (let j = start; j < end; j++) {
+      const v = row[j];
+      sumSq += v * v;
+    }
+    const qBase = qOutOffset + (b << 4);
+    if (sumSq === 0) {
+      sOut[sOutOffset + b] = 0;
+      qOut.fill(0xaa, qBase, qBase + 16);
+      continue;
+    }
+    const rms = Math.sqrt(sumSq / 64);
+    const solveLloyd = (sInit: number): { s16Bits: number; scale: number; err: number } => {
+      let s = sInit;
+      for (let it = 0; it < 4 && s !== 0; it++) {
+        let num = 0;
+        let den = 0;
+        const inv = 1 / s;
+        for (let j = start; j < end; j++) {
+          const v = row[j];
+          let q = Math.round(v * inv) + 2;
+          if (q < 0) q = 0;
+          else if (q > 3) q = 3;
+          const c = q - 2;
+          num += v * c;
+          den += c * c;
+        }
+        if (den > 0) s = num / den;
+      }
+      const s16Bits = float32ToFp16Bits(s);
+      const scale = fp16ToFloat32(s16Bits);
+      let err = 0;
+      if (scale === 0) {
+        err = sumSq;
+      } else {
+        const inv = 1 / scale;
+        for (let j = start; j < end; j++) {
+          const v = row[j];
+          let q = Math.round(v * inv) + 2;
+          if (q < 0) q = 0;
+          else if (q > 3) q = 3;
+          const d = (q - 2) * scale - v;
+          err += d * d;
+        }
+      }
+      return { s16Bits, scale, err };
+    };
+
+    const pos = solveLloyd(rms * 0.75);
+    const neg = solveLloyd(-rms * 0.75);
+    const best = neg.err + 1e-12 < pos.err ? neg : pos;
+    sOut[sOutOffset + b] = best.s16Bits;
+    if (best.scale === 0) {
+      qOut.fill(0xaa, qBase, qBase + 16);
+      continue;
+    }
+    const inv = 1 / best.scale;
+    if (end - start === 64) {
+      for (let j = 0; j < 16; j++) {
+        const p = start + (j << 2);
+        let q0 = Math.round(row[p] * inv) + 2;
+        let q1 = Math.round(row[p + 1] * inv) + 2;
+        let q2 = Math.round(row[p + 2] * inv) + 2;
+        let q3 = Math.round(row[p + 3] * inv) + 2;
+        if (q0 < 0) q0 = 0; else if (q0 > 3) q0 = 3;
+        if (q1 < 0) q1 = 0; else if (q1 > 3) q1 = 3;
+        if (q2 < 0) q2 = 0; else if (q2 > 3) q2 = 3;
+        if (q3 < 0) q3 = 0; else if (q3 > 3) q3 = 3;
+        qOut[qBase + j] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
+      }
+    } else {
+      for (let j = 0; j < 16; j++) {
+        const base = start + (j << 2);
+        let packed = 0;
+        for (let k = 0; k < 4; k++) {
+          const idx = base + k;
+          const v = idx < end ? row[idx] : 0;
+          let q = Math.round(v * inv) + 2;
+          if (q < 0) q = 0; else if (q > 3) q = 3;
+          packed |= q << (k << 1);
+        }
+        qOut[qBase + j] = packed;
+      }
+    }
+  }
+}
+
+/** Quantize a float32 row into asymmetric per-block-64 (bits=2|3|4) with FP16 scale and FP16 zero/min. */
+export function quantizeRowBlock64Asym(
+  bits: 2 | 3 | 4,
+  row: Float32Array,
+  cols: number,
+  qOut: Uint8Array,
+  qOutOffset: number,
+  sOut: Uint16Array,
+  sOutOffset: number,
+  zOut: Uint16Array,
+  zOutOffset: number
+): void {
+  const nb = (cols + 63) >> 6;
+  const qMax = (1 << bits) - 1;
+  const bpb = bits === 4 ? 32 : bits === 3 ? 24 : 16;
+  for (let b = 0; b < nb; b++) {
+    const start = b << 6;
+    const end = cols < start + 64 ? cols : start + 64;
+    const count = end - start;
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+    for (let j = start; j < end; j++) {
+      const v = row[j];
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+    if (!Number.isFinite(minVal)) {
+      minVal = 0;
+      maxVal = 0;
+    }
+    let za = minVal;
+    let sa = maxVal > minVal ? (maxVal - minVal) / qMax : 0;
+    if (bits === 2 && sa > 0 && count > 0) {
+      for (let it = 0; it < 4 && sa > 0; it++) {
+        let sumV = 0;
+        let sumQ = 0;
+        let sumQ2 = 0;
+        let sumQV = 0;
+        const inv = 1 / sa;
+        for (let j = start; j < end; j++) {
+          const v = row[j];
+          let q = Math.round((v - za) * inv);
+          if (q < 0) q = 0;
+          else if (q > 3) q = 3;
+          sumV += v;
+          sumQ += q;
+          sumQ2 += q * q;
+          sumQV += q * v;
+        }
+        const det = count * sumQ2 - sumQ * sumQ;
+        if (det > 0) {
+          const nextS = (count * sumQV - sumQ * sumV) / det;
+          if (nextS > 0) {
+            sa = nextS;
+            za = (sumV - sa * sumQ) / count;
+          }
+        }
+      }
+    }
+    const zBits = float32ToFp16Bits(za);
+    const zero = fp16ToFloat32(zBits);
+    const sBits = float32ToFp16Bits(Math.max(0, sa));
+    const scale = fp16ToFloat32(sBits);
+    sOut[sOutOffset + b] = sBits;
+    zOut[zOutOffset + b] = zBits;
+
+    const qBase = qOutOffset + b * bpb;
+    if (scale === 0) {
+      qOut.fill(0, qBase, qBase + bpb);
+      continue;
+    }
+    const inv = 1 / scale;
+    if (bits === 4) {
+      for (let j = 0; j < 32; j++) {
+        const i0 = start + (j << 1);
+        const i1 = i0 + 1;
+        let q0 = Math.round(((i0 < end ? row[i0] : zero) - zero) * inv);
+        let q1 = Math.round(((i1 < end ? row[i1] : zero) - zero) * inv);
+        if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+        if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+        qOut[qBase + j] = q0 | (q1 << 4);
+      }
+    } else if (bits === 2) {
+      for (let j = 0; j < 16; j++) {
+        const base = start + (j << 2);
+        let packed = 0;
+        for (let k = 0; k < 4; k++) {
+          const idx = base + k;
+          let q = Math.round(((idx < end ? row[idx] : zero) - zero) * inv);
+          if (q < 0) q = 0; else if (q > 3) q = 3;
+          packed |= q << (k << 1);
+        }
+        qOut[qBase + j] = packed;
+      }
+    } else {
+      for (let j = 0; j < 64; j++) {
+        const idx = start + j;
+        let q = Math.round(((idx < end ? row[idx] : zero) - zero) * inv);
+        if (q < 0) q = 0; else if (q > 7) q = 7;
+        Q3_BLOCK64_BUF[j] = q;
+      }
+      packBlock64Bits3(qOut, qBase, Q3_BLOCK64_BUF);
+    }
+  }
+}
+
 async function writeMoeExpertsBinary(
   expertsPath: string,
   gguf: GgufReader,
   config: HyMt3ArchitectureConfig,
-  bits: 2 | 4
+  bits: 2 | 3 | 4,
+  asymmetric = false
 ): Promise<void> {
   const fh = await open(expertsPath, 'w');
   try {
+    // flags = 3: bit 0 = uint16 fp16 scales, bit 1 = concatenated gate_up [2*E_inter, H] then down [H, E_inter]
+    // flags = 7: adds bit 2 = uint16 fp16 asymmetric zeros (min) per block64 after scales
+    const flags = asymmetric ? 7 : 3;
     const header = Buffer.alloc(4096);
     header.write('MTMOE001', 0, 'ascii');
     header.writeUInt32LE(1, 8);
@@ -241,8 +523,7 @@ async function writeMoeExpertsBinary(
     header.writeUInt32LE(bits, 36);
     header.writeUInt32LE(64, 40);
     header.writeFloatLE(Math.fround(config.routerScalingFactor), 44);
-    // flags = 3: bit 0 = uint16 fp16 scales, bit 1 = concatenated gate_up [2*E_inter, H] then down [H, E_inter]
-    header.writeUInt32LE(3, 48);
+    header.writeUInt32LE(flags, 48);
 
     let cursor = 4096;
     await fh.write(header, 0, 4096, 0);
@@ -252,25 +533,37 @@ async function writeMoeExpertsBinary(
     const E = config.numExperts;
     const nbH = Math.ceil(H / 64);
     const nbE = Math.ceil(E_inter / 64);
-    const qBytesPerBlock = bits === 4 ? 32 : 16;
-    const quantizeRow = bits === 4 ? quantizeRowBlock64Q4 : quantizeRowBlock64Q2;
+    const qBytesPerBlock = bits === 4 ? 32 : bits === 3 ? 24 : 16;
 
     const guQRowBytes = nbH * qBytesPerBlock;
     const downQRowBytes = nbE * qBytesPerBlock;
     const guQBytes = 2 * E_inter * guQRowBytes;
     const guSBytes = 2 * E_inter * nbH * 2;
+    const guZBytes = asymmetric ? guSBytes : 0;
     const downQBytes = H * downQRowBytes;
     const downSBytes = H * nbE * 2;
-    const rawExpertBytes = guQBytes + guSBytes + downQBytes + downSBytes;
+    const downZBytes = asymmetric ? downSBytes : 0;
+    const rawExpertBytes = guQBytes + guSBytes + guZBytes + downQBytes + downSBytes + downZBytes;
     const expertStride = alignUp64(rawExpertBytes);
 
     const guQOff = 0;
     const guSOff = guQOff + guQBytes;
-    const downQOff = guSOff + guSBytes;
+    const guZOff = guSOff + guSBytes;
+    const downQOff = guZOff + guZBytes;
     const downSOff = downQOff + downQBytes;
+    const downZOff = downSOff + downSBytes;
     const guSHalfOff = guSOff >>> 1;
+    const guZHalfOff = guZOff >>> 1;
     const downSHalfOff = downSOff >>> 1;
+    const downZHalfOff = downZOff >>> 1;
     const expertStrideHalves = expertStride >>> 1;
+
+    const quantizeRowSym =
+      bits === 4
+        ? quantizeRowBlock64Q4
+        : bits === 3
+          ? quantizeRowBlock64Q3
+          : quantizeRowBlock64Q2Mse;
 
     const maxLayerChunkBytes = 384 * 1024 * 1024;
     const expertsPerChunk = Math.max(1, Math.min(E, Math.floor(maxLayerChunkBytes / expertStride)));
@@ -316,14 +609,28 @@ async function writeMoeExpertsBinary(
             const rel = rowIdx - gateStartRow;
             const le = Math.floor(rel / E_inter);
             const localRow = rel - le * E_inter;
-            quantizeRow(
-              rowF32,
-              H,
-              layerBuf,
-              le * expertStride + guQOff + localRow * guQRowBytes,
-              layerScales,
-              le * expertStrideHalves + guSHalfOff + localRow * nbH
-            );
+            if (asymmetric) {
+              quantizeRowBlock64Asym(
+                bits,
+                rowF32,
+                H,
+                layerBuf,
+                le * expertStride + guQOff + localRow * guQRowBytes,
+                layerScales,
+                le * expertStrideHalves + guSHalfOff + localRow * nbH,
+                layerScales,
+                le * expertStrideHalves + guZHalfOff + localRow * nbH
+              );
+            } else {
+              quantizeRowSym(
+                rowF32,
+                H,
+                layerBuf,
+                le * expertStride + guQOff + localRow * guQRowBytes,
+                layerScales,
+                le * expertStrideHalves + guSHalfOff + localRow * nbH
+              );
+            }
           },
           { startRow: gateStartRow, rowCount: chunkE * E_inter }
         );
@@ -334,14 +641,28 @@ async function writeMoeExpertsBinary(
             const rel = rowIdx - gateStartRow;
             const le = Math.floor(rel / E_inter);
             const guRow = E_inter + (rel - le * E_inter);
-            quantizeRow(
-              rowF32,
-              H,
-              layerBuf,
-              le * expertStride + guQOff + guRow * guQRowBytes,
-              layerScales,
-              le * expertStrideHalves + guSHalfOff + guRow * nbH
-            );
+            if (asymmetric) {
+              quantizeRowBlock64Asym(
+                bits,
+                rowF32,
+                H,
+                layerBuf,
+                le * expertStride + guQOff + guRow * guQRowBytes,
+                layerScales,
+                le * expertStrideHalves + guSHalfOff + guRow * nbH,
+                layerScales,
+                le * expertStrideHalves + guZHalfOff + guRow * nbH
+              );
+            } else {
+              quantizeRowSym(
+                rowF32,
+                H,
+                layerBuf,
+                le * expertStride + guQOff + guRow * guQRowBytes,
+                layerScales,
+                le * expertStrideHalves + guSHalfOff + guRow * nbH
+              );
+            }
           },
           { startRow: gateStartRow, rowCount: chunkE * E_inter }
         );
@@ -353,14 +674,28 @@ async function writeMoeExpertsBinary(
             const rel = rowIdx - downStartRow;
             const le = Math.floor(rel / H);
             const localRow = rel - le * H;
-            quantizeRow(
-              rowF32,
-              E_inter,
-              layerBuf,
-              le * expertStride + downQOff + localRow * downQRowBytes,
-              layerScales,
-              le * expertStrideHalves + downSHalfOff + localRow * nbE
-            );
+            if (asymmetric) {
+              quantizeRowBlock64Asym(
+                bits,
+                rowF32,
+                E_inter,
+                layerBuf,
+                le * expertStride + downQOff + localRow * downQRowBytes,
+                layerScales,
+                le * expertStrideHalves + downSHalfOff + localRow * nbE,
+                layerScales,
+                le * expertStrideHalves + downZHalfOff + localRow * nbE
+              );
+            } else {
+              quantizeRowSym(
+                rowF32,
+                E_inter,
+                layerBuf,
+                le * expertStride + downQOff + localRow * downQRowBytes,
+                layerScales,
+                le * expertStrideHalves + downSHalfOff + localRow * nbE
+              );
+            }
           },
           { startRow: downStartRow, rowCount: chunkE * H }
         );
@@ -384,7 +719,8 @@ export interface ConvertGgufToOnnxOptions {
   emitGpuOnnx?: boolean;
   maxRopePositions?: number;
   repetitionPenalty?: number;
-  expertBits?: 2 | 4;
+  expertBits?: 2 | 3 | 4;
+  asymmetricMoe?: boolean;
   qkNormBeforeRope?: boolean;
 }
 
@@ -1146,7 +1482,9 @@ export async function convertGgufToOnnx(
         throw new Error('expertsPath is required for MoE GGUF conversion');
       }
       const expertBits = options.expertBits ?? 4;
-      await writeMoeExpertsBinary(options.expertsPath, gguf, config, expertBits);
+      const asymEnv = process.env.MTRAN_EXPORT_MOE_ASYM?.trim().toLowerCase();
+      const asymmetric = options.asymmetricMoe ?? (asymEnv === '1' || asymEnv === 'true' || asymEnv === 'yes');
+      await writeMoeExpertsBinary(options.expertsPath, gguf, config, expertBits, asymmetric);
     }
 
     const baseInputs: OnnxValueInfoProto[] = [

@@ -51,6 +51,9 @@ interface TranslateBackendRequest {
   oneShotDraftPrefill?: boolean;
   moeTopKThreshold?: number;
   moeMinTopK?: number;
+  specJudgeStrictMargin?: number;
+  specJudgeUncertainMargin?: number;
+  specFullPassAccept?: boolean;
 }
 
 interface TranslateBatchBackendItem {
@@ -74,6 +77,9 @@ interface TranslateBatchBackendRequest {
   oneShotDraftPrefill?: boolean;
   moeTopKThreshold?: number;
   moeMinTopK?: number;
+  specJudgeStrictMargin?: number;
+  specJudgeUncertainMargin?: number;
+  specFullPassAccept?: boolean;
 }
 
 interface LlmBackendSession {
@@ -106,6 +112,9 @@ export function resolveEngineLlmTuning(
     specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (hasDraftBatchProvider ? 1.5 : 0.0)),
     moeTopKThreshold: overrides?.moeTopKThreshold ?? (hasEnvThreshold ? env.moeTopKThreshold : 0.9),
     moeMinTopK: overrides?.moeMinTopK ?? env.moeMinTopK,
+    specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? env.specJudgeStrictMargin,
+    specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? env.specJudgeUncertainMargin,
+    specFullPassAccept: overrides?.specFullPassAccept ?? env.specFullPassAccept,
   };
 }
 
@@ -273,11 +282,18 @@ export class GpuWorkerClient implements LlmBackendSession {
       const moeTopKThreshold = req.moeTopKThreshold ?? 1.0;
       const moeMinTopK = req.moeMinTopK && req.moeMinTopK > 0 ? req.moeMinTopK : 2;
       const oneShotDraftPrefill = req.oneShotDraftPrefill ?? true;
+      const specJudgeStrictMargin = req.specJudgeStrictMargin ?? 0;
+      const specJudgeUncertainMargin = req.specJudgeUncertainMargin ?? 0;
+      const specFullPassAccept = req.specFullPassAccept ?? false;
       const hasExtTrailer =
         specJudgeMargin !== 0 ||
         moeTopKThreshold !== 1.0 ||
         moeMinTopK !== 2 ||
         !oneShotDraftPrefill;
+      const hasExtSpecTrailer =
+        specJudgeStrictMargin !== 0 ||
+        specJudgeUncertainMargin !== 0 ||
+        specFullPassAccept;
 
       const headerBytes =
         4 + // cmd
@@ -290,7 +306,8 @@ export class GpuWorkerClient implements LlmBackendSession {
         4 + // maxNewTokens
         4 + // repetitionPenalty
         4 + // flags
-        (hasExtTrailer ? 16 : 0);
+        (hasExtTrailer ? 16 : 0) +
+        (hasExtSpecTrailer ? 12 : 0);
 
       const buf = Buffer.allocUnsafe(headerBytes);
       let off = 0;
@@ -315,6 +332,7 @@ export class GpuWorkerClient implements LlmBackendSession {
         (req.ngramSpeculative === false ? 0 : 1) |
         (hasExtTrailer ? 2 : 0) |
         (specDraftLen === 0 ? 4 : 0) |
+        (hasExtSpecTrailer ? 16 : 0) |
         ((specDraftLen & 0xff) << 8);
       writeU32(flags);
       if (hasExtTrailer) {
@@ -322,6 +340,11 @@ export class GpuWorkerClient implements LlmBackendSession {
         buf.writeFloatLE(Math.fround(moeTopKThreshold), off); off += 4;
         writeU32(moeMinTopK);
         writeU32(oneShotDraftPrefill ? 1 : 0);
+      }
+      if (hasExtSpecTrailer) {
+        buf.writeFloatLE(Math.fround(specJudgeStrictMargin), off); off += 4;
+        buf.writeFloatLE(Math.fround(specJudgeUncertainMargin), off); off += 4;
+        writeU32(specFullPassAccept ? 1 : 0);
       }
 
       await this.writeStdin(buf);
@@ -358,6 +381,9 @@ export class GpuWorkerClient implements LlmBackendSession {
       const moeTopKThreshold = req.moeTopKThreshold ?? 1.0;
       const moeMinTopK = req.moeMinTopK && req.moeMinTopK > 0 ? req.moeMinTopK : 2;
       const oneShotDraftPrefill = req.oneShotDraftPrefill ?? true;
+      const specJudgeStrictMargin = req.specJudgeStrictMargin ?? 0;
+      const specJudgeUncertainMargin = req.specJudgeUncertainMargin ?? 0;
+      const specFullPassAccept = req.specFullPassAccept ?? false;
       const hasPerItemMeta = req.items.some(
         it => (it.prefixIds !== undefined && it.prefixIds.length > 0) || (it.shortlistIds !== undefined && it.shortlistIds !== null)
       );
@@ -366,6 +392,10 @@ export class GpuWorkerClient implements LlmBackendSession {
         moeTopKThreshold !== 1.0 ||
         moeMinTopK !== 2 ||
         !oneShotDraftPrefill;
+      const hasExtSpecTrailer =
+        specJudgeStrictMargin !== 0 ||
+        specJudgeUncertainMargin !== 0 ||
+        specFullPassAccept;
 
       let totalBytes =
         4 + // cmd = 3
@@ -376,7 +406,8 @@ export class GpuWorkerClient implements LlmBackendSession {
         4 + // eosTokenId
         4 + // repPenalty
         4 + // flags
-        (hasExtTrailer ? 16 : 0);
+        (hasExtTrailer ? 16 : 0) +
+        (hasExtSpecTrailer ? 12 : 0);
       for (const item of req.items) {
         totalBytes += 4 + item.suffixIds.length * 4 + 4 + (item.draftIds?.length ?? 0) * 4 + 4;
         if (hasPerItemMeta) {
@@ -406,6 +437,7 @@ export class GpuWorkerClient implements LlmBackendSession {
         (hasExtTrailer ? 2 : 0) |
         (specDraftLen === 0 ? 4 : 0) |
         (hasPerItemMeta ? 8 : 0) |
+        (hasExtSpecTrailer ? 16 : 0) |
         ((specDraftLen & 0xff) << 8);
       writeU32(flags);
 
@@ -423,6 +455,11 @@ export class GpuWorkerClient implements LlmBackendSession {
         buf.writeFloatLE(Math.fround(moeTopKThreshold), off); off += 4;
         writeU32(moeMinTopK);
         writeU32(oneShotDraftPrefill ? 1 : 0);
+      }
+      if (hasExtSpecTrailer) {
+        buf.writeFloatLE(Math.fround(specJudgeStrictMargin), off); off += 4;
+        buf.writeFloatLE(Math.fround(specJudgeUncertainMargin), off); off += 4;
+        writeU32(specFullPassAccept ? 1 : 0);
       }
 
       await this.writeStdin(buf);
@@ -652,6 +689,7 @@ interface CoalesceItem extends SegmentInput {
   preEncodedSuffixIds?: Int32Array;
   maxTokens?: number;
   repetitionPenalty?: number;
+  enqueuedWave?: number;
   resolve: (out: string) => void;
   reject: (err: unknown) => void;
   onChatComplete?: (text: string, completionTokens: number) => void;
@@ -700,6 +738,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   private preppedWave: PreparedWave | null = null;
   private hwRunning = false;
   private hwPromise: Promise<void> | null = null;
+  private waveSerial = 0;
 
   get busy(): boolean {
     return this.hwRunning || this.prepRunning || this.preppedWave !== null || this.groupQueue.length > 0;
@@ -839,17 +878,59 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         this.pendingGroups.delete(key);
         continue;
       }
-      if (group.items.length > this.maxBatch) {
-        group.items.sort((a, b) => a.sourceIds.length - b.sourceIds.length);
-        const items = group.items.splice(0, this.maxBatch);
-        this.groupQueue.push(key);
-        return {
-          kind: group.kind,
-          items,
-        };
+      const curWave = this.waveSerial++;
+      let starvedItem: CoalesceItem | undefined;
+      for (let i = 0; i < group.items.length; i++) {
+        const it = group.items[i];
+        if (it.enqueuedWave !== undefined && curWave - it.enqueuedWave >= 4) {
+          if (!starvedItem || it.enqueuedWave < starvedItem.enqueuedWave!) {
+            starvedItem = it;
+          }
+        }
       }
-      this.pendingGroups.delete(key);
-      return group;
+      group.items.sort((a, b) => a.sourceIds.length - b.sourceIds.length);
+      let items: CoalesceItem[];
+      if (starvedItem) {
+        // Prevent starvation of long items under steady short arrivals by bucketing around oldest aged item.
+        const targetLen = starvedItem.sourceIds.length;
+        const minLen = Math.floor(targetLen / 2);
+        const maxLen = Math.max(targetLen * 2, targetLen + 32);
+        const picked: CoalesceItem[] = [];
+        const rest: CoalesceItem[] = [];
+        for (let i = 0; i < group.items.length; i++) {
+          const it = group.items[i];
+          if (picked.length < this.maxBatch && it.sourceIds.length >= minLen && it.sourceIds.length <= maxLen) {
+            picked.push(it);
+          } else {
+            rest.push(it);
+          }
+        }
+        items = picked;
+        group.items = rest;
+      } else {
+        const baseLen = group.items[0].sourceIds.length;
+        const maxWaveLen = Math.max(baseLen * 2, baseLen + 32);
+        const limit = Math.min(group.items.length, this.maxBatch);
+        let take = 1;
+        while (take < limit && group.items[take].sourceIds.length <= maxWaveLen) {
+          take++;
+        }
+        if (take < group.items.length) {
+          items = group.items.splice(0, take);
+        } else {
+          this.pendingGroups.delete(key);
+          return group;
+        }
+      }
+      if (group.items.length > 0) {
+        this.groupQueue.push(key);
+      } else {
+        this.pendingGroups.delete(key);
+      }
+      return {
+        kind: group.kind,
+        items,
+      };
     }
     return null;
   }
@@ -863,7 +944,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       this.backend.runtime === 'native-cuda' ||
       this.backend.runtime === 'native-metal' ||
       this.backend.runtime === 'native-vulkan';
-    const specCutoff = isGpu ? 8 : 6;
+    const specCutoff = isGpu ? 16 : 6;
     const tuning = this.resolveLlmTuning();
 
     if (wave.kind === 'chat') {
@@ -895,6 +976,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
             oneShotDraftPrefill: true,
             moeTopKThreshold: tuning.moeTopKThreshold,
             moeMinTopK: tuning.moeMinTopK,
+            specJudgeStrictMargin: tuning.specJudgeStrictMargin,
+            specJudgeUncertainMargin: tuning.specJudgeUncertainMargin,
+            specFullPassAccept: tuning.specFullPassAccept,
           },
         };
       }
@@ -931,7 +1015,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const batchShortlist = useSharedMeta && firstNormHint
         ? (groupShortlists.get(firstNormHint) ?? null)
         : null;
-      const enableSpec = items.length < specCutoff;
+      const enableSpec = isGpu ? items.length <= specCutoff : items.length < specCutoff;
       return {
         items,
         order,
@@ -949,12 +1033,15 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           oneShotDraftPrefill: enableSpec,
           moeTopKThreshold: tuning.moeTopKThreshold,
           moeMinTopK: tuning.moeMinTopK,
+          specJudgeStrictMargin: tuning.specJudgeStrictMargin,
+          specJudgeUncertainMargin: tuning.specJudgeUncertainMargin,
+          specFullPassAccept: tuning.specFullPassAccept,
         },
       };
     }
 
     const repPenalty = defaultRepPenalty;
-    const allowDraft = items.length < specCutoff;
+    const allowDraft = isGpu ? items.length <= specCutoff : items.length < specCutoff;
     const draftTexts = allowDraft
       ? await this.resolveWaveDraftTexts(items)
       : new Array<string | undefined>(items.length);
@@ -994,6 +1081,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           oneShotDraftPrefill: true,
           moeTopKThreshold: tuning.moeTopKThreshold,
           moeMinTopK: tuning.moeMinTopK,
+          specJudgeStrictMargin: tuning.specJudgeStrictMargin,
+          specJudgeUncertainMargin: tuning.specJudgeUncertainMargin,
+          specFullPassAccept: tuning.specFullPassAccept,
         },
       };
     }
@@ -1053,7 +1143,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       ? (groupShortlists.get(firstNormToLang) ?? null)
       : null;
 
-    const specDraftLen = !allowDraft ? 0 : (items.length <= 4 && hasAnyDraft ? 32 : 8);
+    const specDraftLen = !allowDraft ? 0 : ((isGpu || items.length <= 4) && hasAnyDraft ? 32 : 8);
     const oneShotDraftPrefill = allowDraft;
     const ngramSpeculative = allowDraft;
 
@@ -1074,6 +1164,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         oneShotDraftPrefill,
         moeTopKThreshold: tuning.moeTopKThreshold,
         moeMinTopK: tuning.moeMinTopK,
+        specJudgeStrictMargin: tuning.specJudgeStrictMargin,
+        specJudgeUncertainMargin: tuning.specJudgeUncertainMargin,
+        specFullPassAccept: tuning.specFullPassAccept,
       },
     };
   }
@@ -1228,6 +1321,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         ...segment,
         fromLang,
         toLang,
+        enqueuedWave: this.waveSerial,
         ...(hasExtras ? { glossary: options.glossary, context: options.context } : {}),
         ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
         resolve,
@@ -1270,6 +1364,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         preEncodedSuffixIds: encoded.suffixIds,
         maxTokens: options.maxTokens,
         repetitionPenalty: options.repetitionPenalty,
+        enqueuedWave: this.waveSerial,
         resolve: () => {},
         reject,
         onChatComplete: (text, completionTokens) => {
@@ -1469,6 +1564,9 @@ async function tryCpuSession(
             specDraftLen: req.specDraftLen,
             specJudgeMargin: req.specJudgeMargin,
             oneShotDraftPrefill: req.oneShotDraftPrefill,
+            specJudgeStrictMargin: req.specJudgeStrictMargin,
+            specJudgeUncertainMargin: req.specJudgeUncertainMargin,
+            specFullPassAccept: req.specFullPassAccept,
           });
           return res.tokens;
         },
@@ -1493,6 +1591,9 @@ async function tryCpuSession(
               oneShotDraftPrefill: req.oneShotDraftPrefill,
               moeTopKThreshold: req.moeTopKThreshold,
               moeMinTopK: req.moeMinTopK,
+              specJudgeStrictMargin: req.specJudgeStrictMargin,
+              specJudgeUncertainMargin: req.specJudgeUncertainMargin,
+              specFullPassAccept: req.specFullPassAccept,
             });
             return res.tokens;
           }
@@ -1512,6 +1613,9 @@ async function tryCpuSession(
               specDraftLen: req.specDraftLen,
               specJudgeMargin: req.specJudgeMargin,
               oneShotDraftPrefill: req.oneShotDraftPrefill,
+              specJudgeStrictMargin: req.specJudgeStrictMargin,
+              specJudgeUncertainMargin: req.specJudgeUncertainMargin,
+              specFullPassAccept: req.specFullPassAccept,
             });
             out.push(res.tokens);
           }
@@ -1659,6 +1763,9 @@ export async function createHyMt3Engine(
     ...(options.specJudgeMargin !== undefined ? { specJudgeMargin: options.specJudgeMargin } : {}),
     ...(options.moeTopKThreshold !== undefined ? { moeTopKThreshold: options.moeTopKThreshold } : {}),
     ...(options.moeMinTopK !== undefined ? { moeMinTopK: options.moeMinTopK } : {}),
+    ...(options.specJudgeStrictMargin !== undefined ? { specJudgeStrictMargin: options.specJudgeStrictMargin } : {}),
+    ...(options.specJudgeUncertainMargin !== undefined ? { specJudgeUncertainMargin: options.specJudgeUncertainMargin } : {}),
+    ...(options.specFullPassAccept !== undefined ? { specFullPassAccept: options.specFullPassAccept } : {}),
   };
   const resolvedTuning = resolveEngineLlmTuning(tuningOverrides, Boolean(options.draftBatchProvider));
 

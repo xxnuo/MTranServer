@@ -12,7 +12,7 @@ import {
   quantizeRowBlock64Q2,
   quantizeRowBlock64Q4,
 } from '../src/hy-mt3/gguf.js';
-import { convertGgufToOnnx } from '../src/hy-mt3/graph-builder.js';
+import { convertGgufToOnnx, quantizeRowBlock64Asym, quantizeRowBlock64Q3 } from '../src/hy-mt3/graph-builder.js';
 import {
   HY_MT3_LANGUAGES,
   GpuWorkerClient,
@@ -33,7 +33,7 @@ import {
   shouldUseChinesePrompt,
 } from '../src/hy-mt3/index.js';
 import { defaultIntraOpThreads, resolveEngineLlmTuning } from '../src/hy-mt3/engine.js';
-import { unionSourceTokensIntoShortlist } from '../src/hy-mt3/languages.js';
+import { buildTargetShortlist, unionSourceTokensIntoShortlist } from '../src/hy-mt3/languages.js';
 import { GgmlType, GgufValueType } from '../src/hy-mt3/types.js';
 
 const ModelProto = protobuf.Root.fromJSON(schema).lookupType('onnx.ModelProto');
@@ -1396,6 +1396,10 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
               if (!need(16)) return;
               off += 16;
             }
+            if ((flags & 16) !== 0) {
+              if (!need(12)) return;
+              off += 12;
+            }
             acc = acc.subarray(off);
             const out = Buffer.alloc(4);
             out.writeInt32LE(${helloTokId}, 0);
@@ -1420,6 +1424,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
             const flags = acc.readUInt32LE(off - 4);
             const hasTrailer = (flags & 2) !== 0;
             const hasPerItemMeta = (flags & 8) !== 0;
+            const hasSpecTrailer = (flags & 16) !== 0;
             const drafts = [];
             const itemPrefixes = [];
             const itemShortlists = [];
@@ -1462,6 +1467,16 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
               oneShotDraftPrefill = (acc.readUInt32LE(off + 12) & 1) !== 0;
               off += 16;
             }
+            let specJudgeStrictMargin = 0;
+            let specJudgeUncertainMargin = 0;
+            let specFullPassAccept = false;
+            if (hasSpecTrailer) {
+              if (!need(12)) return;
+              specJudgeStrictMargin = acc.readFloatLE(off);
+              specJudgeUncertainMargin = acc.readFloatLE(off + 4);
+              specFullPassAccept = (acc.readUInt32LE(off + 8) & 1) !== 0;
+              off += 12;
+            }
             fs.appendFileSync(logPath, JSON.stringify({
               cmd: 3,
               batchSize,
@@ -1469,12 +1484,16 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
               specDraftLen: (flags >> 8) & 0xff,
               ngramSpeculative: (flags & 1) !== 0,
               hasTrailer,
+              hasSpecTrailer,
               explicitZeroSpec: (flags & 4) !== 0,
               hasPerItemMeta,
               specJudgeMargin,
               moeTopKThreshold,
               moeMinTopK,
               oneShotDraftPrefill,
+              specJudgeStrictMargin,
+              specJudgeUncertainMargin,
+              specFullPassAccept,
               sharedPrefixLen: pLen,
               sharedShortlistLen: shLen,
               itemPrefixes,
@@ -1619,7 +1638,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     // 3. Active-queue completion-driven coalescing: launch 1 active cmd=1 call (6ms), then 2 concurrent calls
     batchCalls = 0;
     const activeCall = engine.translateAsync('en', 'fr', 'Hello');
-    await new Promise(r => setTimeout(r, 0));
+    await new Promise(r => setTimeout(r, 2));
     const q1 = engine.translateAsync('en', 'fr', 'Hello');
     const q2 = engine.translateAsync('en', 'fr', 'world');
     await Promise.all([activeCall, q1, q2]);
@@ -1637,19 +1656,29 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(batchCalls).toBe(1);
     expect(lastBatchSize).toBe(3);
 
-    // 5. Adaptive K(B): GPU batchSize >= 8 sets specDraftLen = 0 (flags & 4u) and bypasses draftBatchProvider completely
+    // 5. Adaptive K(B): GPU batchSize <= 16 enables 1-shot Bergamot (specDraftLen = 32), while B > 16 sets specDraftLen = 0 (flags & 4u)
+    batchCalls = 0;
+    const beforeB16Drafts = draftBatchCalls;
+    const gpuB16Out = await Promise.all(
+      Array.from({ length: 16 }, (_, i) => engine.translateAsync('en', 'fr', i % 2 === 0 ? 'Hello' : 'world'))
+    );
+    expect(gpuB16Out).toEqual(Array.from({ length: 16 }, (_, i) => (i % 2 === 0 ? 'Hello' : 'world')));
+    expect(batchCalls).toBe(1);
+    expect(lastBatchSize).toBe(16);
+    expect(draftBatchCalls).toBe(beforeB16Drafts + 1);
+
     batchCalls = 0;
     const beforeSkipDrafts = draftBatchCalls;
     const gpuCutoffOut = await Promise.all(
-      Array.from({ length: 8 }, (_, i) => engine.translateAsync('en', 'fr', i % 2 === 0 ? 'Hello' : 'world'))
+      Array.from({ length: 17 }, (_, i) => engine.translateAsync('en', 'fr', i % 2 === 0 ? 'Hello' : 'world'))
     );
     const fallbackTokStr = tok.decode(Int32Array.of(worldTokId));
-    expect(gpuCutoffOut).toEqual(Array.from({ length: 8 }, () => fallbackTokStr));
+    expect(gpuCutoffOut).toEqual(Array.from({ length: 17 }, () => fallbackTokStr));
     expect(batchCalls).toBe(1);
-    expect(lastBatchSize).toBe(8);
+    expect(lastBatchSize).toBe(17);
     expect(draftBatchCalls).toBe(beforeSkipDrafts);
 
-    // 6. Extended scalar trailer roundtrip (flags & 2u) over GpuWorkerClient.translateBatch
+    // 6. Extended scalar trailer roundtrip (flags & 2u) + Phase 5 spec trailer (flags & 16u) over GpuWorkerClient.translateBatch
     await client.translateBatch({
       sharedPrefixIds: Int32Array.of(1),
       items: [{ suffixIds: Int32Array.of(3), draftIds: Int32Array.of(helloTokId), maxNewTokens: 16 }],
@@ -1663,21 +1692,26 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       moeTopKThreshold: 0.85,
       moeMinTopK: 3,
       oneShotDraftPrefill: false,
+      specJudgeStrictMargin: 0.5,
+      specJudgeUncertainMargin: 2.25,
+      specFullPassAccept: true,
     });
 
     const frames = (await fs.readFile(mockBatchLogPath, 'utf8'))
       .trim()
       .split('\n')
       .map(line => JSON.parse(line));
-    // Frame 0: directBatch (specDraftLen=8, default trailer omitted)
+    // Frame 0: directBatch (specDraftLen=8, default trailers omitted)
     expect(frames[0].specDraftLen).toBe(8);
     expect(frames[0].hasTrailer).toBe(false);
+    expect(frames[0].hasSpecTrailer).toBe(false);
     expect(frames[0].hasPerItemMeta).toBe(false);
     // Frame 1: bOut (B=2 w/ Bergamot draft -> adaptive specDraftLen=32, oneShotDraftPrefill=true, calibrated Wave 2.3 defaults)
     expect(frames[1].batchSize).toBe(2);
     expect(frames[1].specDraftLen).toBe(32);
     expect(frames[1].oneShotDraftPrefill).toBe(true);
     expect(frames[1].hasTrailer).toBe(true);
+    expect(frames[1].hasSpecTrailer).toBe(false);
     expect(frames[1].specJudgeMargin).toBeCloseTo(1.5, 4);
     expect(frames[1].moeTopKThreshold).toBeCloseTo(0.9, 4);
     // Frame 4: cross-language co-batch -> flags & 8u per-item prefixIds & shortlistIds
@@ -1687,20 +1721,30 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(crossFrame.itemPrefixes).toHaveLength(3);
     expect(crossFrame.itemPrefixes.every((p: number[]) => p.length > 0)).toBe(true);
     expect(crossFrame.itemPrefixes[0]).not.toEqual(crossFrame.itemPrefixes[1]);
-    // Frame 5: GPU B=8 -> adaptive specDraftLen=0 (flags & 4u)
-    const gpuCutoffFrame = frames.find(f => f.batchSize === 8);
+    // GPU B=16 -> 1-shot Bergamot enabled (specDraftLen = 32, oneShotDraftPrefill = true)
+    const gpuB16Frame = frames.find(f => f.batchSize === 16);
+    expect(gpuB16Frame).toBeDefined();
+    expect(gpuB16Frame.specDraftLen).toBe(32);
+    expect(gpuB16Frame.oneShotDraftPrefill).toBe(true);
+    expect(gpuB16Frame.ngramSpeculative).toBe(true);
+    // GPU B=17 -> adaptive specDraftLen=0 (flags & 4u)
+    const gpuCutoffFrame = frames.find(f => f.batchSize === 17);
     expect(gpuCutoffFrame).toBeDefined();
     expect(gpuCutoffFrame.specDraftLen).toBe(0);
     expect(gpuCutoffFrame.explicitZeroSpec).toBe(true);
     expect(gpuCutoffFrame.ngramSpeculative).toBe(false);
-    // Last frame: flags & 2u extended trailer values
+    // Last frame: flags & 2u + flags & 16u extended trailer values
     const trailerFrame = frames.at(-1);
     expect(trailerFrame.hasTrailer).toBe(true);
+    expect(trailerFrame.hasSpecTrailer).toBe(true);
     expect(trailerFrame.specDraftLen).toBe(16);
     expect(trailerFrame.specJudgeMargin).toBeCloseTo(0.25, 4);
     expect(trailerFrame.moeTopKThreshold).toBeCloseTo(0.85, 4);
     expect(trailerFrame.moeMinTopK).toBe(3);
     expect(trailerFrame.oneShotDraftPrefill).toBe(false);
+    expect(trailerFrame.specJudgeStrictMargin).toBeCloseTo(0.5, 4);
+    expect(trailerFrame.specJudgeUncertainMargin).toBeCloseTo(2.25, 4);
+    expect(trailerFrame.specFullPassAccept).toBe(true);
 
     await engine.destroy();
   });
@@ -2161,5 +2205,282 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const diq2xs = new Float32Array(256);
     dequantizeRow(GgmlType.IQ2_XS, iq2xs, 0, 256, diq2xs);
     expect(Number.isFinite(diq2xs[0])).toBe(true);
+  });
+
+  test('Phase 5: Q3 symmetric (flags=3) and Asymmetric FP16 Scale/Zero (flags=7) quantization + MTRAN_EXPORT_MOE_BITS', async () => {
+    const row = new Float32Array(64);
+    for (let i = 0; i < 64; i++) row[i] = 1.5 + (i - 32) * 0.04; // asymmetric positive-shifted distribution
+
+    // Q3 symmetric: 24 bytes/block, zp = 4, range [0..7]
+    const q3 = new Uint8Array(24);
+    const s3 = new Uint16Array(1);
+    quantizeRowBlock64Q3(row, 64, q3, 0, s3, 0);
+    const scale3 = fp16ToFloat32(s3[0]);
+    for (let i = 0; i < 64; i++) {
+      const bitPos = i * 3;
+      const bIdx = bitPos >> 3;
+      const bOff = bitPos & 7;
+      const val = ((q3[bIdx] >> bOff) | (bOff > 5 ? (q3[bIdx + 1] << (8 - bOff)) : 0)) & 0x7;
+      const dq = (val - 4) * scale3;
+      expect(Math.abs(dq - row[i])).toBeLessThanOrEqual(scale3 * 0.65);
+    }
+
+    // Asymmetric FP16 scale/zero for bits = 2, 3, 4
+    for (const bits of [2, 3, 4] as const) {
+      const bpb = bits === 4 ? 32 : bits === 3 ? 24 : 16;
+      const q = new Uint8Array(bpb);
+      const s = new Uint16Array(1);
+      const z = new Uint16Array(1);
+      quantizeRowBlock64Asym(bits, row, 64, q, 0, s, 0, z, 0);
+      const scale = fp16ToFloat32(s[0]);
+      const zero = fp16ToFloat32(z[0]);
+      for (let i = 0; i < 64; i++) {
+        let qv = 0;
+        if (bits === 4) {
+          qv = (i & 1) === 0 ? q[i >> 1] & 0xf : q[i >> 1] >> 4;
+        } else if (bits === 2) {
+          qv = (q[i >> 2] >> (2 * (i & 3))) & 0x3;
+        } else {
+          const bitPos = i * 3;
+          const bIdx = bitPos >> 3;
+          const bOff = bitPos & 7;
+          qv = ((q[bIdx] >> bOff) | (bOff > 5 ? (q[bIdx + 1] << (8 - bOff)) : 0)) & 0x7;
+        }
+        const dq = qv * scale + zero;
+        expect(Math.abs(dq - row[i])).toBeLessThanOrEqual(scale * 0.65 + 1e-2);
+      }
+    }
+
+    // Export synthetic MoE GGUF with MTRAN_EXPORT_MOE_BITS=3 (flags=3) and asymmetricMoe (flags=7)
+    await fs.mkdir(TEST_TMP_ROOT, { recursive: true });
+    const ggufPath = path.join(TEST_TMP_ROOT, 'mini-moe-q3.gguf');
+    const vocab = buildMiniBpeVocab();
+    const V = vocab.tokens.length;
+    const H = 64;
+    const inter = 64;
+    const moeInter = 64;
+    const E = 2;
+    const kvs: SyntheticKv[] = [
+      { key: 'general.architecture', type: GgufValueType.STRING, value: 'hunyuan-moe' },
+      { key: 'hunyuan-moe.embedding_length', type: GgufValueType.UINT32, value: H },
+      { key: 'hunyuan-moe.block_count', type: GgufValueType.UINT32, value: 1 },
+      { key: 'hunyuan-moe.attention.head_count', type: GgufValueType.UINT32, value: 1 },
+      { key: 'hunyuan-moe.attention.head_count_kv', type: GgufValueType.UINT32, value: 1 },
+      { key: 'hunyuan-moe.attention.key_length', type: GgufValueType.UINT32, value: 64 },
+      { key: 'hunyuan-moe.feed_forward_length', type: GgufValueType.UINT32, value: inter },
+      { key: 'hunyuan-moe.expert_count', type: GgufValueType.UINT32, value: E },
+      { key: 'hunyuan-moe.expert_used_count', type: GgufValueType.UINT32, value: 1 },
+      { key: 'hunyuan-moe.expert_feed_forward_length', type: GgufValueType.UINT32, value: moeInter },
+      { key: 'hunyuan-moe.expert_shared_feed_forward_length', type: GgufValueType.UINT32, value: inter },
+      { key: 'hunyuan-moe.first_k_dense_replace', type: GgufValueType.UINT32, value: 0 },
+      { key: 'tokenizer.ggml.tokens', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.STRING, items: vocab.tokens } },
+      { key: 'tokenizer.ggml.token_type', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.INT32, items: vocab.tokenTypes } },
+      { key: 'tokenizer.ggml.merges', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.STRING, items: vocab.merges } },
+    ];
+    const tensors: SyntheticTensor[] = [
+      { name: 'token_embd.weight', dims: [H, V], type: GgmlType.F16, data: makeMatrixRows(V, H, encodeF16Row, () => 0.01) },
+      { name: 'output.weight', dims: [H, V], type: GgmlType.F16, data: makeMatrixRows(V, H, encodeF16Row, () => 0.02) },
+      { name: 'output_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      { name: 'blk.0.attn_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      { name: 'blk.0.attn_q.weight', dims: [H, 64], type: GgmlType.F16, data: makeMatrixRows(64, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.attn_k.weight', dims: [H, 64], type: GgmlType.F16, data: makeMatrixRows(64, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.attn_v.weight', dims: [H, 64], type: GgmlType.F16, data: makeMatrixRows(64, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.attn_output.weight', dims: [64, H], type: GgmlType.F16, data: makeMatrixRows(H, 64, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.ffn_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+      { name: 'blk.0.ffn_gate_shexp.weight', dims: [H, inter], type: GgmlType.F16, data: makeMatrixRows(inter, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.ffn_up_shexp.weight', dims: [H, inter], type: GgmlType.F16, data: makeMatrixRows(inter, H, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.ffn_down_shexp.weight', dims: [inter, H], type: GgmlType.F16, data: makeMatrixRows(H, inter, encodeF16Row, () => 0.01) },
+      { name: 'blk.0.ffn_gate_inp.weight', dims: [H, E], type: GgmlType.F32, data: makeMatrixRows(E, H, encodeF32Row, () => 0.05) },
+      { name: 'blk.0.ffn_gate_exps.weight', dims: [H, moeInter, E], type: GgmlType.F16, data: makeMatrixRows(E * moeInter, H, encodeF16Row, (_r, c) => 0.2 + c * 0.01) },
+      { name: 'blk.0.ffn_up_exps.weight', dims: [H, moeInter, E], type: GgmlType.F16, data: makeMatrixRows(E * moeInter, H, encodeF16Row, (_r, c) => 0.2 + c * 0.01) },
+      { name: 'blk.0.ffn_down_exps.weight', dims: [moeInter, H, E], type: GgmlType.F16, data: makeMatrixRows(E * H, moeInter, encodeF16Row, (_r, c) => 0.2 + c * 0.01) },
+    ];
+    await fs.writeFile(ggufPath, buildSyntheticGgufBuffer(kvs, tensors));
+
+    const savedBits = process.env.MTRAN_EXPORT_MOE_BITS;
+    const savedAsym = process.env.MTRAN_EXPORT_MOE_ASYM;
+    try {
+      process.env.MTRAN_EXPORT_MOE_BITS = '3';
+      delete process.env.MTRAN_EXPORT_MOE_ASYM;
+      const q3Dir = path.join(TEST_TMP_ROOT, 'exp-q3-sym');
+      await exportHyMt3Model({ input: ggufPath, variant: '30b-a3b', outputDir: q3Dir });
+      const binQ3 = await fs.readFile(path.join(q3Dir, 'experts.mtran.bin'));
+      expect(binQ3.readUInt32LE(36)).toBe(3);
+      expect(binQ3.readUInt32LE(48)).toBe(3);
+
+      process.env.MTRAN_EXPORT_MOE_BITS = '2';
+      process.env.MTRAN_EXPORT_MOE_ASYM = '1';
+      const q2AsymDir = path.join(TEST_TMP_ROOT, 'exp-q2-asym');
+      await exportHyMt3Model({ input: ggufPath, variant: '30b-a3b', outputDir: q2AsymDir });
+      const binQ2Asym = await fs.readFile(path.join(q2AsymDir, 'experts.mtran.bin'));
+      expect(binQ2Asym.readUInt32LE(36)).toBe(2);
+      expect(binQ2Asym.readUInt32LE(48)).toBe(7);
+      // Verify flags=7 size includes guZ + downZ (each nb=1 -> 2B per row)
+      const guQBytes = 2 * moeInter * 1 * 16;
+      const guSBytes = 2 * moeInter * 1 * 2;
+      const guZBytes = guSBytes;
+      const downQBytes = H * 1 * 16;
+      const downSBytes = H * 1 * 2;
+      const downZBytes = downSBytes;
+      const stride = (guQBytes + guSBytes + guZBytes + downQBytes + downSBytes + downZBytes + 63) & ~63;
+      expect(binQ2Asym.length).toBe(4096 + E * stride);
+    } finally {
+      if (savedBits === undefined) delete process.env.MTRAN_EXPORT_MOE_BITS;
+      else process.env.MTRAN_EXPORT_MOE_BITS = savedBits;
+      if (savedAsym === undefined) delete process.env.MTRAN_EXPORT_MOE_ASYM;
+      else process.env.MTRAN_EXPORT_MOE_ASYM = savedAsym;
+    }
+  });
+
+  test('Phase 5: tight frequency-tiered CJK shortlist + length-bucketed wave batching', async () => {
+    const vocab = buildMiniBpeVocab();
+    const enc = new TextEncoder();
+    const tokens = [...vocab.tokens];
+    const tokenTypes = [...vocab.tokenTypes];
+    // Add 300 single-char Han, 600 multi-char Han, 200 multi-char code punct, and 200 Latin words
+    const singleHan: number[] = [];
+    for (let i = 0; i < 300; i++) {
+      singleHan.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(String.fromCodePoint(0x4e00 + i))));
+      tokenTypes.push(1);
+    }
+    const multiHan: number[] = [];
+    for (let i = 0; i < 600; i++) {
+      multiHan.push(tokens.length);
+      tokens.push(bytesToGpt2String(enc.encode(`词${String.fromCodePoint(0x4e00 + (i % 300))}`)));
+      tokenTypes.push(1);
+    }
+    for (let i = 0; i < 200; i++) {
+      tokens.push(bytesToGpt2String(enc.encode(`}}}\\${i}`)));
+      tokenTypes.push(1);
+    }
+    const srcLatinId = tokens.length;
+    tokens.push(bytesToGpt2String(enc.encode('BenchmarkToken')));
+    tokenTypes.push(1);
+    for (let i = 0; i < 1200; i++) {
+      tokens.push(bytesToGpt2String(enc.encode(`latin${i}`)));
+      tokenTypes.push(1);
+    }
+
+    const tok = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens,
+      tokenTypes,
+      merges: vocab.merges,
+      bosTokenId: vocab.bosId,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      arch: 'hunyuan-dense',
+    });
+
+    const safeSl = tok.buildShortlist('zh-Hans', [srcLatinId])!;
+    const tightSl = buildTargetShortlist(tok.shortlistIndex!, 'zh-Hans', [srcLatinId], {
+      cjkMode: 'tight',
+      cjkCap: 700,
+    })!;
+    expect(tightSl.length).toBeLessThan(safeSl.length);
+    expect(tightSl.length).toBeLessThanOrEqual(701); // 700 base+CJK + 1 dynamic source token
+    // Single-char Han, byte fallback (id=0), and dynamic source token are preserved
+    expect(Array.from(tightSl)).toContain(0);
+    expect(Array.from(tightSl)).toContain(singleHan[0]);
+    expect(Array.from(tightSl)).toContain(singleHan[299]);
+    expect(Array.from(tightSl)).toContain(srcLatinId);
+    // Earliest multi-char Han preserved, tail multi-char Han pruned
+    expect(Array.from(tightSl)).toContain(multiHan[0]);
+    expect(Array.from(tightSl)).not.toContain(multiHan[599]);
+
+    // Length-sorted wave bucketing splits short (2 tok) and long (50 tok) items so short items do not pad with stragglers
+    const roleSuffixLen = tok.encodeTranslationPrompt('en', 'fr', '').suffixIds.length;
+    const waveBatchSizes: number[] = [];
+    const waveMaxLens: number[] = [];
+    const session: any = {
+      provider: 'cpu',
+      runtime: 'native-llm',
+      async translate(req: { suffixIds: Int32Array }) {
+        waveBatchSizes.push(1);
+        waveMaxLens.push(req.suffixIds.length);
+        return req.suffixIds.slice(0, req.suffixIds.length - roleSuffixLen);
+      },
+      async translateBatch(req: { items: Array<{ suffixIds: Int32Array }> }) {
+        waveBatchSizes.push(req.items.length);
+        waveMaxLens.push(Math.max(...req.items.map(it => it.suffixIds.length)));
+        return req.items.map(it => it.suffixIds.slice(0, it.suffixIds.length - roleSuffixLen));
+      },
+      async close() {},
+    };
+    const eng = new HyMt3EngineImpl(
+      {
+        directory: TEST_TMP_ROOT,
+        identity: 'phase5-wave-bucket',
+        variant: '1.8b',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        onnxPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        externalDataPath: path.join(TEST_TMP_ROOT, 'model.onnx.data'),
+        tokenizerPath: path.join(TEST_TMP_ROOT, 'tokenizer.json'),
+        manifestPath: path.join(TEST_TMP_ROOT, 'manifest.json'),
+        customOps: true,
+        config: {
+          arch: 'hunyuan-dense',
+          modelType: 'hunyuan_v1_dense',
+          vocabSize: tokens.length,
+          hiddenSize: 256,
+          intermediateSize: 256,
+          numHiddenLayers: 2,
+          numAttentionHeads: 2,
+          numKeyValueHeads: 2,
+          headDim: 128,
+          rmsNormEps: 1e-5,
+          ropeTheta: 11158840,
+          maxPositionEmbeddings: 2048,
+          tieWordEmbeddings: true,
+          bosTokenId: vocab.bosId,
+          eosTokenId: vocab.eosId,
+          stopTokenIds: [vocab.eosId],
+          numExperts: 0,
+          numExpertsPerTok: 0,
+          moeIntermediateSize: 0,
+          sharedExpertIntermediateSize: 0,
+          firstMoeLayer: 2,
+          routerScalingFactor: 1.0,
+          numSharedExperts: 0,
+        },
+        manifest: {
+          schema: 1,
+          identity: 'phase5-wave-bucket',
+          variant: '1.8b',
+          arch: 'hunyuan-dense',
+          config: {} as any,
+          customOps: true,
+          hasGpuOnnx: false,
+          files: [],
+          tensors: {},
+        },
+      },
+      tok,
+      session,
+      {
+        provider: 'cpu',
+        runtime: 'native-llm',
+        cpuThreads: 0,
+        variant: '1.8b',
+        modelType: 'hunyuan_v1_dense',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        memLimitMb: 0,
+        customOps: true,
+        numLayers: 2,
+        vocabSize: tokens.length,
+      }
+    );
+    try {
+      const shortTxt = 'Hello';
+      const longTxt = Array.from({ length: 45 }, () => 'Hello').join(' ');
+      const out = await eng.translateBatchAsync('en', 'fr', [longTxt, shortTxt, longTxt, shortTxt]);
+      expect(out).toEqual([longTxt, shortTxt, longTxt, shortTxt]);
+      expect(waveBatchSizes).toEqual([2, 2]);
+      expect(waveMaxLens[0]).toBeLessThan(waveMaxLens[1]);
+    } finally {
+      await eng.destroy();
+    }
   });
 });

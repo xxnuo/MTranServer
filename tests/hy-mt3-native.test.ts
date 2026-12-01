@@ -1041,6 +1041,18 @@ test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft r
     }),
     /moeMinTopK/i,
   );
+  await assert.rejects(
+    addon.llmTranslate(h, { suffixIds: Int32Array.of(5), eosTokenId: 2, specJudgeStrictMargin: -0.1 }),
+    /specJudgeStrictMargin/i,
+  );
+  await assert.rejects(
+    addon.llmTranslateBatch(h, {
+      items: [{ suffixIds: Int32Array.of(5) }],
+      eosTokenId: 2,
+      specJudgeUncertainMargin: -0.2,
+    }),
+    /specJudgeUncertainMargin/i,
+  );
 
   // Per-item prefixIds & shortlistIds + specJudgeMargin / oneShotDraftPrefill / specDraftLen=0 vs 32
   const crossSess = await createNativeLlmSession(directDenseModel, {
@@ -1075,6 +1087,9 @@ test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft r
       specJudgeMargin: 0,
       moeTopKThreshold: 1.0,
       moeMinTopK: 2,
+      specJudgeStrictMargin: 0.5,
+      specJudgeUncertainMargin: 2.0,
+      specFullPassAccept: true,
     });
     assert.deepEqual(Array.from(crossBatch.tokens[0]), [10, 11, 12, 13, 14, 15]);
     assert.deepEqual(Array.from(crossBatch.tokens[1]), [25, 26]);
@@ -1104,45 +1119,66 @@ test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft r
   await assert.rejects(addon.llmTranslateBatch(h, { items: [{ suffixIds: Int32Array.of(5) }], eosTokenId: 2 }), /closing|closed/);
 });
 
-test('resolveNativeLlmEnvDefaults parses and defaults Wave 2.1 tuning env vars safely', () => {
+test('resolveNativeLlmEnvDefaults parses and defaults Wave 2.1 + Phase 5 tuning env vars safely', () => {
   const saved = {
     cap: process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY,
     margin: process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN,
     thr: process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD,
     minK: process.env.MTRAN_LLM_MOE_MIN_TOPK,
+    strict: process.env.MTRAN_LLM_SPEC_STRICT_MARGIN,
+    uncertain: process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN,
+    fullPass: process.env.MTRAN_LLM_SPEC_FULL_PASS,
   };
   try {
     delete process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY;
     delete process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN;
     delete process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD;
     delete process.env.MTRAN_LLM_MOE_MIN_TOPK;
+    delete process.env.MTRAN_LLM_SPEC_STRICT_MARGIN;
+    delete process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN;
+    delete process.env.MTRAN_LLM_SPEC_FULL_PASS;
     assert.deepEqual(resolveNativeLlmEnvDefaults(), {
       prefixCacheCapacity: 128,
       specJudgeMargin: 0,
       moeTopKThreshold: 1.0,
       moeMinTopK: 2,
+      specJudgeStrictMargin: 0,
+      specJudgeUncertainMargin: 0,
+      specFullPassAccept: false,
     });
 
     process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY = '64';
     process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = '0.25';
     process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = '0.85';
     process.env.MTRAN_LLM_MOE_MIN_TOPK = '3';
+    process.env.MTRAN_LLM_SPEC_STRICT_MARGIN = '0.5';
+    process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN = '2.25';
+    process.env.MTRAN_LLM_SPEC_FULL_PASS = '1';
     assert.deepEqual(resolveNativeLlmEnvDefaults(), {
       prefixCacheCapacity: 64,
       specJudgeMargin: 0.25,
       moeTopKThreshold: 0.85,
       moeMinTopK: 3,
+      specJudgeStrictMargin: 0.5,
+      specJudgeUncertainMargin: 2.25,
+      specFullPassAccept: true,
     });
 
     process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY = '-5';
     process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = '-1';
     process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = '0';
     process.env.MTRAN_LLM_MOE_MIN_TOPK = '0';
+    process.env.MTRAN_LLM_SPEC_STRICT_MARGIN = '-0.5';
+    process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN = '-1';
+    process.env.MTRAN_LLM_SPEC_FULL_PASS = 'invalid';
     assert.deepEqual(resolveNativeLlmEnvDefaults(), {
       prefixCacheCapacity: 128,
       specJudgeMargin: 0,
       moeTopKThreshold: 1.0,
       moeMinTopK: 2,
+      specJudgeStrictMargin: 0,
+      specJudgeUncertainMargin: 0,
+      specFullPassAccept: false,
     });
   } finally {
     if (saved.cap === undefined) delete process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY;
@@ -1153,5 +1189,11 @@ test('resolveNativeLlmEnvDefaults parses and defaults Wave 2.1 tuning env vars s
     else process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = saved.thr;
     if (saved.minK === undefined) delete process.env.MTRAN_LLM_MOE_MIN_TOPK;
     else process.env.MTRAN_LLM_MOE_MIN_TOPK = saved.minK;
+    if (saved.strict === undefined) delete process.env.MTRAN_LLM_SPEC_STRICT_MARGIN;
+    else process.env.MTRAN_LLM_SPEC_STRICT_MARGIN = saved.strict;
+    if (saved.uncertain === undefined) delete process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN;
+    else process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN = saved.uncertain;
+    if (saved.fullPass === undefined) delete process.env.MTRAN_LLM_SPEC_FULL_PASS;
+    else process.env.MTRAN_LLM_SPEC_FULL_PASS = saved.fullPass;
   }
 });

@@ -30,6 +30,9 @@ export type LlmTranslateRequest = {
   specDraftLen?: number;
   specJudgeMargin?: number;
   oneShotDraftPrefill?: boolean;
+  specJudgeStrictMargin?: number;
+  specJudgeUncertainMargin?: number;
+  specFullPassAccept?: boolean;
 };
 
 export type LlmBatchTranslateItem = {
@@ -53,6 +56,9 @@ export type LlmBatchTranslateRequest = {
   oneShotDraftPrefill?: boolean;
   moeTopKThreshold?: number;
   moeMinTopK?: number;
+  specJudgeStrictMargin?: number;
+  specJudgeUncertainMargin?: number;
+  specFullPassAccept?: boolean;
 };
 
 export type LlmBatchTranslateStats = {
@@ -105,6 +111,9 @@ export type NativeLlmEnvDefaults = {
   specJudgeMargin: number;
   moeTopKThreshold: number;
   moeMinTopK: number;
+  specJudgeStrictMargin: number;
+  specJudgeUncertainMargin: number;
+  specFullPassAccept: boolean;
 };
 
 function parseNonNegIntEnv(raw: string | undefined, fallback: number, minVal = 0): number {
@@ -121,6 +130,14 @@ function parseFloatEnv(raw: string | undefined, fallback: number, minExclusive: 
   return Math.min(maxVal, n);
 }
 
+function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const norm = raw.trim().toLowerCase();
+  if (norm === '1' || norm === 'true' || norm === 'yes') return true;
+  if (norm === '0' || norm === 'false' || norm === 'no') return false;
+  return fallback;
+}
+
 /** Read Hy-MT3 performance tuning env vars with safe lossless defaults. */
 export function resolveNativeLlmEnvDefaults(): NativeLlmEnvDefaults {
   return {
@@ -128,6 +145,9 @@ export function resolveNativeLlmEnvDefaults(): NativeLlmEnvDefaults {
     specJudgeMargin: parseFloatEnv(process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN, 0.0, false, 0.0),
     moeTopKThreshold: parseFloatEnv(process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD, 1.0, true, 0.0, 1.0),
     moeMinTopK: parseNonNegIntEnv(process.env.MTRAN_LLM_MOE_MIN_TOPK, 2, 1),
+    specJudgeStrictMargin: parseFloatEnv(process.env.MTRAN_LLM_SPEC_STRICT_MARGIN, 0.0, false, 0.0),
+    specJudgeUncertainMargin: parseFloatEnv(process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN, 0.0, false, 0.0),
+    specFullPassAccept: parseBoolEnv(process.env.MTRAN_LLM_SPEC_FULL_PASS, false),
   };
 }
 
@@ -156,9 +176,13 @@ export async function createNativeLlmSession(
       translate: async (request: LlmTranslateRequest) => {
         if (closed) throw new Error('LLM session is closing');
         try {
-          const req: LlmTranslateRequest = request.specJudgeMargin === undefined && envDefaults.specJudgeMargin > 0
-            ? { ...request, specJudgeMargin: envDefaults.specJudgeMargin }
-            : request;
+          const req: LlmTranslateRequest = {
+            ...request,
+            specJudgeMargin: request.specJudgeMargin ?? envDefaults.specJudgeMargin,
+            specJudgeStrictMargin: request.specJudgeStrictMargin ?? envDefaults.specJudgeStrictMargin,
+            specJudgeUncertainMargin: request.specJudgeUncertainMargin ?? envDefaults.specJudgeUncertainMargin,
+            specFullPassAccept: request.specFullPassAccept ?? envDefaults.specFullPassAccept,
+          };
           return await binding.llmTranslate!(handle, req);
         } catch (error) {
           throw new NativeRunError(String(error));
@@ -174,6 +198,9 @@ export async function createNativeLlmSession(
                   specJudgeMargin: request.specJudgeMargin ?? envDefaults.specJudgeMargin,
                   moeTopKThreshold: request.moeTopKThreshold ?? envDefaults.moeTopKThreshold,
                   moeMinTopK: request.moeMinTopK ?? envDefaults.moeMinTopK,
+                  specJudgeStrictMargin: request.specJudgeStrictMargin ?? envDefaults.specJudgeStrictMargin,
+                  specJudgeUncertainMargin: request.specJudgeUncertainMargin ?? envDefaults.specJudgeUncertainMargin,
+                  specFullPassAccept: request.specFullPassAccept ?? envDefaults.specFullPassAccept,
                 };
                 return await binding.llmTranslateBatch!(handle, req);
               } catch (error) {

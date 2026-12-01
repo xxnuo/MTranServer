@@ -1803,6 +1803,23 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         checkNapi(napi_get_value_bool(env, prop, &b));
         job->req.oneShotDraftPrefill = b;
       }
+      if (getOptionalProp(env, args[1], "specJudgeStrictMargin", &prop)) {
+        double v = 0.0;
+        checkNapi(napi_get_value_double(env, prop, &v));
+        if (!std::isfinite(v) || v < 0.0) throw std::runtime_error("specJudgeStrictMargin must be >= 0");
+        job->req.specJudgeStrictMargin = static_cast<float>(v);
+      }
+      if (getOptionalProp(env, args[1], "specJudgeUncertainMargin", &prop)) {
+        double v = 0.0;
+        checkNapi(napi_get_value_double(env, prop, &v));
+        if (!std::isfinite(v) || v < 0.0) throw std::runtime_error("specJudgeUncertainMargin must be >= 0");
+        job->req.specJudgeUncertainMargin = static_cast<float>(v);
+      }
+      if (getOptionalProp(env, args[1], "specFullPassAccept", &prop)) {
+        bool b = false;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->req.specFullPassAccept = b;
+      }
 
       state->inflight++;
       accepted = true;
@@ -1859,6 +1876,23 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         bool b = true;
         checkNapi(napi_get_value_bool(env, prop, &b));
         job->batchReq.oneShotDraftPrefill = b;
+      }
+      if (getOptionalProp(env, args[1], "specJudgeStrictMargin", &prop)) {
+        double v = 0.0;
+        checkNapi(napi_get_value_double(env, prop, &v));
+        if (!std::isfinite(v) || v < 0.0) throw std::runtime_error("specJudgeStrictMargin must be >= 0");
+        job->batchReq.specJudgeStrictMargin = static_cast<float>(v);
+      }
+      if (getOptionalProp(env, args[1], "specJudgeUncertainMargin", &prop)) {
+        double v = 0.0;
+        checkNapi(napi_get_value_double(env, prop, &v));
+        if (!std::isfinite(v) || v < 0.0) throw std::runtime_error("specJudgeUncertainMargin must be >= 0");
+        job->batchReq.specJudgeUncertainMargin = static_cast<float>(v);
+      }
+      if (getOptionalProp(env, args[1], "specFullPassAccept", &prop)) {
+        bool b = false;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->batchReq.specFullPassAccept = b;
       }
       if (getOptionalProp(env, args[1], "moeTopKThreshold", &prop)) {
         double v = 1.0;

@@ -357,10 +357,52 @@ function isCommonPunctOrSymbol(cp: number): boolean {
 export interface VocabShortlistIndex {
   readonly vocabSize: number;
   readonly baseIds: Int32Array;
+  readonly tightBaseIds?: Int32Array;
   readonly scriptTokens: Map<HyMt3ScriptFamily, Int32Array>;
+  readonly cjkTieredTokens?: Map<HyMt3ScriptFamily, { priority: Int32Array; multiHan: Int32Array }>;
   readonly wordCount: number;
   readonly sourceVariantTokens?: Map<number, Int32Array>;
   readonly targetBitsetCache?: Map<string, { words: Uint32Array; count: number; baseIds?: Int32Array | null }>;
+}
+
+export interface TargetShortlistOptions {
+  maxFraction?: number;
+  cjkMode?: 'safe' | 'tight';
+  cjkCap?: number;
+}
+
+function isKanaOrHangulCp(cp: number): boolean {
+  return (
+    (cp >= 0x3040 && cp <= 0x30ff) ||
+    (cp >= 0x31f0 && cp <= 0x31ff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0x1100 && cp <= 0x11ff) ||
+    (cp >= 0x3130 && cp <= 0x318f) ||
+    (cp >= 0xa960 && cp <= 0xa97f) ||
+    (cp >= 0xd7b0 && cp <= 0xd7ff)
+  );
+}
+
+function resolveCjkShortlistConfig(options?: number | TargetShortlistOptions): {
+  maxFraction: number;
+  cjkMode: 'safe' | 'tight';
+  cjkCap: number;
+} {
+  const opts = typeof options === 'number' ? { maxFraction: options } : (options ?? {});
+  const maxFraction = opts.maxFraction ?? 0.6;
+  const rawMode = process.env.MTRAN_LLM_CJK_SHORTLIST?.trim().toLowerCase();
+  const cjkMode: 'safe' | 'tight' = opts.cjkMode ?? (rawMode === 'tight' ? 'tight' : 'safe');
+  let cjkCap = opts.cjkCap ?? 18000;
+  if (opts.cjkCap === undefined) {
+    const rawCap = process.env.MTRAN_LLM_CJK_SHORTLIST_CAP?.trim();
+    if (rawCap) {
+      const parsed = Number(rawCap);
+      if (Number.isSafeInteger(parsed) && parsed >= 1000) {
+        cjkCap = parsed;
+      }
+    }
+  }
+  return { maxFraction, cjkMode, cjkCap };
 }
 
 export function buildVocabShortlistIndex(
@@ -370,6 +412,7 @@ export function buildVocabShortlistIndex(
   extraBaseIds: ReadonlyArray<number> = []
 ): VocabShortlistIndex {
   const baseList: number[] = [];
+  const tightBaseList: number[] = [];
   const baseSet = new Set<number>();
   for (const id of extraBaseIds) {
     if (id >= 0 && id < vocabSize) baseSet.add(id);
@@ -378,25 +421,43 @@ export function buildVocabShortlistIndex(
   const scriptBuckets = new Map<HyMt3ScriptFamily, number[]>();
   const scriptFamilies = Object.keys(SCRIPT_RANGES) as Array<Exclude<HyMt3ScriptFamily, 'other'>>;
   for (const s of scriptFamilies) scriptBuckets.set(s, []);
+  const cjkPriorityBuckets = new Map<HyMt3ScriptFamily, number[]>([
+    ['zh', []],
+    ['jpan', []],
+    ['hang', []],
+  ]);
+  const cjkMultiHanBuckets = new Map<HyMt3ScriptFamily, number[]>([
+    ['zh', []],
+    ['jpan', []],
+    ['hang', []],
+  ]);
   const asciiVariantGroups = new Map<string, number[]>();
 
   for (let id = 0; id < vocabSize; id++) {
     const isSpecial = tokenTypes !== undefined && tokenTypes[id] === 3;
     if (isSpecial || baseSet.has(id)) {
       baseList.push(id);
+      tightBaseList.push(id);
       continue;
     }
     const text = decodeTokenText(id);
     if (text === null || text.length === 0) {
       // Raw byte-level partial UTF-8 sequence or empty token: keep in base set so BPE never fails
       baseList.push(id);
+      // Preserve single-byte tokens (id < 256) in tightBaseList as universal byte fallback.
+      if (id < 256) {
+        tightBaseList.push(id);
+      }
       continue;
     }
 
     let asciiLetters = 0;
     let nonCommonCount = 0;
+    let charCount = 0;
+    let hasKanaOrHangul = false;
     const matchedScripts = new Set<HyMt3ScriptFamily>();
     for (const ch of text) {
+      charCount++;
       const cp = ch.codePointAt(0)!;
       if (isAsciiLetter(cp)) {
         asciiLetters++;
@@ -404,6 +465,7 @@ export function buildVocabShortlistIndex(
       }
       if (isCommonPunctOrSymbol(cp)) continue;
       nonCommonCount++;
+      if (isKanaOrHangulCp(cp)) hasKanaOrHangul = true;
       for (const s of scriptFamilies) {
         if (matchesRanges(cp, SCRIPT_RANGES[s])) {
           matchedScripts.add(s);
@@ -414,9 +476,14 @@ export function buildVocabShortlistIndex(
     if (nonCommonCount === 0) {
       if (asciiLetters === 0) {
         baseList.push(id);
+        // Keep byte-fallback tokens (<0x..> / single bytes) and 1-2 char punct/digits in tightBaseList.
+        if (id < 256 || charCount <= 2 || /^<0x[0-9a-fA-F]{2}>$/.test(text)) {
+          tightBaseList.push(id);
+        }
       } else if (asciiLetters === 1 && text.trim().length === 1) {
         // Keep single ASCII letters in base set as safe fallback while excluding 62k+ multi-char English/Latin words
         baseList.push(id);
+        tightBaseList.push(id);
       } else {
         scriptBuckets.get('latn')!.push(id);
         const norm = text.trim().toLowerCase();
@@ -432,6 +499,13 @@ export function buildVocabShortlistIndex(
     } else {
       for (const s of matchedScripts) {
         scriptBuckets.get(s)!.push(id);
+        if (s === 'zh' || s === 'jpan' || s === 'hang') {
+          if (charCount <= 1 || hasKanaOrHangul) {
+            cjkPriorityBuckets.get(s)!.push(id);
+          } else {
+            cjkMultiHanBuckets.get(s)!.push(id);
+          }
+        }
       }
     }
   }
@@ -439,6 +513,13 @@ export function buildVocabShortlistIndex(
   const scriptTokens = new Map<HyMt3ScriptFamily, Int32Array>();
   for (const [s, arr] of scriptBuckets) {
     scriptTokens.set(s, Int32Array.from(arr));
+  }
+  const cjkTieredTokens = new Map<HyMt3ScriptFamily, { priority: Int32Array; multiHan: Int32Array }>();
+  for (const s of ['zh', 'jpan', 'hang'] as const) {
+    cjkTieredTokens.set(s, {
+      priority: Int32Array.from(cjkPriorityBuckets.get(s)!),
+      multiHan: Int32Array.from(cjkMultiHanBuckets.get(s)!),
+    });
   }
 
   const sourceVariantTokens = new Map<number, Int32Array>();
@@ -453,7 +534,9 @@ export function buildVocabShortlistIndex(
   return {
     vocabSize,
     baseIds: Int32Array.from(baseList),
+    tightBaseIds: Int32Array.from(tightBaseList),
     scriptTokens,
+    cjkTieredTokens,
     wordCount: (vocabSize + 31) >>> 5,
     sourceVariantTokens,
     targetBitsetCache: new Map(),
@@ -462,9 +545,14 @@ export function buildVocabShortlistIndex(
 
 function getBaseTargetBitset(
   index: VocabShortlistIndex,
-  entry: HyMt3LanguageEntry
-): { words: Uint32Array; count: number; baseIds?: Int32Array | null } | null {
-  const cached = index.targetBitsetCache?.get(entry.code);
+  entry: HyMt3LanguageEntry,
+  cjkMode: 'safe' | 'tight' = 'safe',
+  cjkCap = 18000
+): { words: Uint32Array; count: number; baseIds?: Int32Array | null; cachedFraction?: number } | null {
+  const isCjk = entry.script === 'zh' || entry.script === 'jpan' || entry.script === 'hang';
+  const useTightCjk = isCjk && cjkMode === 'tight' && index.cjkTieredTokens?.has(entry.script);
+  const cacheKey = useTightCjk ? `${entry.code}:tight:${cjkCap}` : entry.code;
+  const cached = index.targetBitsetCache?.get(cacheKey);
   if (cached) return cached;
 
   const scriptArr = index.scriptTokens.get(entry.script);
@@ -482,18 +570,30 @@ function getBaseTargetBitset(
     }
   };
 
-  for (let i = 0; i < index.baseIds.length; i++) addId(index.baseIds[i]);
-  for (let i = 0; i < scriptArr.length; i++) addId(scriptArr[i]);
-  // Serbian officially uses both Cyrillic and Latin scripts
-  if (entry.code === 'sr') {
-    const latnArr = index.scriptTokens.get('latn');
-    if (latnArr) {
-      for (let i = 0; i < latnArr.length; i++) addId(latnArr[i]);
+  if (useTightCjk) {
+    const base = index.tightBaseIds ?? index.baseIds;
+    for (let i = 0; i < base.length; i++) addId(base[i]);
+    const tiered = index.cjkTieredTokens!.get(entry.script)!;
+    for (let i = 0; i < tiered.priority.length; i++) addId(tiered.priority[i]);
+    // Fill remaining budget up to cjkCap with frequency-ranked (lowest BPE ID) multi-char Han tokens.
+    const multi = tiered.multiHan;
+    for (let i = 0; i < multi.length && count < cjkCap; i++) {
+      addId(multi[i]);
+    }
+  } else {
+    for (let i = 0; i < index.baseIds.length; i++) addId(index.baseIds[i]);
+    for (let i = 0; i < scriptArr.length; i++) addId(scriptArr[i]);
+    // Serbian officially uses both Cyrillic and Latin scripts
+    if (entry.code === 'sr') {
+      const latnArr = index.scriptTokens.get('latn');
+      if (latnArr) {
+        for (let i = 0; i < latnArr.length; i++) addId(latnArr[i]);
+      }
     }
   }
 
-  const built: { words: Uint32Array; count: number; baseIds?: Int32Array | null } = { words, count };
-  index.targetBitsetCache?.set(entry.code, built);
+  const built: { words: Uint32Array; count: number; baseIds?: Int32Array | null; cachedFraction?: number } = { words, count };
+  index.targetBitsetCache?.set(cacheKey, built);
   return built;
 }
 
@@ -608,14 +708,15 @@ export function buildTargetShortlist(
   index: VocabShortlistIndex,
   toLang: string,
   sourceIds?: ArrayLike<number>,
-  maxFraction = 0.6
+  maxFractionOrOptions: number | TargetShortlistOptions = 0.6
 ): Int32Array | null {
   const entry = resolveHyMt3Language(toLang);
   if (!entry || entry.script === 'other') {
     return null;
   }
 
-  const baseTarget = getBaseTargetBitset(index, entry);
+  const { maxFraction, cjkMode, cjkCap } = resolveCjkShortlistConfig(maxFractionOrOptions);
+  const baseTarget = getBaseTargetBitset(index, entry, cjkMode, cjkCap);
   if (!baseTarget) {
     return null;
   }

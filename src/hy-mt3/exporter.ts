@@ -319,14 +319,20 @@ export interface ExportHyMt3ModelOptions {
   input?: string;
   variant?: string;
   outputDir: string;
-  expertBits?: 2 | 4;
+  expertBits?: 2 | 3 | 4;
+  asymmetricMoe?: boolean;
   cacheDir?: string;
   maxRopePositions?: number;
 }
 
 export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promise<HyMt3PackageManifest> {
   const spec = resolveExportSource(options.input, options.variant);
-  const expertBits = options.expertBits ?? spec.defaultExpertBits;
+  const envBitsRaw = process.env.MTRAN_EXPORT_MOE_BITS?.trim();
+  const envBits: 2 | 3 | 4 | undefined =
+    envBitsRaw === '2' ? 2 : envBitsRaw === '3' ? 3 : envBitsRaw === '4' ? 4 : undefined;
+  const expertBits = options.expertBits ?? envBits ?? spec.defaultExpertBits;
+  const asymEnv = process.env.MTRAN_EXPORT_MOE_ASYM?.trim().toLowerCase();
+  const asymmetricMoe = options.asymmetricMoe ?? (asymEnv === '1' || asymEnv === 'true' || asymEnv === 'yes');
   const outputDir = path.resolve(options.outputDir);
   await fs.mkdir(outputDir, { recursive: true });
 
@@ -395,6 +401,7 @@ export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promis
       maxRopePositions: options.maxRopePositions,
       repetitionPenalty: spec.recommendedRepetitionPenalty,
       expertBits,
+      asymmetricMoe,
     });
 
     await fs.writeFile(stagedOnnx, converted.onnxBytes);
