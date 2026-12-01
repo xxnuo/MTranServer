@@ -1,0 +1,48 @@
+name: CUDA packaging check
+on:
+  push:
+    branches: [codex/cuda-packaging-check]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, arch: x64}
+          - {runner: windows-11-arm, arch: arm64}
+          - {runner: ubuntu-24.04, arch: x64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+      npm_config_arch: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          architecture: ${{ matrix.arch }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ matrix.arch }}
+      - uses: ./.github/actions/prepare-desktop-cuda
+        with:
+          arch: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-worker-${{ runner.os }}-${{ matrix.arch }}
+          path: .tmp/release-cuda/*
+          include-hidden-files: true
+          if-no-files-found: error
+      - run: bun install --frozen-lockfile
+      - run: node node_modules/electron/install.js
+      - run: bun scripts/prepare-node-headers.ts
+      - run: bun run build:electron -- --${{ matrix.arch }}
+      - run: node -e 'const f=require("fs");for(const n of f.readdirSync("release").filter(n=>/^mtranserver-desktop-.*\.(exe|AppImage|deb|rpm)$/.test(n)))console.log(n,f.statSync("release/"+n).size);'
