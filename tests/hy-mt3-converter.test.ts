@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import protobuf from 'protobufjs';
 import schema from '../src/converter/schema.json';
-import { downloadStreaming, exportHyMt3Model } from '../src/hy-mt3/exporter.js';
+import { downloadStreaming, exportHyMt3Model, resolveExportSource } from '../src/hy-mt3/exporter.js';
 import {
   GgufReader,
   dequantizeRow,
@@ -487,6 +487,11 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(resolveHyMt3Variant('7b').packageDirName).toBe('hy-mt3-7b');
     expect(resolveHyMt3Variant('30b').packageDirName).toBe('hy-mt3-30b-a3b');
     expect(resolveHyMt3Variant('30b-a3b').packageDirName).toBe('hy-mt3-30b-a3b');
+    expect(resolveHyMt3Variant('30b').defaultExpertBits).toBe(4);
+    expect(resolveHyMt3Variant('30b-a3b').defaultExpertBits).toBe(4);
+    expect(resolveExportSource(undefined, '30b').defaultExpertBits).toBe(4);
+    expect(resolveExportSource(undefined, '30b-a3b').defaultExpertBits).toBe(4);
+    expect(resolveExportSource('/some/Hy-MT3-30B-A3B-IQ2.gguf').defaultExpertBits).toBe(4);
 
     expect(() => resolveHyMt3Variant('/some/dir/model.gguf')).toThrow(/offline/i);
     await expect(
@@ -668,13 +673,36 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(manifest.tensors.emb_scales.offset).toBe(manifest.tensors.lm_head_scales.offset);
 
     // Verify model.onnx uses com.mtran and model.gpu.onnx uses pure ORT + com.microsoft without shortlist_ids/penalized_ids
+    expect(manifest.config.qkNormBeforeRope).toBe(false);
     const cpuProto = ModelProto.decode(await fs.readFile(path.join(exportedDir, 'model.onnx'))) as any;
     const gpuProto = ModelProto.decode(await fs.readFile(path.join(exportedDir, 'model.gpu.onnx'))) as any;
-    expect(cpuProto.graph.node.some((n: any) => n.domain === 'com.mtran' && n.opType === 'HunyuanRoPEQKNorm')).toBe(true);
+    const cpuRopeNodes = cpuProto.graph.node.filter((n: any) => n.domain === 'com.mtran' && n.opType === 'HunyuanRoPEQKNorm');
+    expect(cpuRopeNodes.length).toBe(L);
+    expect(cpuRopeNodes[0].attribute.find((a: any) => a.name === 'qk_norm_before_rope')?.i?.toString()).toBe('0');
     expect(gpuProto.graph.node.some((n: any) => n.domain === 'com.mtran')).toBe(false);
     expect(gpuProto.graph.node.some((n: any) => n.opType === 'RotaryEmbedding' && n.domain === 'com.microsoft')).toBe(true);
+    // For hunyuan-dense (qkNormBeforeRope=false), RotaryEmbedding feeds Reshape -> RMSNormalization
+    const gpuQRot = gpuProto.graph.node.find((n: any) => n.opType === 'RotaryEmbedding' && n.output[0].includes('l0_q_rot'));
+    expect(gpuQRot).toBeDefined();
+    expect(gpuQRot.input[0]).toContain('l0_q_raw');
     expect(gpuProto.graph.input.map((i: any) => i.name)).not.toContain('shortlist_ids');
     expect(gpuProto.graph.input.map((i: any) => i.name)).not.toContain('penalized_ids');
+
+    // Verify qkNormBeforeRope=true standard-op ordering emits Reshape -> RMSNormalization -> Reshape -> RotaryEmbedding
+    const denseReader = await GgufReader.open(ggufPath);
+    const qkFirstRes = await convertGgufToOnnx(denseReader, {
+      onnxPath: path.join(TEST_TMP_ROOT, 'qk-first.onnx'),
+      externalDataPath: path.join(TEST_TMP_ROOT, 'qk-first.onnx.data'),
+      customOps: false,
+      emitGpuOnnx: false,
+      qkNormBeforeRope: true,
+    });
+    await denseReader.close();
+    expect(qkFirstRes.config.qkNormBeforeRope).toBe(true);
+    const qkFirstProto = ModelProto.decode(qkFirstRes.onnxBytes) as any;
+    const qkFirstRot = qkFirstProto.graph.node.find((n: any) => n.opType === 'RotaryEmbedding' && n.output[0].includes('l0_q_rot'));
+    expect(qkFirstRot).toBeDefined();
+    expect(qkFirstRot.input[0]).toContain('l0_q_norm');
 
     // 2. Test mock HTTP server download of pre-exported package via prepareHyMt3Model
     const server = Bun.serve({
@@ -1038,6 +1066,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const cfg = reader.getArchitectureConfig();
     expect(cfg.arch).toBe('hunyuan-moe');
     expect(cfg.modelType).toBe('hy_v3');
+    expect(cfg.qkNormBeforeRope).toBe(true);
     expect(cfg.firstMoeLayer).toBe(1);
     expect(cfg.routerScalingFactor).toBeCloseTo(2.826, 3);
     expect(cfg.ropeTheta).toBeCloseTo(11158840.0, 0);
@@ -1048,11 +1077,19 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const res = await convertGgufToOnnx(reader, {
       onnxPath: hyV3Onnx,
       externalDataPath: hyV3Data,
-      expertsPath: hyV3Experts,
+      expertsPath: `${hyV3Experts}.staging`,
       customOps: true,
       expertBits: 2,
     });
     await reader.close();
+    await fs.rename(`${hyV3Experts}.staging`, hyV3Experts);
+
+    const hyV3Proto = ModelProto.decode(res.onnxBytes) as any;
+    const ropeNode = hyV3Proto.graph.node.find((n: any) => n.opType === 'HunyuanRoPEQKNorm');
+    expect(ropeNode?.attribute?.find((a: any) => a.name === 'qk_norm_before_rope')?.i?.toString()).toBe('1');
+    const moeNode = hyV3Proto.graph.node.find((n: any) => n.opType === 'MmapMoE');
+    const expPathAttr = moeNode?.attribute?.find((a: any) => a.name === 'experts_path')?.s;
+    expect(Buffer.from(expPathAttr).toString('utf8')).toBe('hy-v3-experts.mtran.bin');
 
     expect(res.hasExperts).toBe(true);
     expect(res.tensors.l0_gu_q4.dims[0]).toBe(2 * denseInter);
@@ -1412,7 +1449,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(batchCalls).toBe(1);
     expect(lastBatchSize).toBe(3);
 
-    // 3. Active-queue 1.5ms window coalescing: launch 1 active cmd=1 call (6ms), then 2 concurrent calls 0.2ms apart
+    // 3. Active-queue completion-driven coalescing: launch 1 active cmd=1 call (6ms), then 2 concurrent calls
     batchCalls = 0;
     const activeCall = engine.translateAsync('en', 'fr', 'Hello');
     await new Promise(r => setTimeout(r, 0));
@@ -1423,6 +1460,196 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(lastBatchSize).toBe(2);
 
     await engine.destroy();
+  });
+
+  test('completion-driven scheduler coalesces 64 concurrent requests, fuses translateBatchAsync/html, sorts by length, and overlaps prep', async () => {
+    const vocab = buildMiniBpeVocab();
+    const tok = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens: vocab.tokens,
+      tokenTypes: vocab.tokenTypes,
+      merges: vocab.merges,
+      bosTokenId: vocab.bosId,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      arch: 'hunyuan-dense',
+    });
+
+    const roleSuffixLen = tok.encodeTranslationPrompt('en', 'fr', '').suffixIds.length;
+    const makeEchoEngine = (runtime: 'native-cuda' | 'native-llm', hwDelayMs = 4) => {
+      const batchSizes: number[] = [];
+      const sortedLengthsPerBatch: number[][] = [];
+      let singleCalls = 0;
+      const events: string[] = [];
+
+      const session = {
+        provider: runtime === 'native-cuda' ? ('cuda' as const) : ('cpu' as const),
+        runtime,
+        async translate(req: { suffixIds: Int32Array }) {
+          singleCalls++;
+          events.push(`hw_start:1`);
+          await new Promise(r => setTimeout(r, hwDelayMs));
+          events.push(`hw_end:1`);
+          return req.suffixIds.slice(0, req.suffixIds.length - roleSuffixLen);
+        },
+        async translateBatch(req: { items: Array<{ suffixIds: Int32Array }> }) {
+          batchSizes.push(req.items.length);
+          sortedLengthsPerBatch.push(req.items.map(it => it.suffixIds.length));
+          events.push(`hw_start:${req.items.length}`);
+          await new Promise(r => setTimeout(r, hwDelayMs));
+          events.push(`hw_end:${req.items.length}`);
+          return req.items.map(it => it.suffixIds.slice(0, it.suffixIds.length - roleSuffixLen));
+        },
+        async close() {},
+      };
+
+      const draftStarts: number[] = [];
+      const engine = new HyMt3EngineImpl(
+        {
+          directory: TEST_TMP_ROOT,
+          identity: `sched-${runtime}`,
+          variant: '1.8b',
+          modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+          onnxPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+          externalDataPath: path.join(TEST_TMP_ROOT, 'model.onnx.data'),
+          tokenizerPath: path.join(TEST_TMP_ROOT, 'tokenizer.json'),
+          manifestPath: path.join(TEST_TMP_ROOT, 'manifest.json'),
+          customOps: true,
+          config: {
+            arch: 'hunyuan-dense',
+            modelType: 'hunyuan_v1_dense',
+            vocabSize: vocab.tokens.length,
+            hiddenSize: 256,
+            intermediateSize: 256,
+            numHiddenLayers: 2,
+            numAttentionHeads: 2,
+            numKeyValueHeads: 2,
+            headDim: 128,
+            rmsNormEps: 1e-5,
+            ropeTheta: 11158840,
+            maxPositionEmbeddings: 2048,
+            tieWordEmbeddings: true,
+            bosTokenId: vocab.bosId,
+            eosTokenId: vocab.eosId,
+            stopTokenIds: [vocab.eosId],
+            numExperts: 0,
+            numExpertsPerTok: 0,
+            moeIntermediateSize: 0,
+            sharedExpertIntermediateSize: 0,
+            firstMoeLayer: 2,
+            routerScalingFactor: 1.0,
+            numSharedExperts: 0,
+          },
+          manifest: {
+            schema: 1,
+            identity: `sched-${runtime}`,
+            variant: '1.8b',
+            arch: 'hunyuan-dense',
+            config: {} as any,
+            customOps: true,
+            hasGpuOnnx: false,
+            files: [],
+            tensors: {},
+          },
+        },
+        tok,
+        session,
+        {
+          provider: session.provider,
+          runtime,
+          cpuThreads: 1,
+          variant: '1.8b',
+          modelType: 'hunyuan_v1_dense',
+          modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+          memLimitMb: 0,
+          customOps: true,
+          numLayers: 2,
+          vocabSize: vocab.tokens.length,
+        },
+        undefined,
+        async (_from, _to, texts) => {
+          draftStarts.push(texts.length);
+          events.push(`prep:${texts.length}`);
+          await new Promise(r => setTimeout(r, 1));
+          return texts;
+        }
+      );
+
+      return {
+        engine,
+        getStats: () => ({ batchSizes, sortedLengthsPerBatch, singleCalls, events, draftStarts }),
+      };
+    };
+
+    // 1. 64 concurrent translateAsync calls on native-cuda coalesce into ONE B=64 wave (not B=1 first!)
+    const gpu = makeEchoEngine('native-cuda', 5);
+    const inputs64 = Array.from({ length: 64 }, (_, i) => (i % 2 === 0 ? 'Hello' : 'world'));
+    const out64 = await Promise.all(inputs64.map(t => gpu.engine.translateAsync('en', 'fr', t)));
+    expect(out64).toEqual(inputs64);
+    expect(gpu.getStats().singleCalls).toBe(0);
+    expect(gpu.getStats().batchSizes).toEqual([64]);
+    await gpu.engine.destroy();
+
+    // 2. 64 concurrent translateAsync calls on native-llm coalesce into 2 x B=32 waves with 2-stage pipeline overlap
+    const cpu = makeEchoEngine('native-llm', 8);
+    const variedInputs = Array.from({ length: 64 }, (_, i) =>
+      i % 3 === 0 ? 'A' : i % 3 === 1 ? 'Hello world' : 'Hello world Hello world Hello'
+    );
+    const cpuOut64 = await Promise.all(variedInputs.map(t => cpu.engine.translateAsync('en', 'fr', t)));
+    expect(cpuOut64).toEqual(variedInputs);
+    const cpuStats = cpu.getStats();
+    expect(cpuStats.singleCalls).toBe(0);
+    expect(cpuStats.batchSizes).toEqual([32, 32]);
+    // Verify Wave 2 prep started BEFORE Wave 1 hardware completed (2-stage overlap)
+    const hwStart1 = cpuStats.events.indexOf('hw_start:32');
+    const hwEnd1 = cpuStats.events.indexOf('hw_end:32');
+    const secondPrep = cpuStats.events.indexOf('prep:32', hwStart1);
+    expect(secondPrep).toBeGreaterThan(hwStart1);
+    expect(secondPrep).toBeLessThan(hwEnd1);
+    // Verify length-sorted wave bucketing: shortest items first, sorted within each wave
+    for (const lens of cpuStats.sortedLengthsPerBatch) {
+      for (let i = 1; i < lens.length; i++) {
+        expect(lens[i]).toBeGreaterThanOrEqual(lens[i - 1]);
+      }
+    }
+    await cpu.engine.destroy();
+
+    // 3. Concurrent translateBatchAsync + translateAsync + html=true fuse into ONE wave and preserve exact caller order
+    const fused = makeEchoEngine('native-cuda', 3);
+    const [pSingleLong, pBatchMixed, pHtml, pSingleShort] = await Promise.all([
+      fused.engine.translateAsync('en', 'fr', 'Hello world Hello world Hello'),
+      fused.engine.translateBatchAsync('en', 'fr', ['Hello world Hello', 'A', 'world']),
+      fused.engine.translateAsync('en', 'fr', '<p>Hello world Hello</p><p>B</p>', { html: true }),
+      fused.engine.translateAsync('en', 'fr', 'C'),
+    ]);
+    expect(pSingleLong).toBe('Hello world Hello world Hello');
+    expect(pBatchMixed).toEqual(['Hello world Hello', 'A', 'world']);
+    expect(pHtml).toBe('<p>Hello world Hello</p><p>B</p>');
+    expect(pSingleShort).toBe('C');
+    // Note: html=true parses DOM synchronously and calls translateBatchAsync in the same tick -> all 7 segments fuse into 1 wave!
+    expect(fused.getStats().singleCalls).toBe(0);
+    expect(fused.getStats().batchSizes).toEqual([7]);
+    const fusedLens = fused.getStats().sortedLengthsPerBatch[0];
+    for (let i = 1; i < fusedLens.length; i++) {
+      expect(fusedLens[i]).toBeGreaterThanOrEqual(fusedLens[i - 1]);
+    }
+    await fused.engine.destroy();
+
+    // 4. Round-robin fairness across language pairs + clean rejection on destroy()
+    const rr = makeEchoEngine('native-llm', 10);
+    const frWave = Array.from({ length: 40 }, () => rr.engine.translateAsync('en', 'fr', 'Hello'));
+    const deWave = Array.from({ length: 4 }, () => rr.engine.translateAsync('en', 'de', 'world'));
+    const [frRes, deRes] = await Promise.all([Promise.all(frWave), Promise.all(deWave)]);
+    expect(frRes).toHaveLength(40);
+    expect(deRes).toHaveLength(4);
+    expect(rr.getStats().batchSizes).toEqual([32, 4, 8]);
+
+    // destroy() rejects queued items cleanly
+    const pendingDestroy = rr.engine.translateAsync('en', 'fr', 'Hello');
+    const destroyPromise = rr.engine.destroy();
+    await expect(pendingDestroy).rejects.toThrow(/closing/i);
+    await destroyPromise;
   });
 
   test('Q4, Q2, and dequantizeRow helpers match reference math', () => {

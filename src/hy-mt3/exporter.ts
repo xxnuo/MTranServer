@@ -59,14 +59,14 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
     filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
     recommendedRepetitionPenalty: 1.0,
-    defaultExpertBits: 2,
+    defaultExpertBits: 4,
   },
   '30b-a3b': {
     variant: '30b-a3b',
     repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
     filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
     recommendedRepetitionPenalty: 1.0,
-    defaultExpertBits: 2,
+    defaultExpertBits: 4,
   },
   '30b-q4': {
     variant: '30b-q4',
@@ -301,7 +301,7 @@ async function hashAndSizeFile(filePath: string): Promise<{ size: number; sha256
   return { size: st.size, sha256: hash.digest('hex') };
 }
 
-function resolveExportSource(input?: string, variant?: string): ExportSourceSpec {
+export function resolveExportSource(input?: string, variant?: string): ExportSourceSpec {
   const rawInput = (input ?? '').trim();
   const rawVariant = (variant ?? '').trim().toLowerCase();
 
@@ -317,7 +317,7 @@ function resolveExportSource(input?: string, variant?: string): ExportSourceSpec
       variant: inferredVariant,
       localPath: resolved,
       recommendedRepetitionPenalty: stem.includes('30b') ? 1.0 : 1.05,
-      defaultExpertBits: stem.includes('iq2') ? 2 : 4,
+      defaultExpertBits: 4,
     };
   }
 

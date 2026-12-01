@@ -1154,6 +1154,7 @@ export class GgufReader {
       firstMoeLayer,
       routerScalingFactor,
       numSharedExperts,
+      qkNormBeforeRope: rawArch === 'hy_v3',
       chatTemplate: typeof kv['tokenizer.chat_template'] === 'string' ? kv['tokenizer.chat_template'] : undefined,
     };
   }

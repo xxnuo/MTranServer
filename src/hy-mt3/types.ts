@@ -84,6 +84,7 @@ export interface HyMt3ArchitectureConfig {
   firstMoeLayer: number;
   routerScalingFactor: number;
   numSharedExperts: number;
+  qkNormBeforeRope?: boolean;
   chatTemplate?: string;
   recommendedRepetitionPenalty?: number;
 }
