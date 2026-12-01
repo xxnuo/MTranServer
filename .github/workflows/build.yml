@@ -179,11 +179,22 @@ jobs:
       - name: Build Desktop
         run: bun run build:electron -- --${{ matrix.arch }}
 
+      - name: Record desktop checksums
+        run: |
+          cd release
+          if command -v sha256sum >/dev/null; then
+            sha256sum mtranserver-desktop-*
+          else
+            shasum -a 256 mtranserver-desktop-*
+          fi > "SHA256SUMS-${{ matrix.platform }}"
+
       - name: Upload Desktop Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform }}
-          path: release/mtranserver-desktop-*
+          path: |
+            release/mtranserver-desktop-*
+            release/SHA256SUMS-${{ matrix.platform }}
           if-no-files-found: error
 
   release:
@@ -215,7 +226,11 @@ jobs:
       - name: Generate Checksums
         run: |
           cd release-assets
-          sha256sum * > SHA256SUMS
+          for platform in linux-x64 linux-arm64 win32-x64 win32-arm64 darwin-x64 darwin-arm64; do
+            sha256sum --check --strict "SHA256SUMS-$platform"
+          done
+          rm SHA256SUMS-*
+          sha256sum mtranserver-desktop-* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Generate Release Body

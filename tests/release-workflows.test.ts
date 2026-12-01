@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import YAML from 'yaml';
 import pkg from '../package.json';
@@ -33,3 +34,30 @@ test.each(['refs/heads/main', 'refs/tags/v9.8.7'])('npm version follows the rele
   });
   expect(stdout.trim()).toBe(ref.startsWith('refs/tags/') ? 'run bump v9.8.7' : '');
 });
+
+test.skipIf(process.platform !== 'linux').each(['complete', 'truncated', 'missing'])(
+  'release verifies downloaded desktop assets: %s', state => {
+    const workflow = YAML.parse(readFileSync('.github/workflows/build.yml', 'utf8'));
+    const script = workflow.jobs.release.steps.find((step: { name: string }) => step.name === 'Generate Checksums').run;
+    const directory = mkdtempSync(path.resolve('.tmp/release-checksums-'));
+    const assets = path.join(directory, 'release-assets');
+    const data = 'complete installer';
+    const digest = createHash('sha256').update(data).digest('hex');
+    try {
+      mkdirSync(assets);
+      for (const platform of ['linux-x64', 'linux-arm64', 'win32-x64', 'win32-arm64', 'darwin-x64', 'darwin-arm64']) {
+        const installer = `mtranserver-desktop-${platform}`;
+        writeFileSync(path.join(assets, `SHA256SUMS-${platform}`), `${digest}  ${installer}\n`);
+        writeFileSync(path.join(assets, installer), data);
+      }
+      const affected = path.join(assets, 'mtranserver-desktop-linux-x64');
+      if (state === 'truncated') writeFileSync(affected, 'complete');
+      if (state === 'missing') rmSync(affected);
+      const verify = () => execFileSync('bash', ['-e', '-c', script], { cwd: directory, stdio: 'pipe' });
+      if (state === 'complete') {
+        verify();
+        expect(readFileSync(path.join(assets, 'SHA256SUMS'), 'utf8').trim().split('\n')).toHaveLength(6);
+      } else expect(verify).toThrow();
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  },
+);
