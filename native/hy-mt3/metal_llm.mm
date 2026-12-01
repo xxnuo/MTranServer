@@ -1880,18 +1880,32 @@ kernel void argmax_stage2(
 }
 )MSL";
 
-// Zero-miss local-window [i, min(draft_len, i+6)] matcher with skip-1 resync & 2-strike backoff.
+// Subsequence draft matcher with local-window priority (bigram + unigram) and gated skip-1 resync.
 class GpuDraftMatcher {
  public:
   template <typename T>
   void reset(const std::vector<T>& draft_ids) {
     draft_.clear();
-    draft_.reserve(draft_ids.size());
-    for (const T& v : draft_ids) draft_.push_back(static_cast<std::int32_t>(v));
+    unigram_.clear();
+    bigram_.clear();
+    visited_.clear();
     cursor_ = 0;
     last_was_skip1_ = false;
     consec_zero_skip1_ = 0;
     backoff_steps_ = 0;
+    if (draft_ids.empty()) return;
+    draft_.reserve(draft_ids.size());
+    for (const T& v : draft_ids) draft_.push_back(static_cast<std::int32_t>(v));
+    visited_.assign(draft_.size(), 0);
+    for (std::size_t i = 0; i < draft_.size(); ++i) {
+      unigram_[draft_[i]].push_back(i);
+      if (i > 0) {
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i - 1])) << 32) |
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i]));
+        bigram_[key].push_back(i);
+      }
+    }
   }
 
   bool empty() const noexcept { return draft_.empty(); }
@@ -1932,7 +1946,12 @@ class GpuDraftMatcher {
         }
       }
     }
-    cursor_ = (match_pos < draft_.size()) ? (match_pos + 1) : std::min(draft_.size(), i + 1);
+    if (match_pos < draft_.size()) {
+      visited_[match_pos] = 1;
+      cursor_ = match_pos + 1;
+    } else {
+      cursor_ = std::min(draft_.size(), i + 1);
+    }
     last_was_skip1_ = false;
     consec_zero_skip1_ = 0;
     backoff_steps_ = 0;
@@ -1944,46 +1963,78 @@ class GpuDraftMatcher {
       bool has_prev,
       std::int32_t cur_tok,
       std::size_t k_budget,
+      bool allow_skip1,
       StopFn&& is_stop,
       OutVec& out_draft) {
     out_draft.clear();
-    if (k_budget == 0 || draft_.size() < 2 || cursor_ >= draft_.size()) return false;
+    if (k_budget == 0 || draft_.size() < 2) return false;
 
-    const std::size_t i = cursor_;
-    const std::size_t win_end = std::min(draft_.size(), i + 6);
+    auto pickNearest = [&](const std::vector<std::size_t>& positions,
+                           std::size_t max_fwd_dist,
+                           bool allow_backward,
+                           bool check_visited) -> std::size_t {
+      auto it = std::lower_bound(positions.begin(), positions.end(), cursor_);
+      for (auto fwd = it; fwd != positions.end(); ++fwd) {
+        if (*fwd + 1 >= draft_.size()) break;
+        if (max_fwd_dist > 0 && (*fwd - cursor_) > max_fwd_dist) break;
+        if (check_visited && visited_[*fwd]) continue;
+        return *fwd;
+      }
+      if (!allow_backward) return draft_.size();
+      for (auto rev = it; rev != positions.begin();) {
+        --rev;
+        const std::size_t p = *rev;
+        if (p + 1 >= draft_.size()) continue;
+        if (check_visited && visited_[p]) continue;
+        return p;
+      }
+      return draft_.size();
+    };
+
     std::size_t match_pos = draft_.size();
-
+    // 1. Prefer local forward 2-gram, then global 2-gram.
     if (has_prev) {
-      for (std::size_t p = i; p < win_end; ++p) {
-        if (p > 0 && draft_[p - 1] == prev_tok && draft_[p] == cur_tok && p + 1 < draft_.size()) {
-          match_pos = p;
-          break;
+      const std::uint64_t key =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(prev_tok)) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(cur_tok));
+      auto bit = bigram_.find(key);
+      if (bit != bigram_.end()) {
+        match_pos = pickNearest(bit->second, 32, false, false);
+        if (match_pos >= draft_.size()) {
+          match_pos = pickNearest(bit->second, 0, true, true);
         }
       }
     }
+    // 2. Local unigram window (24) first, then forward/backward unvisited.
     if (match_pos >= draft_.size()) {
-      for (std::size_t p = i; p < win_end; ++p) {
-        if (draft_[p] == cur_tok && p + 1 < draft_.size()) {
-          match_pos = p;
-          break;
+      auto uit = unigram_.find(cur_tok);
+      if (uit != unigram_.end()) {
+        match_pos = pickNearest(uit->second, 24, false, false);
+        if (match_pos >= draft_.size()) {
+          match_pos = pickNearest(uit->second, 0, false, true);
+        }
+        if (match_pos >= draft_.size()) {
+          match_pos = pickNearest(uit->second, 0, true, true);
         }
       }
     }
 
-    if (match_pos < draft_.size()) {
+    if (match_pos + 1 < draft_.size()) {
+      visited_[match_pos] = 1;
       cursor_ = match_pos + 1;
       last_was_skip1_ = false;
       consec_zero_skip1_ = 0;
       backoff_steps_ = 0;
     } else {
+      if (!allow_skip1 || cursor_ >= draft_.size()) return false;
       if (backoff_steps_ > 0) {
         --backoff_steps_;
         last_was_skip1_ = false;
-        cursor_ = std::min(draft_.size(), i + 1);
+        cursor_ = std::min(draft_.size(), cursor_ + 1);
         return false;
       }
-      if (i + 1 >= draft_.size()) return false;
-      cursor_ = i + 1;
+      if (cursor_ + 1 >= draft_.size()) return false;
+      cursor_ = cursor_ + 1;
       last_was_skip1_ = true;
     }
 
@@ -2002,6 +2053,9 @@ class GpuDraftMatcher {
 
  private:
   std::vector<std::int32_t> draft_;
+  std::unordered_map<std::int32_t, std::vector<std::size_t>> unigram_;
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> bigram_;
+  std::vector<std::uint8_t> visited_;
   std::size_t cursor_ = 0;
   bool last_was_skip1_ = false;
   int consec_zero_skip1_ = 0;
@@ -2751,8 +2805,9 @@ class MetalLlmEngine {
         if (!req.items[s].draftIds.empty()) {
           const bool has_prev = batch_out[s].size() >= 2;
           const std::int32_t prev_tok = has_prev ? batch_out[s][batch_out[s].size() - 2] : 0;
+          const bool allow_skip1 = (req.specJudgeMargin >= 2.0f && !has_moe_);
           if (k_budget > 0) {
-            slot_from_bergamot[s] = matchers[s].propose(prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s]);
+            slot_from_bergamot[s] = matchers[s].propose(prev_tok, has_prev, cur_toks[s], k_budget, allow_skip1, is_stop, slot_drafts[s]);
           } else {
             matchers[s].observeNoDraft(prev_tok, has_prev, cur_toks[s]);
           }
