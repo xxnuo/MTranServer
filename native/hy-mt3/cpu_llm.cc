@@ -236,7 +236,7 @@ int computeAutoCpuThreads() noexcept {
   return std::max<int>(1, static_cast<int>(cores) - 1);
 }
 
-// Subsequence draft matcher with local [i, i+6) match + zero-miss positional skip-1 resync.
+// Subsequence draft matcher with Wave 2.2 bigram+unigram matching and gated positional skip-1 resync.
 class CpuDraftMatcher {
  public:
   CpuDraftMatcher() = default;
@@ -244,6 +244,7 @@ class CpuDraftMatcher {
   template <typename T>
   void reset(const std::vector<T>& draft_ids) {
     draft_.clear();
+    unigram_.clear();
     bigram_.clear();
     visited_.clear();
     cursor_ = 0;
@@ -254,11 +255,14 @@ class CpuDraftMatcher {
     draft_.reserve(draft_ids.size());
     for (const T& v : draft_ids) draft_.push_back(static_cast<std::int32_t>(v));
     visited_.assign(draft_.size(), 0);
-    for (std::size_t i = 1; i < draft_.size(); ++i) {
-      const std::uint64_t key =
-          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i - 1])) << 32) |
-          static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i]));
-      bigram_[key].push_back(i);
+    for (std::size_t i = 0; i < draft_.size(); ++i) {
+      unigram_[draft_[i]].push_back(i);
+      if (i > 0) {
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i - 1])) << 32) |
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i]));
+        bigram_[key].push_back(i);
+      }
     }
   }
 
@@ -286,46 +290,58 @@ class CpuDraftMatcher {
       std::int32_t cur_tok,
       std::size_t k_budget,
       StopFn&& is_stop,
-      OutVec& out_draft) {
+      OutVec& out_draft,
+      bool allow_skip1 = false) {
     out_draft.clear();
     last_was_skip1_ = false;
     if (k_budget == 0 || draft_.size() < 2) return false;
 
+    auto pickNearest = [&](const std::vector<std::size_t>& positions,
+                           std::size_t max_fwd_dist,
+                           bool allow_backward,
+                           bool check_visited) -> std::size_t {
+      auto it = std::lower_bound(positions.begin(), positions.end(), cursor_);
+      for (auto fwd = it; fwd != positions.end(); ++fwd) {
+        if (*fwd + 1 >= draft_.size()) break;
+        if (max_fwd_dist > 0 && (*fwd - cursor_) > max_fwd_dist) break;
+        if (check_visited && visited_[*fwd]) continue;
+        return *fwd;
+      }
+      if (!allow_backward) return draft_.size();
+      for (auto rev = it; rev != positions.begin();) {
+        --rev;
+        const std::size_t p = *rev;
+        if (p + 1 >= draft_.size()) continue;
+        if (check_visited && visited_[p]) continue;
+        return p;
+      }
+      return draft_.size();
+    };
+
     std::size_t match_pos = draft_.size();
-    const std::size_t local_end = std::min(draft_.size(), cursor_ + 6);
-
-    // 1. Search local window [cursor_, min(draft_len, cursor_ + 6)) for exact 2-gram or unigram.
+    // 1. Prefer local forward 2-gram, then global 2-gram.
     if (has_prev) {
-      for (std::size_t p = cursor_; p < local_end; ++p) {
-        if (p + 1 < draft_.size() && p > 0 && draft_[p - 1] == prev_tok && draft_[p] == cur_tok) {
-          match_pos = p;
-          break;
-        }
-      }
-    }
-    if (match_pos >= draft_.size()) {
-      for (std::size_t p = cursor_; p < local_end; ++p) {
-        if (p + 1 < draft_.size() && draft_[p] == cur_tok) {
-          match_pos = p;
-          break;
-        }
-      }
-    }
-
-    // 2. Forward unvisited 2-gram fallback (handles multi-token insertions cleanly).
-    if (match_pos >= draft_.size() && has_prev) {
       const std::uint64_t key =
           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(prev_tok)) << 32) |
           static_cast<std::uint64_t>(static_cast<std::uint32_t>(cur_tok));
       auto bit = bigram_.find(key);
       if (bit != bigram_.end()) {
-        auto it = std::lower_bound(bit->second.begin(), bit->second.end(), cursor_);
-        for (; it != bit->second.end(); ++it) {
-          if (*it + 1 >= draft_.size()) break;
-          if (!visited_[*it]) {
-            match_pos = *it;
-            break;
-          }
+        match_pos = pickNearest(bit->second, 32, false, false);
+        if (match_pos >= draft_.size()) {
+          match_pos = pickNearest(bit->second, 0, true, true);
+        }
+      }
+    }
+    // 2. Local unigram window (24) first, then forward unvisited, then backward unvisited.
+    if (match_pos >= draft_.size()) {
+      auto uit = unigram_.find(cur_tok);
+      if (uit != unigram_.end()) {
+        match_pos = pickNearest(uit->second, 24, false, false);
+        if (match_pos >= draft_.size()) {
+          match_pos = pickNearest(uit->second, 0, false, true);
+        }
+        if (match_pos >= draft_.size()) {
+          match_pos = pickNearest(uit->second, 0, true, true);
         }
       }
     }
@@ -335,8 +351,8 @@ class CpuDraftMatcher {
       cursor_ = match_pos + 1;
       consec_zero_skip_ = 0;
       backoff_one_step_ = false;
-    } else {
-      // 3. Positional skip-1 resync for 1-for-1 synonym substitution (with 2-strike 1-step backoff).
+    } else if (allow_skip1) {
+      // 3. Optional positional skip-1 resync (gated for permissive judge_margin >= 2.0 on dense).
       if (backoff_one_step_) {
         backoff_one_step_ = false;
         consec_zero_skip_ = 0;
@@ -346,6 +362,8 @@ class CpuDraftMatcher {
       if (cursor_ + 1 >= draft_.size()) return false;
       cursor_ = cursor_ + 1;
       last_was_skip1_ = true;
+    } else {
+      return false;
     }
 
     const std::size_t avail = std::min(k_budget, draft_.size() - cursor_);
@@ -363,6 +381,7 @@ class CpuDraftMatcher {
 
  private:
   std::vector<std::int32_t> draft_;
+  std::unordered_map<std::int32_t, std::vector<std::size_t>> unigram_;
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> bigram_;
   std::vector<std::uint8_t> visited_;
   std::size_t cursor_ = 0;
@@ -1110,8 +1129,10 @@ void DirectCpuLlmEngine::forwardTokens(
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
   const float eps = cfg_.rmsNormEps;
   const std::size_t L = layers_.size();
-  const int active_w = pool_->activeWorkersForTokens(M);
-  const bool use_hybrid_dyn = (active_w > pool_->pcoreThreads());
+  const bool has_moe = (moe_archive_ != nullptr);
+  const int pcore_w = pool_->pcoreThreads();
+  const int active_w = has_moe ? pcore_w : pool_->activeWorkersForTokens(M);
+  const bool use_hybrid_dyn = (!has_moe) && (active_w > pcore_w);
   pool_->setSpinning(true, use_hybrid_dyn);
   const auto par = pool_->invoker(active_w);
 
@@ -1773,7 +1794,7 @@ void DirectCpuLlmEngine::forwardTokens(
       }
 
       auto packed_sl = getOrPackShortlist(sl_ptr, sl_len, sl_hash);
-      const auto lm_par = pool_->invoker(pool_->activeWorkersForTokens(gn));
+      const auto lm_par = pool_->invoker(has_moe ? pcore_w : pool_->activeWorkersForTokens(gn));
       if (packed_sl) {
         ops::shortlistLmHeadN8K8Quantized(
             row_fp32.data(), row_q.data(), row_s.data(), row_sum.data(),
@@ -1839,7 +1860,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
     SpinBarrierPool* p;
     explicit SpinGuard(SpinBarrierPool* pool, bool ecores) : p(pool) { if (p) p->setSpinning(true, ecores); }
     ~SpinGuard() { if (p) p->setSpinning(false, false); }
-  } spin_guard(pool_.get(), req.items.size() >= 12);
+  } spin_guard(pool_.get(), (!moe_archive_) && req.items.size() >= 12);
 
   const auto t_start = std::chrono::steady_clock::now();
   const std::size_t B = req.items.size();
@@ -2120,8 +2141,9 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
       slot_drafts[s].clear();
       slot_from_bergamot[s] = false;
       if (k_budget > 0 && !matchers[s].empty()) {
+        const bool allow_skip1 = (eff_judge_margin >= 2.0f) && !moe_archive_;
         slot_from_bergamot[s] = matchers[s].propose(
-            prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s]);
+            prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s], allow_skip1);
       }
       if (slot_drafts[s].empty() && k_budget > 0 && req.ngramSpeculative && active_slots.size() <= 4) {
         gpu::findNgramDraft32(eff_suffixes[s], res.tokens[s], k_budget, eos_id, stop_set, slot_drafts[s]);
