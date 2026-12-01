@@ -1880,6 +1880,134 @@ kernel void argmax_stage2(
 }
 )MSL";
 
+// Zero-miss local-window [i, min(draft_len, i+6)] matcher with skip-1 resync & 2-strike backoff.
+class GpuDraftMatcher {
+ public:
+  template <typename T>
+  void reset(const std::vector<T>& draft_ids) {
+    draft_.clear();
+    draft_.reserve(draft_ids.size());
+    for (const T& v : draft_ids) draft_.push_back(static_cast<std::int32_t>(v));
+    cursor_ = 0;
+    last_was_skip1_ = false;
+    consec_zero_skip1_ = 0;
+    backoff_steps_ = 0;
+  }
+
+  bool empty() const noexcept { return draft_.empty(); }
+
+  void advance(std::size_t accepted) noexcept {
+    if (accepted > 0) {
+      cursor_ = std::min(draft_.size(), cursor_ + accepted);
+      last_was_skip1_ = false;
+      consec_zero_skip1_ = 0;
+    } else if (last_was_skip1_) {
+      last_was_skip1_ = false;
+      ++consec_zero_skip1_;
+      if (consec_zero_skip1_ >= 2) {
+        backoff_steps_ = 1;
+        consec_zero_skip1_ = 0;
+      }
+    }
+  }
+
+  void observeNoDraft(std::int32_t prev_tok, bool has_prev, std::int32_t cur_tok) noexcept {
+    if (draft_.size() < 2 || cursor_ >= draft_.size()) return;
+    const std::size_t i = cursor_;
+    const std::size_t win_end = std::min(draft_.size(), i + 6);
+    std::size_t match_pos = draft_.size();
+    if (has_prev) {
+      for (std::size_t p = i; p < win_end; ++p) {
+        if (p > 0 && draft_[p - 1] == prev_tok && draft_[p] == cur_tok && p + 1 < draft_.size()) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+    if (match_pos >= draft_.size()) {
+      for (std::size_t p = i; p < win_end; ++p) {
+        if (draft_[p] == cur_tok && p + 1 < draft_.size()) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+    cursor_ = (match_pos < draft_.size()) ? (match_pos + 1) : std::min(draft_.size(), i + 1);
+    last_was_skip1_ = false;
+    consec_zero_skip1_ = 0;
+    backoff_steps_ = 0;
+  }
+
+  template <typename StopFn, typename OutVec>
+  bool propose(
+      std::int32_t prev_tok,
+      bool has_prev,
+      std::int32_t cur_tok,
+      std::size_t k_budget,
+      StopFn&& is_stop,
+      OutVec& out_draft) {
+    out_draft.clear();
+    if (k_budget == 0 || draft_.size() < 2 || cursor_ >= draft_.size()) return false;
+
+    const std::size_t i = cursor_;
+    const std::size_t win_end = std::min(draft_.size(), i + 6);
+    std::size_t match_pos = draft_.size();
+
+    if (has_prev) {
+      for (std::size_t p = i; p < win_end; ++p) {
+        if (p > 0 && draft_[p - 1] == prev_tok && draft_[p] == cur_tok && p + 1 < draft_.size()) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+    if (match_pos >= draft_.size()) {
+      for (std::size_t p = i; p < win_end; ++p) {
+        if (draft_[p] == cur_tok && p + 1 < draft_.size()) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+
+    if (match_pos < draft_.size()) {
+      cursor_ = match_pos + 1;
+      last_was_skip1_ = false;
+      consec_zero_skip1_ = 0;
+      backoff_steps_ = 0;
+    } else {
+      if (backoff_steps_ > 0) {
+        --backoff_steps_;
+        last_was_skip1_ = false;
+        cursor_ = std::min(draft_.size(), i + 1);
+        return false;
+      }
+      if (i + 1 >= draft_.size()) return false;
+      cursor_ = i + 1;
+      last_was_skip1_ = true;
+    }
+
+    const std::size_t avail = std::min(k_budget, draft_.size() - cursor_);
+    for (std::size_t d = 0; d < avail; ++d) {
+      const auto dt = draft_[cursor_ + d];
+      if (is_stop(dt)) break;
+      out_draft.push_back(static_cast<typename OutVec::value_type>(dt));
+    }
+    if (out_draft.empty()) {
+      last_was_skip1_ = false;
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  std::vector<std::int32_t> draft_;
+  std::size_t cursor_ = 0;
+  bool last_was_skip1_ = false;
+  int consec_zero_skip1_ = 0;
+  int backoff_steps_ = 0;
+};
+
 struct StepParamsHost {
   std::uint64_t moe_expert_stride;
   std::uint64_t moe_gu_q_bytes;
@@ -2454,7 +2582,7 @@ class MetalLlmEngine {
                   (req.specJudgeMargin > 0.0f) ? pre_draft_logits.data() : nullptr);
     forward_calls++;
 
-    std::vector<DraftSubsequenceMatcher> matchers(B);
+    std::vector<GpuDraftMatcher> matchers(B);
     for (std::size_t s = 0; s < B; ++s) {
       if (!req.items[s].draftIds.empty()) matchers[s].reset(req.items[s].draftIds);
     }
@@ -2620,10 +2748,14 @@ class MetalLlmEngine {
         const std::size_t k_budget = std::min(cur_k_cap, rem);
         slot_drafts[s].clear();
         slot_from_bergamot[s] = false;
-        if (k_budget > 0 && !req.items[s].draftIds.empty()) {
+        if (!req.items[s].draftIds.empty()) {
           const bool has_prev = batch_out[s].size() >= 2;
           const std::int32_t prev_tok = has_prev ? batch_out[s][batch_out[s].size() - 2] : 0;
-          slot_from_bergamot[s] = matchers[s].propose(prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s]);
+          if (k_budget > 0) {
+            slot_from_bergamot[s] = matchers[s].propose(prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s]);
+          } else {
+            matchers[s].observeNoDraft(prev_tok, has_prev, cur_toks[s]);
+          }
         }
         if (slot_drafts[s].empty() && k_budget > 0 && req.ngramSpeculative && cur_active <= 4) {
           findNgramDraft32(eff_suffixes[s], batch_out[s], k_budget, req.eosTokenId, stop_set, slot_drafts[s]);
