@@ -1,0 +1,29 @@
+name: Prepare desktop CUDA worker
+description: Build the statically linked Hy-MT3 CUDA worker for the desktop target
+inputs:
+  arch:
+    description: Native Node architecture (x64 or arm64)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Build Linux CUDA worker
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        docker buildx build --target cuda-worker --output type=local,dest=.tmp/release-cuda .
+        echo "MTRAN_DESKTOP_CUDA_WORKER=.tmp/release-cuda/hy-mt3-cuda-worker" >> "$GITHUB_ENV"
+
+    - name: Build Windows CUDA worker
+      if: runner.os == 'Windows'
+      shell: bash
+      env:
+        TARGET_ARCH: ${{ inputs.arch }}
+        HY_MT3_CUDA_SKIP_CHECK: '1'
+      run: |
+        if [ "$TARGET_ARCH" = arm64 ]; then platform=windows-arm64; else platform=windows-x86_64; fi
+        bun scripts/prepare-cuda-toolkit.ts "$platform" .tmp/cuda-toolkit
+        NVCC=./.tmp/cuda-toolkit/bin/nvcc.exe bun run build:hy-mt3-cuda
+        mkdir -p .tmp/release-cuda
+        mv dist/cuda/hy-mt3-cuda-worker.exe .tmp/release-cuda/
+        echo "MTRAN_DESKTOP_CUDA_WORKER=.tmp/release-cuda/hy-mt3-cuda-worker.exe" >> "$GITHUB_ENV"

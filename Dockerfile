@@ -93,15 +93,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=vulkan-builder /native/dist/vulkan ./vulkan
 
-FROM docker.io/nvidia/cuda:12.8.1-devel-ubuntu22.04 AS cuda-builder
-ARG CUDA_GENCODE="-gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_87,code=sm_87 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_120,code=sm_120"
+FROM ubuntu:22.04 AS cuda-builder
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl g++ xz-utils \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /native
+COPY --from=oven/bun:1 /usr/local/bin/bun /usr/local/bin/bun
+COPY scripts/prepare-cuda-toolkit.ts ./scripts/prepare-cuda-toolkit.ts
+RUN if [ "$TARGETARCH" = arm64 ]; then platform=linux-sbsa; else platform=linux-x86_64; fi && \
+    bun scripts/prepare-cuda-toolkit.ts "$platform" /opt/cuda
+COPY scripts/build-hy-mt3-cuda.ts ./scripts/build-hy-mt3-cuda.ts
 COPY native/hy-mt3 ./native/hy-mt3
-RUN mkdir -p /native/dist/cuda && \
-    nvcc -O3 -std=c++17 ${CUDA_GENCODE} native/hy-mt3/cuda_llm.cu -o /native/dist/cuda/hy-mt3-cuda-worker && \
-    test -x /native/dist/cuda/hy-mt3-cuda-worker
+RUN HY_MT3_CUDA_SKIP_CHECK=1 bun scripts/build-hy-mt3-cuda.ts
+
+FROM scratch AS cuda-worker
+COPY --from=cuda-builder /native/dist/cuda/ /
 
 FROM runtime AS cuda
-COPY --from=cuda-builder /native/dist/cuda ./cuda
+COPY --from=cuda-worker / ./cuda/
 
 FROM runtime AS cpu
