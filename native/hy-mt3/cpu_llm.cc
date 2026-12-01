@@ -61,6 +61,7 @@ int readEnvInt(const char* name, int def_val) noexcept {
 
 struct HybridCpuTopology {
   std::vector<int> pcore_phys_cpus;
+  std::vector<int> ecore_phys_cpus;
   std::vector<int> worker_cpus;
 };
 
@@ -198,6 +199,7 @@ HybridCpuTopology detectHybridCpuTopology() {
       visited[c] = true;
     }
     ecore_phys.push_back(group[0]);
+    topo.ecore_phys_cpus.push_back(group[0]);
     topo.worker_cpus.push_back(group[0]);
   }
   for (int s : pcore_ht_siblings) topo.worker_cpus.push_back(s);
@@ -221,8 +223,9 @@ void pinThreadToCpu(int cpu) noexcept {
 int computeAutoCpuThreads() noexcept {
 #if defined(__linux__)
   const auto& topo = hostTopology();
-  if (!topo.pcore_phys_cpus.empty()) {
-    return static_cast<int>(topo.pcore_phys_cpus.size());
+  const std::size_t phys_total = topo.pcore_phys_cpus.size() + topo.ecore_phys_cpus.size();
+  if (phys_total > 0) {
+    return static_cast<int>(phys_total);
   }
 #endif
   const unsigned cores = std::thread::hardware_concurrency();
@@ -233,7 +236,7 @@ int computeAutoCpuThreads() noexcept {
   return std::max<int>(1, static_cast<int>(cores) - 1);
 }
 
-// Subsequence draft matcher with local-window priority to avoid wild global jumps on synonym divergence.
+// Subsequence draft matcher with local [i, i+6) match + zero-miss positional skip-1 resync.
 class CpuDraftMatcher {
  public:
   CpuDraftMatcher() = default;
@@ -241,29 +244,39 @@ class CpuDraftMatcher {
   template <typename T>
   void reset(const std::vector<T>& draft_ids) {
     draft_.clear();
-    unigram_.clear();
     bigram_.clear();
     visited_.clear();
     cursor_ = 0;
+    consec_zero_skip_ = 0;
+    last_was_skip1_ = false;
+    backoff_one_step_ = false;
     if (draft_ids.empty()) return;
     draft_.reserve(draft_ids.size());
     for (const T& v : draft_ids) draft_.push_back(static_cast<std::int32_t>(v));
     visited_.assign(draft_.size(), 0);
-    for (std::size_t i = 0; i < draft_.size(); ++i) {
-      unigram_[draft_[i]].push_back(i);
-      if (i > 0) {
-        const std::uint64_t key =
-            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i - 1])) << 32) |
-            static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i]));
-        bigram_[key].push_back(i);
-      }
+    for (std::size_t i = 1; i < draft_.size(); ++i) {
+      const std::uint64_t key =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i - 1])) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(draft_[i]));
+      bigram_[key].push_back(i);
     }
   }
 
   bool empty() const noexcept { return draft_.empty(); }
 
   void advance(std::size_t accepted) noexcept {
-    if (accepted > 0) cursor_ = std::min(draft_.size(), cursor_ + accepted);
+    if (accepted > 0) {
+      cursor_ = std::min(draft_.size(), cursor_ + accepted);
+      consec_zero_skip_ = 0;
+      last_was_skip1_ = false;
+      backoff_one_step_ = false;
+    } else if (last_was_skip1_) {
+      last_was_skip1_ = false;
+      ++consec_zero_skip_;
+      if (consec_zero_skip_ >= 2) {
+        backoff_one_step_ = true;
+      }
+    }
   }
 
   template <typename StopFn, typename OutVec>
@@ -275,87 +288,103 @@ class CpuDraftMatcher {
       StopFn&& is_stop,
       OutVec& out_draft) {
     out_draft.clear();
+    last_was_skip1_ = false;
     if (k_budget == 0 || draft_.size() < 2) return false;
 
-    auto pickNearest = [&](const std::vector<std::size_t>& positions,
-                           std::size_t max_fwd_dist,
-                           bool allow_backward,
-                           bool check_visited) -> std::size_t {
-      auto it = std::lower_bound(positions.begin(), positions.end(), cursor_);
-      for (auto fwd = it; fwd != positions.end(); ++fwd) {
-        if (*fwd + 1 >= draft_.size()) break;
-        if (max_fwd_dist > 0 && (*fwd - cursor_) > max_fwd_dist) break;
-        if (check_visited && visited_[*fwd]) continue;
-        return *fwd;
-      }
-      if (!allow_backward) return draft_.size();
-      for (auto rev = it; rev != positions.begin();) {
-        --rev;
-        const std::size_t p = *rev;
-        if (p + 1 >= draft_.size()) continue;
-        if (check_visited && visited_[p]) continue;
-        return p;
-      }
-      return draft_.size();
-    };
-
     std::size_t match_pos = draft_.size();
-    // 1. Prefer local forward 2-gram, then global 2-gram.
+    const std::size_t local_end = std::min(draft_.size(), cursor_ + 6);
+
+    // 1. Search local window [cursor_, min(draft_len, cursor_ + 6)) for exact 2-gram or unigram.
     if (has_prev) {
+      for (std::size_t p = cursor_; p < local_end; ++p) {
+        if (p + 1 < draft_.size() && p > 0 && draft_[p - 1] == prev_tok && draft_[p] == cur_tok) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+    if (match_pos >= draft_.size()) {
+      for (std::size_t p = cursor_; p < local_end; ++p) {
+        if (p + 1 < draft_.size() && draft_[p] == cur_tok) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+
+    // 2. Forward unvisited 2-gram fallback (handles multi-token insertions cleanly).
+    if (match_pos >= draft_.size() && has_prev) {
       const std::uint64_t key =
           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(prev_tok)) << 32) |
           static_cast<std::uint64_t>(static_cast<std::uint32_t>(cur_tok));
       auto bit = bigram_.find(key);
       if (bit != bigram_.end()) {
-        match_pos = pickNearest(bit->second, 32, false, false);
-        if (match_pos >= draft_.size()) {
-          match_pos = pickNearest(bit->second, 0, true, true);
-        }
-      }
-    }
-    // 2. Local unigram window first (prevents jumping far on punctuation/particles after synonym).
-    if (match_pos >= draft_.size()) {
-      auto uit = unigram_.find(cur_tok);
-      if (uit != unigram_.end()) {
-        match_pos = pickNearest(uit->second, 24, false, false);
-        if (match_pos >= draft_.size()) {
-          match_pos = pickNearest(uit->second, 0, false, true);
-        }
-        if (match_pos >= draft_.size()) {
-          match_pos = pickNearest(uit->second, 0, true, true);
+        auto it = std::lower_bound(bit->second.begin(), bit->second.end(), cursor_);
+        for (; it != bit->second.end(); ++it) {
+          if (*it + 1 >= draft_.size()) break;
+          if (!visited_[*it]) {
+            match_pos = *it;
+            break;
+          }
         }
       }
     }
 
-    if (match_pos + 1 >= draft_.size()) return false;
-    visited_[match_pos] = 1;
-    cursor_ = match_pos + 1;
+    if (match_pos + 1 < draft_.size()) {
+      visited_[match_pos] = 1;
+      cursor_ = match_pos + 1;
+      consec_zero_skip_ = 0;
+      backoff_one_step_ = false;
+    } else {
+      // 3. Positional skip-1 resync for 1-for-1 synonym substitution (with 2-strike 1-step backoff).
+      if (backoff_one_step_) {
+        backoff_one_step_ = false;
+        consec_zero_skip_ = 0;
+        if (cursor_ < draft_.size()) ++cursor_;
+        return false;
+      }
+      if (cursor_ + 1 >= draft_.size()) return false;
+      cursor_ = cursor_ + 1;
+      last_was_skip1_ = true;
+    }
+
     const std::size_t avail = std::min(k_budget, draft_.size() - cursor_);
     for (std::size_t d = 0; d < avail; ++d) {
       const auto dt = draft_[cursor_ + d];
       if (is_stop(dt)) break;
       out_draft.push_back(static_cast<typename OutVec::value_type>(dt));
     }
-    return !out_draft.empty();
+    if (out_draft.empty()) {
+      last_was_skip1_ = false;
+      return false;
+    }
+    return true;
   }
 
  private:
   std::vector<std::int32_t> draft_;
-  std::unordered_map<std::int32_t, std::vector<std::size_t>> unigram_;
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> bigram_;
   std::vector<std::uint8_t> visited_;
   std::size_t cursor_ = 0;
+  std::size_t consec_zero_skip_ = 0;
+  bool last_was_skip1_ = false;
+  bool backoff_one_step_ = false;
 };
 
 }  // namespace
 
 class SpinBarrierPool {
  public:
-  explicit SpinBarrierPool(int nthreads) : nthreads_(std::max(1, nthreads)) {
+  explicit SpinBarrierPool(int nthreads) : nthreads_(std::max(1, nthreads)), pcore_threads_(nthreads_) {
 #if defined(__linux__)
     const auto& topo = hostTopology();
     worker_cpus_ = topo.worker_cpus;
+    if (!topo.pcore_phys_cpus.empty()) {
+      pcore_threads_ = std::min(nthreads_, static_cast<int>(topo.pcore_phys_cpus.size()));
+    }
 #endif
+    inv_pcore_ = InvokerState{this, pcore_threads_};
+    inv_all_ = InvokerState{this, nthreads_};
     workers_.reserve(static_cast<std::size_t>(nthreads_ - 1));
     for (int tid = 1; tid < nthreads_; ++tid) {
       workers_.emplace_back([this, tid] { workerLoop(tid); });
@@ -364,10 +393,15 @@ class SpinBarrierPool {
 
   ~SpinBarrierPool() noexcept {
     stop_.store(true, std::memory_order_seq_cst);
-    keep_spinning_.store(false, std::memory_order_release);
+    keep_pcore_spinning_.store(false, std::memory_order_release);
+    keep_ecore_spinning_.store(false, std::memory_order_release);
     {
-      std::lock_guard<std::mutex> lk(mu_);
-      cv_.notify_all();
+      std::lock_guard<std::mutex> lk(pcore_mu_);
+      pcore_cv_.notify_all();
+    }
+    {
+      std::lock_guard<std::mutex> lk(ecore_mu_);
+      ecore_cv_.notify_all();
     }
     for (auto& t : workers_) {
       if (t.joinable()) t.join();
@@ -375,6 +409,11 @@ class SpinBarrierPool {
   }
 
   int numThreads() const noexcept { return nthreads_; }
+  int pcoreThreads() const noexcept { return pcore_threads_; }
+
+  int activeWorkersForTokens(std::size_t M) const noexcept {
+    return (M >= 12) ? nthreads_ : pcore_threads_;
+  }
 
   class MainPinGuard {
    public:
@@ -405,18 +444,24 @@ class SpinBarrierPool {
 #endif
   };
 
-  void setSpinning(bool spin) noexcept {
-    keep_spinning_.store(spin, std::memory_order_release);
-    if (spin && parked_count_.load(std::memory_order_seq_cst) > 0) {
-      std::lock_guard<std::mutex> lk(mu_);
-      cv_.notify_all();
+  void setSpinning(bool spin, bool spin_ecores = false) noexcept {
+    keep_pcore_spinning_.store(spin, std::memory_order_release);
+    keep_ecore_spinning_.store(spin && spin_ecores, std::memory_order_release);
+    if (spin && pcore_parked_.load(std::memory_order_seq_cst) > 0) {
+      std::lock_guard<std::mutex> lk(pcore_mu_);
+      pcore_cv_.notify_all();
+    }
+    if (spin && spin_ecores && ecore_parked_.load(std::memory_order_seq_cst) > 0) {
+      std::lock_guard<std::mutex> lk(ecore_mu_);
+      ecore_cv_.notify_all();
     }
   }
 
   template <typename Fn>
-  void parallelFor(std::size_t total, Fn&& fn) {
+  void parallelFor(std::size_t total, Fn&& fn, int active_workers = -1) {
     if (total == 0) return;
-    if (nthreads_ <= 1 || total == 1) {
+    const int aw = resolveWorkers(active_workers);
+    if (aw <= 1 || total == 1) {
       for (std::size_t i = 0; i < total; ++i) fn(i);
       return;
     }
@@ -433,14 +478,15 @@ class SpinBarrierPool {
       const std::size_t end = std::min(c->total, begin + chunk);
       for (std::size_t i = begin; i < end; ++i) (*c->f)(i);
     };
-    dispatch(thunk, &ctx);
+    dispatch(thunk, &ctx, aw);
   }
 
   template <typename Fn>
-  void parallelForDynamic(std::size_t total, std::size_t chunk_size, Fn&& fn) {
+  void parallelForDynamic(std::size_t total, std::size_t chunk_size, Fn&& fn, int active_workers = -1) {
     if (total == 0) return;
     const std::size_t csz = std::max<std::size_t>(1, chunk_size);
-    if (nthreads_ <= 1 || total <= csz) {
+    const int aw = resolveWorkers(active_workers);
+    if (aw <= 1 || total <= csz) {
       fn(0, 0, total);
       return;
     }
@@ -462,13 +508,14 @@ class SpinBarrierPool {
         (*c->f)(tid, b, e);
       }
     };
-    dispatch(thunk, &ctx);
+    dispatch(thunk, &ctx, aw);
   }
 
   template <typename Fn>
-  void parallelRange(std::size_t total, std::size_t align_step, Fn&& fn) {
+  void parallelRange(std::size_t total, std::size_t align_step, Fn&& fn, int active_workers = -1) {
     if (total == 0) return;
-    if (nthreads_ <= 1 || total <= align_step) {
+    const int aw = resolveWorkers(active_workers);
+    if (aw <= 1 || total <= align_step) {
       fn(0, total);
       return;
     }
@@ -487,31 +534,91 @@ class SpinBarrierPool {
       const std::size_t end = std::min(c->total, (static_cast<std::size_t>(tid) + 1) * u_per * c->align);
       if (begin < end) (*c->f)(begin, end);
     };
-    dispatch(thunk, &ctx);
+    dispatch(thunk, &ctx, aw);
   }
 
-  ops::ParallelInvoker invoker() noexcept {
+  template <typename Fn>
+  void parallelRangeAdaptive(
+      std::size_t total,
+      std::size_t align_step,
+      std::size_t dyn_tile,
+      int active_workers,
+      Fn&& fn) {
+    if (total == 0) return;
+    const int aw = resolveWorkers(active_workers);
+    if (aw <= pcore_threads_) {
+      parallelRange(total, align_step, std::forward<Fn>(fn), aw);
+      return;
+    }
+    const std::size_t tile = std::max<std::size_t>(
+        align_step, ((dyn_tile + align_step - 1) / align_step) * align_step);
+    const std::size_t ntiles = (total + tile - 1) / tile;
+    parallelForDynamic(
+        ntiles,
+        1,
+        [&](int, std::size_t tb, std::size_t te) {
+          const std::size_t rb = tb * tile;
+          const std::size_t re = std::min(total, te * tile);
+          if (rb < re) fn(rb, re);
+        },
+        aw);
+  }
+
+  ops::ParallelInvoker invoker(int active_workers = -1) noexcept {
     auto run = [](void* raw, std::size_t total, void (*fn)(void*, std::size_t), void* usr) {
-      auto* self = static_cast<SpinBarrierPool*>(raw);
-      self->parallelFor(total, [&](std::size_t idx) { fn(usr, idx); });
+      auto* st = static_cast<InvokerState*>(raw);
+      SpinBarrierPool* self = st->pool;
+      const int aw = st->aw;
+      if (aw > self->pcore_threads_ && total > static_cast<std::size_t>(aw)) {
+        self->parallelForDynamic(
+            total,
+            1,
+            [&](int, std::size_t b, std::size_t e) {
+              for (std::size_t idx = b; idx < e; ++idx) fn(usr, idx);
+            },
+            aw);
+      } else {
+        self->parallelFor(total, [&](std::size_t idx) { fn(usr, idx); }, aw);
+      }
     };
-    return ops::ParallelInvoker{this, run};
+    const int aw = resolveWorkers(active_workers);
+    return ops::ParallelInvoker{aw > pcore_threads_ ? &inv_all_ : &inv_pcore_, run};
   }
 
  private:
-  void dispatch(void (*fn)(void*, int, int), void* ctx) {
+  struct InvokerState {
+    SpinBarrierPool* pool = nullptr;
+    int aw = 1;
+  };
+
+  int resolveWorkers(int requested) const noexcept {
+    const int w = requested > 0 ? std::min(requested, nthreads_) : nthreads_;
+    return (w > pcore_threads_) ? nthreads_ : pcore_threads_;
+  }
+
+  void dispatch(void (*fn)(void*, int, int), void* ctx, int aw) {
+    const bool wake_e = (aw > pcore_threads_);
     fn_ = fn;
     ctx_ = ctx;
+    active_nthreads_ = aw;
     done_count_.store(0, std::memory_order_release);
-    const std::uint64_t gen = job_gen_.load(std::memory_order_relaxed) + 1;
-    job_gen_.store(gen, std::memory_order_seq_cst);
-    if (parked_count_.load(std::memory_order_seq_cst) > 0) {
-      std::lock_guard<std::mutex> lk(mu_);
-      cv_.notify_all();
+    const std::uint64_t pgen = pcore_gen_.load(std::memory_order_relaxed) + 1;
+    pcore_gen_.store(pgen, std::memory_order_seq_cst);
+    if (pcore_parked_.load(std::memory_order_seq_cst) > 0) {
+      std::lock_guard<std::mutex> lk(pcore_mu_);
+      pcore_cv_.notify_all();
     }
-    fn(ctx, 0, nthreads_);
+    if (wake_e) {
+      const std::uint64_t egen = ecore_gen_.load(std::memory_order_relaxed) + 1;
+      ecore_gen_.store(egen, std::memory_order_seq_cst);
+      if (ecore_parked_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(ecore_mu_);
+        ecore_cv_.notify_all();
+      }
+    }
+    fn(ctx, 0, aw);
     std::uint32_t spins = 0;
-    while (done_count_.load(std::memory_order_acquire) < static_cast<std::uint64_t>(nthreads_ - 1)) {
+    while (done_count_.load(std::memory_order_acquire) < static_cast<std::uint64_t>(aw - 1)) {
       if (++spins >= 4096) {
         std::this_thread::yield();
         spins = 0;
@@ -527,16 +634,23 @@ class SpinBarrierPool {
       pinThreadToCpu(worker_cpus_[static_cast<std::size_t>(tid) % worker_cpus_.size()]);
     }
 #endif
+    const bool is_ecore = (tid >= pcore_threads_);
+    std::atomic<std::uint64_t>& gen_ref = is_ecore ? ecore_gen_ : pcore_gen_;
+    std::atomic<std::uint64_t>& parked_ref = is_ecore ? ecore_parked_ : pcore_parked_;
+    std::atomic<bool>& spin_ref = is_ecore ? keep_ecore_spinning_ : keep_pcore_spinning_;
+    std::mutex& mu_ref = is_ecore ? ecore_mu_ : pcore_mu_;
+    std::condition_variable& cv_ref = is_ecore ? ecore_cv_ : pcore_cv_;
+
     std::uint64_t next_gen = 1;
     while (true) {
       bool ready = false;
       for (int s = 0; s < 100000; ++s) {
         if (stop_.load(std::memory_order_acquire)) return;
-        if (job_gen_.load(std::memory_order_acquire) >= next_gen) {
+        if (gen_ref.load(std::memory_order_acquire) >= next_gen) {
           ready = true;
           break;
         }
-        if (!keep_spinning_.load(std::memory_order_relaxed)) break;
+        if (!spin_ref.load(std::memory_order_relaxed)) break;
         if ((s & 4095) == 4095) {
           std::this_thread::yield();
         } else {
@@ -544,36 +658,45 @@ class SpinBarrierPool {
         }
       }
       if (!ready) {
-        parked_count_.fetch_add(1, std::memory_order_seq_cst);
+        parked_ref.fetch_add(1, std::memory_order_seq_cst);
         {
-          std::unique_lock<std::mutex> lk(mu_);
-          cv_.wait(lk, [&] {
+          std::unique_lock<std::mutex> lk(mu_ref);
+          cv_ref.wait(lk, [&] {
             return stop_.load(std::memory_order_acquire) ||
-                   job_gen_.load(std::memory_order_seq_cst) >= next_gen;
+                   gen_ref.load(std::memory_order_seq_cst) >= next_gen;
           });
         }
-        parked_count_.fetch_sub(1, std::memory_order_relaxed);
+        parked_ref.fetch_sub(1, std::memory_order_relaxed);
         if (stop_.load(std::memory_order_acquire)) return;
       }
-      fn_(ctx_, tid, nthreads_);
+      fn_(ctx_, tid, active_nthreads_);
       ++next_gen;
       done_count_.fetch_add(1, std::memory_order_release);
     }
   }
 
   int nthreads_ = 1;
+  int pcore_threads_ = 1;
+  InvokerState inv_pcore_;
+  InvokerState inv_all_;
   std::vector<int> worker_cpus_;
   std::vector<std::thread> workers_;
   void (*fn_)(void*, int, int) = nullptr;
   void* ctx_ = nullptr;
-  alignas(64) std::atomic<std::uint64_t> job_gen_{0};
+  int active_nthreads_ = 1;
+  alignas(64) std::atomic<std::uint64_t> pcore_gen_{0};
+  alignas(64) std::atomic<std::uint64_t> ecore_gen_{0};
   alignas(64) std::atomic<std::uint64_t> done_count_{0};
-  alignas(64) std::atomic<int> parked_count_{0};
-  alignas(64) std::atomic<bool> keep_spinning_{false};
-  alignas(64) std::atomic<bool> stop_{false};
+  alignas(64) std::atomic<std::uint64_t> pcore_parked_{0};
+  alignas(64) std::atomic<std::uint64_t> ecore_parked_{0};
   alignas(64) std::atomic<std::size_t> dyn_next_{0};
-  std::mutex mu_;
-  std::condition_variable cv_;
+  std::atomic<bool> keep_pcore_spinning_{false};
+  std::atomic<bool> keep_ecore_spinning_{false};
+  std::atomic<bool> stop_{false};
+  std::mutex pcore_mu_;
+  std::condition_variable pcore_cv_;
+  std::mutex ecore_mu_;
+  std::condition_variable ecore_cv_;
 };
 
 DirectCpuLlmEngine::DirectCpuLlmEngine() = default;
@@ -942,7 +1065,7 @@ std::shared_ptr<const DirectCpuLlmEngine::LmShortlistEntry> DirectCpuLlmEngine::
   const std::size_t count = N_short > 0 ? N_short : V;
   ops::packQ4ShortlistToN8K8Eo(
       lm_q4_, lm_s_, N_short > 0 ? shortlist_ids : nullptr, count, H, e->w_n8k8, e->w_scales_f16);
-  if (shortlist_lru_.size() >= 8) {
+  if (shortlist_lru_.size() >= 64) {
     shortlist_lru_.pop_back();
   }
   shortlist_lru_.push_front(e);
@@ -987,7 +1110,10 @@ void DirectCpuLlmEngine::forwardTokens(
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
   const float eps = cfg_.rmsNormEps;
   const std::size_t L = layers_.size();
-  const auto par = pool_->invoker();
+  const int active_w = pool_->activeWorkersForTokens(M);
+  const bool use_hybrid_dyn = (active_w > pool_->pcoreThreads());
+  pool_->setSpinning(true, use_hybrid_dyn);
+  const auto par = pool_->invoker(active_w);
 
   std::vector<std::size_t> local_wpos(M);
   for (std::size_t t = 0; t < M; ++t) {
@@ -1047,7 +1173,7 @@ void DirectCpuLlmEngine::forwardTokens(
     ops::rmsNormRow(dst, layers_[0].ln1, H, eps, nrm);
     ops::quantizeRowBlock64EvenOdd(
         nrm, H, xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-  });
+  }, active_w);
 
   std::vector<std::uint16_t*> k_ptrs(M), v_ptrs(M);
 
@@ -1059,13 +1185,14 @@ void DirectCpuLlmEngine::forwardTokens(
 
     // 2a. QKV Q4 MatMul.
     if (use_n8k8_) {
-      pool_->parallelRange(qkv_dim, 8, [&](std::size_t rb, std::size_t re) {
+      const std::size_t qkv_align = (M >= 6 && qkv_dim >= 16) ? 16 : 8;
+      pool_->parallelRangeAdaptive(qkv_dim, qkv_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4N8K8Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
             ly.qkv_n8k8.data(), ly.qkv_s16.data(), ly.qkv_bias, rb, re, qkv_.data(), qkv_dim);
       });
     } else {
-      pool_->parallelRange(qkv_dim, 4, [&](std::size_t rb, std::size_t re) {
+      pool_->parallelRangeAdaptive(qkv_dim, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4Block64Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
             ly.qkv_q4, ly.qkv_s, false, ly.qkv_bias, rb, re, qkv_.data(), qkv_dim);
@@ -1090,7 +1217,7 @@ void DirectCpuLlmEngine::forwardTokens(
       const auto* pref = slot_prefixes_[slot].get();
       const std::size_t suf_len = local_wpos[0] + 1;
       const std::size_t total_len = plen + suf_len;
-      if (total_len >= 256 && static_cast<std::size_t>(intra_op_threads_) > nkvh) {
+      if (total_len >= 256 && static_cast<std::size_t>(active_w) > nkvh) {
         const std::size_t num_splits = std::min<std::size_t>(4, (total_len + 63) / 64);
         const std::size_t chunk = (total_len + num_splits - 1) / num_splits;
         splitk_o_.resize(nkvh * num_splits * group_size * hd);
@@ -1111,7 +1238,7 @@ void DirectCpuLlmEngine::forwardTokens(
               splitk_o_.data() + task * group_size * hd,
               splitk_m_.data() + task * group_size,
               splitk_l_.data() + task * group_size);
-        });
+        }, active_w);
         pool_->parallelFor(nkvh, [&](std::size_t kvh) {
           const std::size_t base = kvh * num_splits;
           ops::gqaAttentionMergeSplitsF16(
@@ -1119,8 +1246,8 @@ void DirectCpuLlmEngine::forwardTokens(
               splitk_m_.data() + base * group_size,
               splitk_l_.data() + base * group_size,
               num_splits, group_size, kvh * group_size, hd, attn_.data());
-        });
-      } else if (nkvh >= static_cast<std::size_t>(intra_op_threads_)) {
+        }, active_w);
+      } else if (nkvh >= static_cast<std::size_t>(active_w)) {
         pool_->parallelFor(nkvh, [&](std::size_t kvh) {
           const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
           const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
@@ -1129,7 +1256,7 @@ void DirectCpuLlmEngine::forwardTokens(
           ops::gqaAttentionGroupF16Prefix(
               q_.data(), pk, pv, plen, sk, sv, suf_len,
               group_size, kvh * group_size, hd, attn_scale, attn_.data());
-        });
+        }, active_w);
       } else {
         pool_->parallelFor(nqh, [&](std::size_t qh) {
           const std::size_t kvh = qh / group_size;
@@ -1140,7 +1267,7 @@ void DirectCpuLlmEngine::forwardTokens(
           ops::gqaAttentionGroupF16Prefix(
               q_.data(), pk, pv, plen, sk, sv, suf_len,
               1, qh, hd, attn_scale, attn_.data());
-        });
+        }, active_w);
       }
     } else if (use_slot_batch_attn) {
       const std::size_t total_tasks = slot_attn_groups.size() * nkvh;
@@ -1161,23 +1288,25 @@ void DirectCpuLlmEngine::forwardTokens(
               pk, pv, plen, sk, sv, sg.max_suf_len,
               group_size, kvh * group_size, hd, attn_scale, sg.attn_ptrs.data());
         }
-      });
-    } else if (M * nkvh >= static_cast<std::size_t>(intra_op_threads_)) {
-      pool_->parallelFor(M * nkvh, [&](std::size_t idx) {
-        const std::size_t t = idx / nkvh;
-        const std::size_t kvh = idx % nkvh;
-        const std::size_t slot = slot_ids[t];
-        const std::size_t plen = slot_prefix_lens_[slot];
-        const auto* pref = slot_prefixes_[slot].get();
-        const std::size_t suf_len = local_wpos[t] + 1;
-        const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
-        const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
-        const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-        const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-        ops::gqaAttentionGroupF16Prefix(
-            q_.data() + t * q_dim, pk, pv, plen, sk, sv, suf_len,
-            group_size, kvh * group_size, hd, attn_scale, attn_.data() + t * q_dim);
-      });
+      }, active_w);
+    } else if (M * nkvh >= static_cast<std::size_t>(active_w)) {
+      pool_->parallelForDynamic(M * nkvh, 1, [&](int, std::size_t b, std::size_t e) {
+        for (std::size_t idx = b; idx < e; ++idx) {
+          const std::size_t t = idx / nkvh;
+          const std::size_t kvh = idx % nkvh;
+          const std::size_t slot = slot_ids[t];
+          const std::size_t plen = slot_prefix_lens_[slot];
+          const auto* pref = slot_prefixes_[slot].get();
+          const std::size_t suf_len = local_wpos[t] + 1;
+          const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
+          const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
+          const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
+          const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
+          ops::gqaAttentionGroupF16Prefix(
+              q_.data() + t * q_dim, pk, pv, plen, sk, sv, suf_len,
+              group_size, kvh * group_size, hd, attn_scale, attn_.data() + t * q_dim);
+        }
+      }, active_w);
     } else {
       pool_->parallelFor(M * nqh, [&](std::size_t idx) {
         const std::size_t t = idx / nqh;
@@ -1194,7 +1323,7 @@ void DirectCpuLlmEngine::forwardTokens(
         ops::gqaAttentionGroupF16Prefix(
             q_.data() + t * q_dim, pk, pv, plen, sk, sv, suf_len,
             1, qh, hd, attn_scale, attn_.data() + t * q_dim);
-      });
+      }, active_w);
     }
 
     // 2e. Quantize attn_ & O_proj.
@@ -1202,15 +1331,16 @@ void DirectCpuLlmEngine::forwardTokens(
       ops::quantizeRowBlock64EvenOdd(
           attn_.data() + t * q_dim, q_dim,
           xq_eo_.data() + t * q_dim, xs_eo_.data() + t * nb_q, xsum8_.data() + t * nb_q);
-    });
+    }, active_w);
     if (use_n8k8_) {
-      pool_->parallelRange(H, 8, [&](std::size_t rb, std::size_t re) {
+      const std::size_t o_align = (M >= 6 && H >= 16) ? 16 : 8;
+      pool_->parallelRangeAdaptive(H, o_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4N8K8Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, q_dim,
             ly.o_n8k8.data(), ly.o_s16.data(), nullptr, rb, re, branch_.data(), H);
       });
     } else {
-      pool_->parallelRange(H, 4, [&](std::size_t rb, std::size_t re) {
+      pool_->parallelRangeAdaptive(H, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4Block64Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, q_dim,
             ly.o_q4, ly.o_s, false, nullptr, rb, re, branch_.data(), H);
@@ -1223,17 +1353,18 @@ void DirectCpuLlmEngine::forwardTokens(
           hidden_.data() + t * H, branch_.data() + t * H, ly.ln2, H, eps,
           normed_.data() + t * H,
           xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-    });
+    }, active_w);
 
     // 2g. Dense / Shared Expert FFN (with fused SwiGLU+QuantizeQ8).
     if (use_n8k8_) {
-      pool_->parallelRange(2 * inter, 8, [&](std::size_t rb, std::size_t re) {
+      const std::size_t gu_align = (M >= 6 && 2 * inter >= 16) ? 16 : 8;
+      pool_->parallelRangeAdaptive(2 * inter, gu_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4N8K8Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
             ly.gu_n8k8.data(), ly.gu_s16.data(), nullptr, rb, re, gu_.data(), 2 * inter);
       });
     } else {
-      pool_->parallelRange(2 * inter, 4, [&](std::size_t rb, std::size_t re) {
+      pool_->parallelRangeAdaptive(2 * inter, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4Block64Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
             ly.gu_q4, ly.gu_s, false, nullptr, rb, re, gu_.data(), 2 * inter);
@@ -1244,15 +1375,16 @@ void DirectCpuLlmEngine::forwardTokens(
       ops::swigluQuantizeBlock64EvenOdd(
           g, g + inter, inter,
           xq_eo_.data() + t * inter, xs_eo_.data() + t * nb_i, xsum8_.data() + t * nb_i);
-    });
+    }, active_w);
     if (use_n8k8_) {
-      pool_->parallelRange(H, 8, [&](std::size_t rb, std::size_t re) {
+      const std::size_t d_align = (M >= 6 && H >= 16) ? 16 : 8;
+      pool_->parallelRangeAdaptive(H, d_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4N8K8Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, inter,
             ly.d_n8k8.data(), ly.d_s16.data(), nullptr, rb, re, branch_.data(), H);
       });
     } else {
-      pool_->parallelRange(H, 4, [&](std::size_t rb, std::size_t re) {
+      pool_->parallelRangeAdaptive(H, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ4Block64Range(
             xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, inter,
             ly.d_q4, ly.d_s, false, nullptr, rb, re, branch_.data(), H);
@@ -1288,14 +1420,14 @@ void DirectCpuLlmEngine::forwardTokens(
               normed_.data() + t * H, H,
               moe_xq_.data() + t * H, moe_xs_.data() + t * nb_h, moe_xsum_.data() + t * nb_h);
         }
-      });
+      }, active_w);
 
       const std::int8_t* xq_src = is_q4 ? xq_eo_.data() : moe_xq_.data();
       const float* xs_src = is_q4 ? xs_eo_.data() : moe_xs_.data();
       const std::int32_t* xsum_src = is_q4 ? xsum8_.data() : moe_xsum_.data();
 
       // Parallel Q8 N8K8 router GEMM.
-      pool_->parallelRange(E, 8, [&](std::size_t rb, std::size_t re) {
+      pool_->parallelRangeAdaptive(E, 8, 16, active_w, [&](std::size_t rb, std::size_t re) {
         ops::matmulQ8N8K8RouterRange(
             xq_eo_.data(), xs_eo_.data(), M, H,
             ly.router_q8.data(), ly.router_s.data(), ly.router_sum128.data(),
@@ -1347,7 +1479,7 @@ void DirectCpuLlmEngine::forwardTokens(
           tok_route_exp_[t * top_k + k] = e;
           tok_route_w_[t * top_k + k] = logits[e] * norm;
         }
-      });
+      }, active_w);
 
       // Group tokens by expert into pre-allocated flat CSR arrays.
       std::fill(expert_counts_.begin(), expert_counts_.end(), 0);
@@ -1405,8 +1537,8 @@ void DirectCpuLlmEngine::forwardTokens(
         }
       }
 
-      // When kActive < 2*threads and M <= 2, split within each expert by N-tiles so all P-cores stay saturated.
-      const std::size_t nt = static_cast<std::size_t>(pool_->numThreads());
+      // When kActive < 2*threads and M <= 2, split within each expert by N-tiles so all active cores stay saturated.
+      const std::size_t nt = static_cast<std::size_t>(active_w);
       if (kActive > 0 && kActive < nt * 2 && M <= 2 && is_q4 && (moe_I % 64) == 0) {
         const std::size_t gu_chunk = 256;
         const std::size_t gu_chunks_per_exp = (moe_I + gu_chunk - 1) / gu_chunk;
@@ -1471,7 +1603,7 @@ void DirectCpuLlmEngine::forwardTokens(
                   asum_dst + j * nb_mi + (cb / 64));
             }
           }
-        });
+        }, active_w);
 
         const std::size_t down_chunk = 512;
         const std::size_t down_chunks_per_exp = (H + down_chunk - 1) / down_chunk;
@@ -1492,7 +1624,7 @@ void DirectCpuLlmEngine::forwardTokens(
             const std::int32_t* asum_dst = moe_split_asum_.data() + idx * 2 * nb_mi;
             ops::matmulQ4Block64Range(aq_dst, as_dst, asum_dst, Me, moe_I, down_q, down_s, fp16_sc, nullptr, rb, re, out_slice, H);
           }
-        });
+        }, active_w);
       } else {
         pool_->parallelForDynamic(kActive, 1, [&](int tid, std::size_t b, std::size_t e_end) {
           auto& ts = moe_thread_scratch_[static_cast<std::size_t>(tid)];
@@ -1566,7 +1698,7 @@ void DirectCpuLlmEngine::forwardTokens(
               ops::matmulQ2Block64Range(ts.ea_q.data(), ts.ea_s.data(), ts.ea_sum.data(), Me, moe_I, down_q, down_s, fp16_sc, nullptr, 0, H, out_slice, H);
             }
           }
-        });
+        }, active_w);
       }
 
       // Parallel lock-free accumulation into branch_.
@@ -1578,7 +1710,7 @@ void DirectCpuLlmEngine::forwardTokens(
           const auto& ref = tok_partial_refs_[p];
           ops::vecAccumScaled(dst, moe_partials_.data() + ref.partial_idx * H, ref.weight, H);
         }
-      });
+      }, active_w);
 
       moe_archive_->recordLayerAccess(l, mem_limit_mb_);
     }
@@ -1594,7 +1726,7 @@ void DirectCpuLlmEngine::forwardTokens(
       } else {
         ops::skipRmsNormRow(hidden_.data() + t * H, branch_.data() + t * H, next_ln, H, eps, nrm);
       }
-    });
+    }, active_w);
   }
 
   // 3. Contiguous Packed N8K8 Shortlist LM Head (grouped by per-token shortlist if mixed).
@@ -1641,12 +1773,13 @@ void DirectCpuLlmEngine::forwardTokens(
       }
 
       auto packed_sl = getOrPackShortlist(sl_ptr, sl_len, sl_hash);
+      const auto lm_par = pool_->invoker(pool_->activeWorkersForTokens(gn));
       if (packed_sl) {
         ops::shortlistLmHeadN8K8Quantized(
             row_fp32.data(), row_q.data(), row_s.data(), row_sum.data(),
             row_pen.data(), row_extra.data(), row_extra_cnt.data(), gn,
             lm_q4_, lm_s_, packed_sl->w_n8k8.data(), packed_sl->w_scales_f16.data(),
-            H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), par,
+            H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), lm_par,
             lm_target_drafts ? row_drafts.data() : nullptr,
             out_max_logits ? grp_max.data() : nullptr,
             out_target_logits ? grp_tgt.data() : nullptr);
@@ -1654,7 +1787,7 @@ void DirectCpuLlmEngine::forwardTokens(
         ops::shortlistLmHeadQ4Quantized(
             row_fp32.data(), row_q.data(), row_s.data(), row_sum.data(),
             row_pen.data(), row_extra.data(), row_extra_cnt.data(), gn,
-            lm_q4_, lm_s_, H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), par,
+            lm_q4_, lm_s_, H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), lm_par,
             lm_target_drafts ? row_drafts.data() : nullptr,
             out_max_logits ? grp_max.data() : nullptr,
             out_target_logits ? grp_tgt.data() : nullptr);
@@ -1704,9 +1837,9 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   SpinBarrierPool::MainPinGuard pin_guard(pool_.get());
   struct SpinGuard {
     SpinBarrierPool* p;
-    explicit SpinGuard(SpinBarrierPool* pool) : p(pool) { if (p) p->setSpinning(true); }
-    ~SpinGuard() { if (p) p->setSpinning(false); }
-  } spin_guard(pool_.get());
+    explicit SpinGuard(SpinBarrierPool* pool, bool ecores) : p(pool) { if (p) p->setSpinning(true, ecores); }
+    ~SpinGuard() { if (p) p->setSpinning(false, false); }
+  } spin_guard(pool_.get(), req.items.size() >= 12);
 
   const auto t_start = std::chrono::steady_clock::now();
   const std::size_t B = req.items.size();

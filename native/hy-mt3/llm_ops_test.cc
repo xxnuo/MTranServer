@@ -747,11 +747,22 @@ void testN8K8MatmulAndRouter() {
   mtran::hy_mt3::ops::packQ4Block64ToN8K8Eo(
       w_q4.data(), w_scales_f16.data(), true, N, K, w_n8k8, w_n8k8_scales);
 
-  for (std::size_t M : {std::size_t{1}, std::size_t{4}, std::size_t{17}}) {
+  std::vector<std::uint8_t> w_q2(N * (K / 4), 0);
+  for (std::size_t n = 0; n < N; ++n) {
+    for (std::size_t i = 0; i < K / 4; ++i) {
+      w_q2[n * (K / 4) + i] = static_cast<std::uint8_t>(((n * 13 + i * 7 + 3) & 0xFFu));
+    }
+  }
+
+  for (std::size_t M : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{4},
+                       std::size_t{5}, std::size_t{6}, std::size_t{7}, std::size_t{12}, std::size_t{17}}) {
     std::vector<float> x(M * K, 0.0f);
     std::vector<std::int8_t> x_q_eo(M * K, 0);
     std::vector<float> x_scales(M * nb, 0.0f);
     std::vector<std::int32_t> x_sums8(M * (K / 8), 0);
+    std::vector<std::int8_t> x_q_m4(M * K, 0);
+    std::vector<float> x_scales2(M * nb, 0.0f);
+    std::vector<std::int32_t> x_sums2(M * (K / 8), 0);
     for (std::size_t m = 0; m < M; ++m) {
       for (std::size_t k = 0; k < K; ++k) {
         x[m * K + k] = std::sin(0.11f * static_cast<float>(m * 19 + k + 1)) * 1.4f;
@@ -761,6 +772,33 @@ void testN8K8MatmulAndRouter() {
           x_q_eo.data() + m * K,
           x_scales.data() + m * nb,
           x_sums8.data() + m * (K / 8));
+      mtran::hy_mt3::ops::quantizeRowBlock64Mod4(
+          x.data() + m * K, K,
+          x_q_m4.data() + m * K,
+          x_scales2.data() + m * nb,
+          x_sums2.data() + m * (K / 8));
+    }
+
+    // Exact scalar Q4 reference against FP16-representable scales
+    std::vector<float> out_exact_q4(M * N, 0.0f);
+    for (std::size_t m = 0; m < M; ++m) {
+      for (std::size_t n = 0; n < N; ++n) {
+        double acc = bias[n];
+        for (std::size_t b = 0; b < nb; ++b) {
+          std::int32_t dot = 0;
+          const std::uint8_t* qp = w_q4.data() + n * (K / 2) + b * 32;
+          const std::int8_t* xe = x_q_eo.data() + m * K + b * 64;
+          const std::int8_t* xo = xe + 32;
+          for (std::size_t j = 0; j < 32; ++j) {
+            const std::uint8_t p = qp[j];
+            dot += static_cast<std::int32_t>(p & 0x0Fu) * static_cast<std::int32_t>(xe[j]) +
+                   static_cast<std::int32_t>(p >> 4) * static_cast<std::int32_t>(xo[j]);
+          }
+          dot -= x_sums8[m * nb + b];
+          acc += static_cast<double>(dot) * static_cast<double>(x_scales[m * nb + b] * w_scales_f32[n * nb + b]);
+        }
+        out_exact_q4[m * N + n] = static_cast<float>(acc);
+      }
     }
 
     std::vector<float> out_ref(M * N, 0.25f);
@@ -775,6 +813,7 @@ void testN8K8MatmulAndRouter() {
         bias.data(), 0, N, out_n8k8.data(), N, 1.0f, false);
 
     for (std::size_t i = 0; i < M * N; ++i) {
+      assert(std::fabs(out_exact_q4[i] - out_ref[i]) < 1e-4f);
       assert(std::fabs(out_ref[i] - out_n8k8[i]) < 1e-4f);
     }
 
@@ -789,6 +828,37 @@ void testN8K8MatmulAndRouter() {
         nullptr, 3, N, out_n8k8.data(), N, 0.5f, true);
     for (std::size_t i = 0; i < M * N; ++i) {
       assert(std::fabs(out_ref[i] - out_n8k8[i]) < 1e-4f);
+    }
+
+    // Exact scalar Q2 parity check covering 8-row / 4-row / 1-row tiles and M=2/3/4/5/6/12/17
+    std::vector<float> out_exact_q2(M * N, 0.0f);
+    std::vector<float> out_q2(M * N, 0.0f);
+    for (std::size_t m = 0; m < M; ++m) {
+      for (std::size_t n = 0; n < N; ++n) {
+        double acc = bias[n];
+        for (std::size_t b = 0; b < nb; ++b) {
+          std::int32_t dot = 0;
+          const std::uint8_t* qp = w_q2.data() + n * (K / 4) + b * 16;
+          const std::int8_t* xb = x_q_m4.data() + m * K + b * 64;
+          for (std::size_t j = 0; j < 16; ++j) {
+            const std::uint8_t p = qp[j];
+            dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
+                   static_cast<std::int32_t>((p >> 2) & 0x03u) * static_cast<std::int32_t>(xb[16 + j]) +
+                   static_cast<std::int32_t>((p >> 4) & 0x03u) * static_cast<std::int32_t>(xb[32 + j]) +
+                   static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
+          }
+          dot -= x_sums2[m * nb + b];
+          acc += static_cast<double>(dot) * static_cast<double>(x_scales2[m * nb + b] * w_scales_f32[n * nb + b]);
+        }
+        out_exact_q2[m * N + n] = static_cast<float>(acc);
+      }
+    }
+    mtran::hy_mt3::ops::matmulQ2Block64Range(
+        x_q_m4.data(), x_scales2.data(), x_sums2.data(),
+        M, K, w_q2.data(), w_scales_f16.data(), true,
+        bias.data(), 0, N, out_q2.data(), N, 1.0f, false);
+    for (std::size_t i = 0; i < M * N; ++i) {
+      assert(std::fabs(out_exact_q2[i] - out_q2[i]) < 1e-4f);
     }
   }
 
