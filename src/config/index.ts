@@ -2,9 +2,9 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-export type HyMt3Device = 'auto' | 'cpu' | 'gpu' | 'cuda' | 'metal' | 'webgpu' | 'dml';
+export type HyMt3Device = 'auto' | 'cpu' | 'gpu' | 'cuda' | 'metal' | 'vulkan' | 'webgpu' | 'dml';
 
-export const HY_MT3_DEVICES: readonly HyMt3Device[] = ['auto', 'cpu', 'gpu', 'cuda', 'metal', 'webgpu', 'dml'];
+export const HY_MT3_DEVICES: readonly HyMt3Device[] = ['auto', 'cpu', 'gpu', 'cuda', 'metal', 'vulkan', 'webgpu', 'dml'];
 
 export interface Config {
   logLevel: string;

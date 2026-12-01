@@ -41,6 +41,7 @@
     "export:hy-mt3": "bun scripts/export-hy-mt3.ts",
     "build:hy-mt3-cuda": "bun scripts/build-hy-mt3-cuda.ts",
     "build:hy-mt3-metal": "bun scripts/build-hy-mt3-metal.ts",
+    "build:hy-mt3-vulkan": "bun scripts/build-hy-mt3-vulkan.ts",
     "build:dev": "bun scripts/build.ts --dev",
     "build:lib": "bun scripts/build.ts --lib",
     "build:electron": "bun run scripts/electron-build.ts"

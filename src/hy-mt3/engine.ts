@@ -109,9 +109,9 @@ export function resolveEngineLlmTuning(
   };
 }
 
-function resolveGpuWorkerBinary(kind: 'cuda' | 'metal'): string | undefined {
-  const exe = process.platform === 'win32' && kind === 'cuda'
-    ? 'hy-mt3-cuda-worker.exe'
+function resolveGpuWorkerBinary(kind: 'cuda' | 'metal' | 'vulkan'): string | undefined {
+  const exe = process.platform === 'win32' && (kind === 'cuda' || kind === 'vulkan')
+    ? `hy-mt3-${kind}-worker.exe`
     : `hy-mt3-${kind}-worker`;
   const candidates = [
     fileURLToPath(new URL(`./${kind}/${exe}`, import.meta.url)),
@@ -157,12 +157,12 @@ export class GpuWorkerClient implements LlmBackendSession {
 
   private constructor(
     proc: ChildProcess,
-    provider: 'cuda' | 'metal',
+    provider: 'cuda' | 'metal' | 'vulkan',
     deviceName?: string
   ) {
     this.proc = proc;
     this.provider = provider;
-    this.runtime = provider === 'cuda' ? 'native-cuda' : 'native-metal';
+    this.runtime = provider === 'cuda' ? 'native-cuda' : provider === 'metal' ? 'native-metal' : 'native-vulkan';
     this.deviceName = deviceName;
 
     proc.stdout?.on('data', (chunk: Buffer) => {
@@ -230,7 +230,7 @@ export class GpuWorkerClient implements LlmBackendSession {
 
   static async spawn(
     binPath: string,
-    provider: 'cuda' | 'metal',
+    provider: 'cuda' | 'metal' | 'vulkan',
     modelDir: string,
     memLimitMb = 0
   ): Promise<GpuWorkerClient> {
@@ -720,7 +720,11 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     this.draftBatchProvider = draftBatchProvider;
     this.llmTuningOverrides = llmTuningOverrides;
     this.maxBatch =
-      runtimeInfo.runtime === 'native-cuda' || runtimeInfo.runtime === 'native-metal' ? 64 : 32;
+      runtimeInfo.runtime === 'native-cuda' ||
+      runtimeInfo.runtime === 'native-metal' ||
+      runtimeInfo.runtime === 'native-vulkan'
+        ? 64
+        : 32;
   }
 
   setDraftProvider(provider?: HyMt3DraftProvider): void {
@@ -855,7 +859,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     const defaultRepPenalty =
       this.prepared.config.recommendedRepetitionPenalty ??
       (this.prepared.config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
-    const isGpu = this.backend.runtime === 'native-cuda' || this.backend.runtime === 'native-metal';
+    const isGpu =
+      this.backend.runtime === 'native-cuda' ||
+      this.backend.runtime === 'native-metal' ||
+      this.backend.runtime === 'native-vulkan';
     const specCutoff = isGpu ? 8 : 6;
     const tuning = this.resolveLlmTuning();
 
@@ -1410,7 +1417,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
 }
 
 async function tryNativeGpuWorker(
-  kind: 'cuda' | 'metal',
+  kind: 'cuda' | 'metal' | 'vulkan',
   prepared: PreparedHyMt3Model,
   memLimitMb: number
 ): Promise<LlmBackendSession | undefined> {
@@ -1559,6 +1566,14 @@ async function selectBackendSession(
     return metalWorker;
   }
 
+  if (effectiveDevice === 'vulkan') {
+    const vulkanWorker = await tryNativeGpuWorker('vulkan', prepared, memLimitMb);
+    if (!vulkanWorker) {
+      throw new Error('Vulkan requested but hy-mt3-vulkan-worker is unavailable or failed --check');
+    }
+    return vulkanWorker;
+  }
+
   if (effectiveDevice === 'webgpu' || effectiveDevice === 'dml') {
     if (!prepared.gpuOnnxPath) {
       throw new Error(`${effectiveDevice} requested but model.gpu.onnx is not present in package`);
@@ -1582,6 +1597,12 @@ async function selectBackendSession(
       } catch (err) {
         logger.warn(`Native Metal worker failed: ${err}`);
       }
+    }
+    try {
+      const w = await tryNativeGpuWorker('vulkan', prepared, memLimitMb);
+      if (w) return w;
+    } catch (err) {
+      logger.warn(`Native Vulkan worker failed: ${err}`);
     }
     if (prepared.gpuOnnxPath) {
       const supported = new Set(ort.listSupportedBackends().map(b => b.name));

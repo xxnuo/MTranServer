@@ -2,11 +2,11 @@ export type HyMt3Arch = 'hunyuan-dense' | 'hunyuan-moe';
 
 export type HyMt3ModelType = 'hunyuan_v1_dense' | 'hy_v3';
 
-export type HyMt3DeviceMode = 'auto' | 'cpu' | 'gpu' | 'cuda' | 'metal' | 'webgpu' | 'dml';
+export type HyMt3DeviceMode = 'auto' | 'cpu' | 'gpu' | 'cuda' | 'metal' | 'vulkan' | 'webgpu' | 'dml';
 
-export type HyMt3Provider = 'cuda' | 'metal' | 'webgpu' | 'dml' | 'cpu';
+export type HyMt3Provider = 'cuda' | 'metal' | 'vulkan' | 'webgpu' | 'dml' | 'cpu';
 
-export type HyMt3RuntimeKind = 'native-cuda' | 'native-metal' | 'ort-gpu' | 'native-llm' | 'ort-cpu';
+export type HyMt3RuntimeKind = 'native-cuda' | 'native-metal' | 'native-vulkan' | 'ort-gpu' | 'native-llm' | 'ort-cpu';
 
 export type HyMt3ScriptFamily =
   | 'zh'
