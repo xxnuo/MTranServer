@@ -360,7 +360,7 @@ export interface VocabShortlistIndex {
   readonly scriptTokens: Map<HyMt3ScriptFamily, Int32Array>;
   readonly wordCount: number;
   readonly sourceVariantTokens?: Map<number, Int32Array>;
-  readonly targetBitsetCache?: Map<string, { words: Uint32Array; count: number }>;
+  readonly targetBitsetCache?: Map<string, { words: Uint32Array; count: number; baseIds?: Int32Array | null }>;
 }
 
 export function buildVocabShortlistIndex(
@@ -463,7 +463,7 @@ export function buildVocabShortlistIndex(
 function getBaseTargetBitset(
   index: VocabShortlistIndex,
   entry: HyMt3LanguageEntry
-): { words: Uint32Array; count: number } | null {
+): { words: Uint32Array; count: number; baseIds?: Int32Array | null } | null {
   const cached = index.targetBitsetCache?.get(entry.code);
   if (cached) return cached;
 
@@ -492,7 +492,7 @@ function getBaseTargetBitset(
     }
   }
 
-  const built = { words, count };
+  const built: { words: Uint32Array; count: number; baseIds?: Int32Array | null } = { words, count };
   index.targetBitsetCache?.set(entry.code, built);
   return built;
 }
@@ -512,6 +512,36 @@ function extractSortedIds(words: Uint32Array, count: number): Int32Array {
   return out;
 }
 
+function getCachedBaseShortlist(
+  index: VocabShortlistIndex,
+  baseTarget: { words: Uint32Array; count: number; baseIds?: Int32Array | null },
+  maxFraction: number
+): Int32Array | null {
+  if (baseTarget.count === 0 || baseTarget.count > Math.floor(index.vocabSize * maxFraction)) {
+    return null;
+  }
+  if (maxFraction === 0.6) {
+    if (baseTarget.baseIds === undefined) {
+      baseTarget.baseIds = extractSortedIds(baseTarget.words, baseTarget.count);
+    }
+    return baseTarget.baseIds;
+  }
+  return extractSortedIds(baseTarget.words, baseTarget.count);
+}
+
+function hasSortedTokenId(sorted: Int32Array, id: number): boolean {
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const v = sorted[mid];
+    if (v === id) return true;
+    if (v < id) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
+
 /**
  * Union dynamic per-request source tokens (plus leading-space/case variants for ASCII words)
  * into a precomputed target shortlist without bloating universal baseIds.
@@ -524,6 +554,27 @@ export function unionSourceTokensIntoShortlist(
 ): Int32Array | null {
   if (!baseShortlist) return null;
   if (!sourceIds || sourceIds.length === 0) return baseShortlist;
+
+  let hasMissing = false;
+  for (let i = 0; i < sourceIds.length; i++) {
+    const sid = sourceIds[i];
+    if (sid >= 0 && sid < index.vocabSize && !hasSortedTokenId(baseShortlist, sid)) {
+      hasMissing = true;
+      break;
+    }
+    const variants = index.sourceVariantTokens?.get(sid);
+    if (variants) {
+      for (let j = 0; j < variants.length; j++) {
+        const vid = variants[j];
+        if (vid >= 0 && vid < index.vocabSize && !hasSortedTokenId(baseShortlist, vid)) {
+          hasMissing = true;
+          break;
+        }
+      }
+      if (hasMissing) break;
+    }
+  }
+  if (!hasMissing) return baseShortlist;
 
   const words = new Uint32Array(index.wordCount);
   let count = 0;
@@ -569,7 +620,35 @@ export function buildTargetShortlist(
     return null;
   }
 
-  const words = baseTarget.words.slice();
+  if (!sourceIds || sourceIds.length === 0) {
+    return getCachedBaseShortlist(index, baseTarget, maxFraction);
+  }
+
+  const baseWords = baseTarget.words;
+  let hasMissing = false;
+  for (let i = 0; i < sourceIds.length; i++) {
+    const sid = sourceIds[i];
+    if (sid >= 0 && sid < index.vocabSize && (baseWords[sid >>> 5] & (1 << (sid & 31))) === 0) {
+      hasMissing = true;
+      break;
+    }
+    const variants = index.sourceVariantTokens?.get(sid);
+    if (variants) {
+      for (let j = 0; j < variants.length; j++) {
+        const vid = variants[j];
+        if (vid >= 0 && vid < index.vocabSize && (baseWords[vid >>> 5] & (1 << (vid & 31))) === 0) {
+          hasMissing = true;
+          break;
+        }
+      }
+      if (hasMissing) break;
+    }
+  }
+  if (!hasMissing) {
+    return getCachedBaseShortlist(index, baseTarget, maxFraction);
+  }
+
+  const words = baseWords.slice();
   let count = baseTarget.count;
   const addId = (id: number) => {
     if (id < 0 || id >= index.vocabSize) return;
@@ -581,14 +660,12 @@ export function buildTargetShortlist(
     }
   };
 
-  if (sourceIds) {
-    for (let i = 0; i < sourceIds.length; i++) {
-      const sid = sourceIds[i];
-      addId(sid);
-      const variants = index.sourceVariantTokens?.get(sid);
-      if (variants) {
-        for (let j = 0; j < variants.length; j++) addId(variants[j]);
-      }
+  for (let i = 0; i < sourceIds.length; i++) {
+    const sid = sourceIds[i];
+    addId(sid);
+    const variants = index.sourceVariantTokens?.get(sid);
+    if (variants) {
+      for (let j = 0; j < variants.length; j++) addId(variants[j]);
     }
   }
 

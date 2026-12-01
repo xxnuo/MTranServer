@@ -2,7 +2,6 @@ import * as ort from 'onnxruntime-node';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -12,7 +11,7 @@ import {
   type NativeLlmEnvDefaults,
 } from '../core/native-llm.js';
 import * as logger from '../logger/index.js';
-import { normalizeGlossaryPairs } from './languages.js';
+import { normalizeGlossaryPairs, resolveHyMt3Language } from './languages.js';
 import { prepareHyMt3Model, resolveHyMt3Variant } from './model-manager.js';
 import {
   HyMt3Tokenizer,
@@ -90,10 +89,24 @@ export function hasNativeLlmAddon(): boolean {
   return hasNativeLlm();
 }
 
-function defaultIntraOpThreads(): number {
-  const logical = availableParallelism();
-  if (logical <= 4) return logical;
-  return Math.min(10, Math.max(1, logical - 6));
+export function defaultIntraOpThreads(): number {
+  // Let DirectCpuLlmEngine::computeAutoCpuThreads() handle P-core / 6P+4E scheduling.
+  return 0;
+}
+
+export function resolveEngineLlmTuning(
+  overrides?: Partial<NativeLlmEnvDefaults>,
+  hasDraftBatchProvider = false
+): NativeLlmEnvDefaults {
+  const env = resolveNativeLlmEnvDefaults();
+  const hasEnvThreshold = (process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD?.trim() ?? '') !== '';
+  const hasEnvMargin = (process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN?.trim() ?? '') !== '';
+  return {
+    prefixCacheCapacity: overrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
+    specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (hasDraftBatchProvider ? 1.5 : 0.0)),
+    moeTopKThreshold: overrides?.moeTopKThreshold ?? (hasEnvThreshold ? env.moeTopKThreshold : 0.9),
+    moeMinTopK: overrides?.moeMinTopK ?? env.moeMinTopK,
+  };
 }
 
 function resolveGpuWorkerBinary(kind: 'cuda' | 'metal'): string | undefined {
@@ -719,13 +732,38 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   }
 
   private resolveLlmTuning(): NativeLlmEnvDefaults {
-    const env = resolveNativeLlmEnvDefaults();
-    return {
-      prefixCacheCapacity: this.llmTuningOverrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
-      specJudgeMargin: this.llmTuningOverrides?.specJudgeMargin ?? env.specJudgeMargin,
-      moeTopKThreshold: this.llmTuningOverrides?.moeTopKThreshold ?? env.moeTopKThreshold,
-      moeMinTopK: this.llmTuningOverrides?.moeMinTopK ?? env.moeMinTopK,
-    };
+    return resolveEngineLlmTuning(this.llmTuningOverrides, Boolean(this.draftBatchProvider));
+  }
+
+  private buildGroupedShortlists(
+    items: ReadonlyArray<CoalesceItem>,
+    getLang: (item: CoalesceItem) => string | undefined
+  ): Map<string, Int32Array | null> {
+    const byLang = new Map<string, { rawLang: string; totalLen: number; indices: number[] }>();
+    for (let i = 0; i < items.length; i++) {
+      const rawLang = getLang(items[i]);
+      if (!rawLang) continue;
+      const normLang = resolveHyMt3Language(rawLang)?.code ?? rawLang;
+      let bucket = byLang.get(normLang);
+      if (!bucket) {
+        bucket = { rawLang, totalLen: 0, indices: [] };
+        byLang.set(normLang, bucket);
+      }
+      bucket.totalLen += items[i].sourceIds.length;
+      bucket.indices.push(i);
+    }
+    const shortlists = new Map<string, Int32Array | null>();
+    for (const [normLang, bucket] of byLang) {
+      const unionSrc = new Int32Array(bucket.totalLen);
+      let off = 0;
+      for (let j = 0; j < bucket.indices.length; j++) {
+        const src = items[bucket.indices[j]].sourceIds;
+        unionSrc.set(src, off);
+        off += src.length;
+      }
+      shortlists.set(normLang, this.tokenizer.buildShortlist(bucket.rawLang, unionSrc));
+    }
+    return shortlists;
   }
 
   private async resolveDraftTexts(
@@ -858,27 +896,21 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const firstHint = items[0].targetLangHint;
       let allSamePrefix = true;
       let allSameHint = true;
-      let totalSourceLen = 0;
       for (let i = 0; i < items.length; i++) {
-        totalSourceLen += items[i].sourceIds.length;
         if (allSamePrefix && !int32ArraysEqual(items[i].chatPrefixIds, firstPrefixIds)) allSamePrefix = false;
         if (allSameHint && items[i].targetLangHint !== firstHint) allSameHint = false;
       }
 
       const useSharedMeta = allSamePrefix && allSameHint;
-      const unionSourceIds = useSharedMeta ? new Int32Array(totalSourceLen) : null;
-      let unionOff = 0;
+      const groupShortlists = this.buildGroupedShortlists(items, it => it.targetLangHint);
       const rawItems: TranslateBatchBackendItem[] = new Array(items.length);
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
-        if (unionSourceIds) {
-          unionSourceIds.set(item.sourceIds, unionOff);
-          unionOff += item.sourceIds.length;
-        }
+        const normHint = item.targetLangHint ? (resolveHyMt3Language(item.targetLangHint)?.code ?? item.targetLangHint) : undefined;
         rawItems[i] = {
           ...(useSharedMeta ? {} : {
             prefixIds: item.chatPrefixIds!,
-            shortlistIds: item.targetLangHint ? this.tokenizer.buildShortlist(item.targetLangHint, item.sourceIds) : null,
+            shortlistIds: normHint ? (groupShortlists.get(normHint) ?? null) : null,
           }),
           suffixIds: item.preEncodedSuffixIds!,
           draftIds: null,
@@ -888,8 +920,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const order = Array.from({ length: items.length }, (_, idx) => idx);
       order.sort((a, b) => rawItems[a].suffixIds.length - rawItems[b].suffixIds.length);
       const sortedItems = order.map(idx => rawItems[idx]);
-      const batchShortlist = useSharedMeta && firstHint
-        ? this.tokenizer.buildShortlist(firstHint, unionSourceIds!)
+      const firstNormHint = firstHint ? (resolveHyMt3Language(firstHint)?.code ?? firstHint) : undefined;
+      const batchShortlist = useSharedMeta && firstNormHint
+        ? (groupShortlists.get(firstNormHint) ?? null)
         : null;
       const enableSpec = items.length < specCutoff;
       return {
@@ -959,12 +992,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     }
 
     const encodedPrompts = new Array<ReturnType<HyMt3Tokenizer['encodeTranslationPrompt']>>(items.length);
-    let totalSourceLen = 0;
     let allSamePrefix = true;
     let allSameTargetLang = true;
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      totalSourceLen += item.sourceIds.length;
       const promptOpts = (item.glossary || item.context) ? { glossary: item.glossary, context: item.context } : undefined;
       const prompt = this.tokenizer.encodeTranslationPrompt(
         item.fromLang,
@@ -985,17 +1016,13 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     }
 
     const useSharedMeta = allSamePrefix && allSameTargetLang;
-    const unionSourceIds = useSharedMeta ? new Int32Array(totalSourceLen) : null;
-    let unionOff = 0;
+    const groupShortlists = this.buildGroupedShortlists(items, it => it.toLang);
     let hasAnyDraft = false;
     const rawItems: TranslateBatchBackendItem[] = new Array(items.length);
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       const prompt = encodedPrompts[i];
-      if (unionSourceIds) {
-        unionSourceIds.set(item.sourceIds, unionOff);
-        unionOff += item.sourceIds.length;
-      }
+      const normToLang = resolveHyMt3Language(item.toLang)?.code ?? item.toLang;
       const draftText = draftTexts[i];
       const draftIds = allowDraft && draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
       if (draftIds && draftIds.length > 0) hasAnyDraft = true;
@@ -1003,7 +1030,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       rawItems[i] = {
         ...(useSharedMeta ? {} : {
           prefixIds: prompt.prefixIds,
-          shortlistIds: this.tokenizer.buildShortlist(item.toLang, item.sourceIds),
+          shortlistIds: groupShortlists.get(normToLang) ?? null,
         }),
         suffixIds: prompt.suffixIds,
         draftIds,
@@ -1014,8 +1041,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     const order = Array.from({ length: items.length }, (_, idx) => idx);
     order.sort((a, b) => rawItems[a].suffixIds.length - rawItems[b].suffixIds.length);
     const sortedItems = order.map(idx => rawItems[idx]);
+    const firstNormToLang = resolveHyMt3Language(items[0].toLang)?.code ?? items[0].toLang;
     const batchShortlist = useSharedMeta
-      ? this.tokenizer.buildShortlist(items[0].toLang, unionSourceIds!)
+      ? (groupShortlists.get(firstNormToLang) ?? null)
       : null;
 
     const specDraftLen = !allowDraft ? 0 : (items.length <= 4 && hasAnyDraft ? 32 : 8);
@@ -1605,19 +1633,13 @@ export async function createHyMt3Engine(
   const cpuThreads = options.intraOpThreads ?? defaultIntraOpThreads();
   const memLimitMb = options.memLimitMb ?? 0;
   const deviceMode: HyMt3DeviceMode = options.device ?? 'auto';
-  const envDefaults = resolveNativeLlmEnvDefaults();
   const tuningOverrides: Partial<NativeLlmEnvDefaults> = {
     ...(options.prefixCacheCapacity !== undefined ? { prefixCacheCapacity: options.prefixCacheCapacity } : {}),
     ...(options.specJudgeMargin !== undefined ? { specJudgeMargin: options.specJudgeMargin } : {}),
     ...(options.moeTopKThreshold !== undefined ? { moeTopKThreshold: options.moeTopKThreshold } : {}),
     ...(options.moeMinTopK !== undefined ? { moeMinTopK: options.moeMinTopK } : {}),
   };
-  const resolvedTuning: NativeLlmEnvDefaults = {
-    prefixCacheCapacity: tuningOverrides.prefixCacheCapacity ?? envDefaults.prefixCacheCapacity,
-    specJudgeMargin: tuningOverrides.specJudgeMargin ?? envDefaults.specJudgeMargin,
-    moeTopKThreshold: tuningOverrides.moeTopKThreshold ?? envDefaults.moeTopKThreshold,
-    moeMinTopK: tuningOverrides.moeMinTopK ?? envDefaults.moeMinTopK,
-  };
+  const resolvedTuning = resolveEngineLlmTuning(tuningOverrides, Boolean(options.draftBatchProvider));
 
   const session = await selectBackendSession(
     prepared,

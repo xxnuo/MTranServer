@@ -32,6 +32,7 @@ import {
   resolveHyMt3Variant,
   shouldUseChinesePrompt,
 } from '../src/hy-mt3/index.js';
+import { defaultIntraOpThreads, resolveEngineLlmTuning } from '../src/hy-mt3/engine.js';
 import { unionSourceTokensIntoShortlist } from '../src/hy-mt3/languages.js';
 import { GgmlType, GgufValueType } from '../src/hy-mt3/types.js';
 
@@ -500,6 +501,12 @@ describe('Hy-MT3 102-language registry & shortlist', () => {
       arch: 'hunyuan-dense',
     });
     const baseZh = tok2.buildShortlist('zh-Hans')!;
+    // When all source tokens are already inside the base shortlist, exact base Int32Array reference is reused
+    const reusedFromBuild = tok2.buildShortlist('zh-Hans', [hanIds[0]]);
+    expect(reusedFromBuild).toBe(baseZh);
+    const reusedFromUnion = unionSourceTokensIntoShortlist(tok2.shortlistIndex!, baseZh, [hanIds[0]]);
+    expect(reusedFromUnion).toBe(baseZh);
+
     const mergedZh = unionSourceTokensIntoShortlist(tok2.shortlistIndex!, baseZh, [srcWord0]);
     expect(mergedZh).not.toBeNull();
     expect(Array.from(mergedZh!)).toContain(srcWord0);
@@ -1666,10 +1673,13 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(frames[0].specDraftLen).toBe(8);
     expect(frames[0].hasTrailer).toBe(false);
     expect(frames[0].hasPerItemMeta).toBe(false);
-    // Frame 1: bOut (B=2 w/ Bergamot draft -> adaptive specDraftLen=32, oneShotDraftPrefill=true)
+    // Frame 1: bOut (B=2 w/ Bergamot draft -> adaptive specDraftLen=32, oneShotDraftPrefill=true, calibrated Wave 2.3 defaults)
     expect(frames[1].batchSize).toBe(2);
     expect(frames[1].specDraftLen).toBe(32);
     expect(frames[1].oneShotDraftPrefill).toBe(true);
+    expect(frames[1].hasTrailer).toBe(true);
+    expect(frames[1].specJudgeMargin).toBeCloseTo(1.5, 4);
+    expect(frames[1].moeTopKThreshold).toBeCloseTo(0.9, 4);
     // Frame 4: cross-language co-batch -> flags & 8u per-item prefixIds & shortlistIds
     const crossFrame = frames.find(f => f.batchSize === 3 && f.hasPerItemMeta);
     expect(crossFrame).toBeDefined();
@@ -1904,6 +1914,186 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const destroyPromise = rr.engine.destroy();
     await expect(pendingDestroy).rejects.toThrow(/closing/i);
     await destroyPromise;
+  });
+
+  test('Wave 2.3: defaultIntraOpThreads() === 0, grouped per-toLang shortlists, and calibrated defaults w/ env overrides', async () => {
+    expect(defaultIntraOpThreads()).toBe(0);
+
+    // Calibrated defaults vs strict lossless env overrides
+    const savedThreshold = process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD;
+    const savedMargin = process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN;
+    try {
+      delete process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD;
+      delete process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN;
+
+      const withDraft = resolveEngineLlmTuning(undefined, true);
+      expect(withDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
+      expect(withDraft.specJudgeMargin).toBeCloseTo(1.5, 6);
+
+      const withoutDraft = resolveEngineLlmTuning(undefined, false);
+      expect(withoutDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
+      expect(withoutDraft.specJudgeMargin).toBe(0);
+
+      process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = '1.0';
+      process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = '0';
+      const forcedLossless = resolveEngineLlmTuning(undefined, true);
+      expect(forcedLossless.moeTopKThreshold).toBe(1.0);
+      expect(forcedLossless.specJudgeMargin).toBe(0);
+    } finally {
+      if (savedThreshold === undefined) delete process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD;
+      else process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = savedThreshold;
+      if (savedMargin === undefined) delete process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN;
+      else process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = savedMargin;
+    }
+
+    // Grouped per-toLang shortlists across 4 target languages (8 items -> <= 4 unique Int32Array shortlist objects)
+    const vocab = buildMiniBpeVocab();
+    const enc = new TextEncoder();
+    const tokens = [...vocab.tokens];
+    const tokenTypes = [...vocab.tokenTypes];
+    const extraSrcWords: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      const w = `word${i}`;
+      extraSrcWords.push(w);
+      tokens.push(bytesToGpt2String(enc.encode(w)));
+      tokenTypes.push(1);
+    }
+    for (let i = 0; i < 60; i++) {
+      tokens.push(bytesToGpt2String(enc.encode(`词${i}`)));
+      tokenTypes.push(1);
+      tokens.push(bytesToGpt2String(enc.encode(`あ${i}`)));
+      tokenTypes.push(1);
+      tokens.push(bytesToGpt2String(enc.encode(`слово${i}`)));
+      tokenTypes.push(1);
+    }
+    const tok = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens,
+      tokenTypes,
+      merges: vocab.merges,
+      bosTokenId: vocab.bosId,
+      eosTokenId: vocab.eosId,
+      stopTokenIds: [vocab.eosId],
+      arch: 'hunyuan-dense',
+    });
+
+    const roleSuffixLen = tok.encodeTranslationPrompt('en', 'fr', '').suffixIds.length;
+    const capturedBatchReqs: Array<{
+      items: Array<{ shortlistIds?: Int32Array | null; suffixIds: Int32Array }>;
+      shortlistIds?: Int32Array | null;
+      specJudgeMargin?: number;
+      moeTopKThreshold?: number;
+    }> = [];
+    const session: any = {
+      provider: 'cpu',
+      runtime: 'native-llm',
+      async translate(req: { suffixIds: Int32Array }) {
+        return req.suffixIds.slice(0, req.suffixIds.length - roleSuffixLen);
+      },
+      async translateBatch(req: any) {
+        capturedBatchReqs.push(req);
+        return req.items.map((it: { suffixIds: Int32Array }) => it.suffixIds.slice(0, it.suffixIds.length - roleSuffixLen));
+      },
+      async close() {},
+    };
+
+    const eng = new HyMt3EngineImpl(
+      {
+        directory: TEST_TMP_ROOT,
+        identity: 'wave23-grouped-shortlist',
+        variant: '1.8b',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        onnxPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        externalDataPath: path.join(TEST_TMP_ROOT, 'model.onnx.data'),
+        tokenizerPath: path.join(TEST_TMP_ROOT, 'tokenizer.json'),
+        manifestPath: path.join(TEST_TMP_ROOT, 'manifest.json'),
+        customOps: true,
+        config: {
+          arch: 'hunyuan-dense',
+          modelType: 'hunyuan_v1_dense',
+          vocabSize: tokens.length,
+          hiddenSize: 256,
+          intermediateSize: 256,
+          numHiddenLayers: 2,
+          numAttentionHeads: 2,
+          numKeyValueHeads: 2,
+          headDim: 128,
+          rmsNormEps: 1e-5,
+          ropeTheta: 11158840,
+          maxPositionEmbeddings: 2048,
+          tieWordEmbeddings: true,
+          bosTokenId: vocab.bosId,
+          eosTokenId: vocab.eosId,
+          stopTokenIds: [vocab.eosId],
+          numExperts: 0,
+          numExpertsPerTok: 0,
+          moeIntermediateSize: 0,
+          sharedExpertIntermediateSize: 0,
+          firstMoeLayer: 2,
+          routerScalingFactor: 1.0,
+          numSharedExperts: 0,
+        },
+        manifest: {
+          schema: 1,
+          identity: 'wave23-grouped-shortlist',
+          variant: '1.8b',
+          arch: 'hunyuan-dense',
+          config: {} as any,
+          customOps: true,
+          hasGpuOnnx: false,
+          files: [],
+          tensors: {},
+        },
+      },
+      tok,
+      session,
+      {
+        provider: 'cpu',
+        runtime: 'native-llm',
+        cpuThreads: 0,
+        variant: '1.8b',
+        modelType: 'hunyuan_v1_dense',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        memLimitMb: 0,
+        customOps: true,
+        numLayers: 2,
+        vocabSize: tokens.length,
+      }
+    );
+
+    try {
+      // Batch 1: 8 items across 4 target languages (zh-Hans, ja, ru, fr) -> <= 4 unique shortlists, matching groups share exact Int32Array reference
+      await Promise.all([
+        eng.translateAsync('en', 'zh-Hans', '词0'),
+        eng.translateAsync('en', 'zh-Hans', '词1'),
+        eng.translateAsync('en', 'ja', 'あ0'),
+        eng.translateAsync('en', 'ja', 'あ1'),
+        eng.translateAsync('en', 'ru', 'слово0'),
+        eng.translateAsync('en', 'ru', 'слово1'),
+        eng.translateAsync('en', 'fr', 'Hello'),
+        eng.translateAsync('en', 'fr', 'world'),
+      ]);
+      expect(capturedBatchReqs).toHaveLength(1);
+      const b1Items = capturedBatchReqs[0].items;
+      expect(b1Items).toHaveLength(8);
+      const uniqueShortlistsB1 = new Set(b1Items.map(it => it.shortlistIds));
+      expect(uniqueShortlistsB1.size).toBeLessThanOrEqual(4);
+      // Items whose source tokens are already in base shortlist reuse exact cached base Int32Array reference across batches
+      await Promise.all([
+        eng.translateAsync('en', 'zh-Hans', '词2'),
+        eng.translateAsync('en', 'ru', 'слово2'),
+      ]);
+      expect(capturedBatchReqs).toHaveLength(2);
+      const baseZhRef = tok.buildShortlist('zh-Hans');
+      const baseRuRef = tok.buildShortlist('ru');
+      expect(b1Items.some(it => it.shortlistIds === baseZhRef)).toBe(true);
+      expect(b1Items.some(it => it.shortlistIds === baseRuRef)).toBe(true);
+      expect(capturedBatchReqs[1].items.some(it => it.shortlistIds === baseZhRef)).toBe(true);
+      expect(capturedBatchReqs[1].items.some(it => it.shortlistIds === baseRuRef)).toBe(true);
+    } finally {
+      await eng.destroy();
+    }
   });
 
   test('Q4, Q2, and dequantizeRow helpers match reference math', () => {
