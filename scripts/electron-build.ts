@@ -124,7 +124,7 @@ async function main() {
     }
   }
 
-  const electronBuilderPath = path.join(root, 'node_modules', '.bin', 'electron-builder')
+  const electronBuilderPath = require.resolve('electron-builder/cli.js')
   const env = { ...process.env }
 
   const args = [electronBuilderPath]
