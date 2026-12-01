@@ -4,6 +4,7 @@ interface HistoryItem {
     id: string;
     from: string;
     to: string;
+    model?: string;
     sourceText: string;
     translatedText: string;
     timestamp: number;

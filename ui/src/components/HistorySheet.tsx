@@ -8,6 +8,7 @@ import {
   SheetFooter
 } from "@/components/ui/sheet"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Input } from "@/components/ui/input"
@@ -87,8 +88,15 @@ export function HistorySheet({
                    onOpenChange(false)
                 }}
               >
-                <div className="flex justify-between text-xs text-muted-foreground">
-                    <span>{item.from} → {item.to}</span>
+                <div className="flex justify-between items-center gap-2 text-xs text-muted-foreground">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="truncate">{item.from} → {item.to}</span>
+                      {item.model && (
+                        <Badge variant="outline" className="text-[10px] px-1.5 py-0 h-4 shrink-0">
+                          {item.model}
+                        </Badge>
+                      )}
+                    </div>
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <Button

@@ -15,6 +15,11 @@ export type DesktopServerConfig = {
   fullwidthZhPunctuation: boolean
   checkUpdate: boolean
   cacheSize: number
+  fast?: boolean
+  hyMt3?: string | false
+  hyMt3MemLimit?: number
+  hyMt3Device?: string
+  hyMt3Url?: string
   modelDir: string
   configDir: string
 }
@@ -28,6 +33,7 @@ export type DesktopConfigResponse = {
   config: DesktopConfig
   status: string
   version: string
+  engines?: Array<Record<string, unknown>>
 }
 
 export const isDesktop = () => Boolean(window.mtranDesktop?.isDesktop)

@@ -88,7 +88,7 @@ export function useHistory() {
       await dbService.add(newItem)
       setHistory((prev) => {
         const filtered = prev.filter(
-          (h) => !(h.sourceText === item.sourceText && h.from === item.from && h.to === item.to)
+          (h) => !(h.sourceText === item.sourceText && h.from === item.from && h.to === item.to && (h.model || '') === (item.model || ''))
         )
 
         return [newItem, ...filtered]

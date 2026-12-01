@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -9,6 +9,7 @@ import { HistorySheet } from '@/components/HistorySheet'
 import { TranslationPanel } from '@/components/TranslationPanel'
 import { useHistory } from '@/hooks/use-history'
 import { DesktopSettingsPage } from '@/components/DesktopSettingsPage'
+import { fetchAvailableModels, type ModelInfo } from '@/lib/models'
 
 function getRoute(pathname: string) {
   const normalized = pathname.replace(/\/+$/, '')
@@ -19,7 +20,14 @@ function getRoute(pathname: string) {
 function MainPage() {
   const { t } = useTranslation()
   const [languages, setLanguages] = useState<string[]>([])
+  const [languagesByBackend, setLanguagesByBackend] = useState<{
+    bergamot?: string[]
+    'hy-mt3'?: string[]
+  }>({})
+  const backendLangsFetchedRef = useRef<Set<string>>(new Set())
   const [loadingLanguages, setLoadingLanguages] = useState(true)
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [loadingModels, setLoadingModels] = useState(true)
   const [widescreen, setWidescreen] = useState(() => localStorage.getItem('widescreen') === 'true')
   const [showTokenDialog, setShowTokenDialog] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
@@ -75,6 +83,8 @@ function MainPage() {
       } else {
         const data = await response.json()
         setLanguages(['auto', ...(data.languages || [])])
+        backendLangsFetchedRef.current.clear()
+        setLanguagesByBackend({})
       }
     } catch (error) {
       console.error('Error fetching languages:', error)
@@ -83,6 +93,40 @@ function MainPage() {
       setLoadingLanguages(false)
     }
   }, [t])
+
+  const refreshModels = useCallback(async () => {
+    setLoadingModels(true)
+    try {
+      const apiToken = localStorage.getItem('apiToken')
+      const list = await fetchAvailableModels(apiToken)
+      setModels(list)
+    } catch (error) {
+      console.error('Error fetching models:', error)
+    } finally {
+      setLoadingModels(false)
+    }
+  }, [])
+
+  const ensureBackendLanguages = useCallback(async (backend: 'bergamot' | 'hy-mt3') => {
+    if (backendLangsFetchedRef.current.has(backend)) return
+    backendLangsFetchedRef.current.add(backend)
+    try {
+      const headers: HeadersInit = {}
+      const apiToken = localStorage.getItem('apiToken')
+      if (apiToken) {
+        headers['Authorization'] = `Bearer ${apiToken}`
+      }
+      const queryModel = backend === 'hy-mt3' ? 'hy-mt3' : 'mtran'
+      const response = await fetch(`/languages?model=${encodeURIComponent(queryModel)}`, { headers })
+      if (!response.ok) return
+      const data = await response.json()
+      const list = ['auto', ...(data.languages || [])]
+      setLanguagesByBackend((prev) => ({ ...prev, [backend]: list }))
+    } catch (error) {
+      backendLangsFetchedRef.current.delete(backend)
+      console.error(`Error fetching languages for ${backend}:`, error)
+    }
+  }, [])
 
   useEffect(() => {
     localStorage.setItem('widescreen', String(widescreen))
@@ -99,8 +143,9 @@ function MainPage() {
       localStorage.setItem('apiToken', tokenFromUrl)
     }
     fetchLanguages()
+    refreshModels()
     fetchVersion()
-  }, [fetchLanguages])
+  }, [fetchLanguages, refreshModels])
 
   const addPanel = () => {
     setPanels(prev => [...prev, 'panel-' + Date.now()])
@@ -189,7 +234,10 @@ function MainPage() {
             <SettingsMenu
               showTokenDialog={showTokenDialog}
               setShowTokenDialog={setShowTokenDialog}
-              onTokenSaved={fetchLanguages}
+              onTokenSaved={() => {
+                fetchLanguages()
+                refreshModels()
+              }}
             />
           </div>
         </div>
@@ -208,7 +256,12 @@ function MainPage() {
                 id={id}
                 isPrimary={index === 0}
                 languages={languages}
+                languagesByBackend={languagesByBackend}
+                ensureBackendLanguages={ensureBackendLanguages}
                 loadingLanguages={loadingLanguages}
+                models={models}
+                loadingModels={loadingModels}
+                onRefreshModels={refreshModels}
                 addToHistory={addToHistory}
                 onDelete={() => removePanel(id)}
                 canDelete={panels.length > 1}

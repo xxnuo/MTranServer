@@ -4,7 +4,7 @@ import { useTheme } from '@/contexts/ThemeContext'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Input } from '@/components/ui/input'
-import { Sun, Moon, Globe, Key, Check } from 'lucide-react'
+import { Sun, Moon, Globe, Key, Check, Settings } from 'lucide-react'
 import {
   Dialog,
   DialogContent,
@@ -309,6 +309,20 @@ export function SettingsMenu({ showTokenDialog, setShowTokenDialog, onTokenSaved
           </ToggleGroup>
         </PopoverContent>
       </Popover>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <a
+            href="/ui/settings"
+            className="inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring hover:bg-accent hover:text-accent-foreground h-8 w-8 sm:h-9 sm:w-9"
+            aria-label={t('serverSettings')}
+          >
+            <Settings className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          </a>
+        </TooltipTrigger>
+        <TooltipContent>
+          <p>{t('serverSettings')}</p>
+        </TooltipContent>
+      </Tooltip>
     </div>
   )
 }

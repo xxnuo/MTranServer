@@ -14,19 +14,30 @@ import {
   CommandList,
 } from '@/components/ui/command'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
-import { ArrowRightLeft, Copy, Volume2, X, Upload, ChevronDown, Mic, MicOff } from 'lucide-react'
+import { ArrowRightLeft, Copy, Volume2, X, Upload, ChevronDown, Mic, MicOff, Cpu, Check, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { getSortedLanguages } from '@/lib/languages'
+import {
+  buildSelectableModelOptions,
+  parseGlossaryText,
+  resolveEffectiveBackend,
+  type ModelInfo,
+} from '@/lib/models'
 
 interface TranslateRequest {
   from: string
   to: string
   text: string
   html: boolean
+  model?: string
+  glossary?: Record<string, string>
+  context?: string
 }
 
 interface TranslateResponse {
@@ -37,7 +48,15 @@ interface TranslationPanelProps {
   id: string
   isPrimary: boolean
   languages: string[]
+  languagesByBackend?: {
+    bergamot?: string[]
+    'hy-mt3'?: string[]
+  }
+  ensureBackendLanguages?: (backend: 'bergamot' | 'hy-mt3') => void
   loadingLanguages: boolean
+  models: ModelInfo[]
+  loadingModels: boolean
+  onRefreshModels: () => void
   addToHistory: (item: any) => void
   onDelete: () => void
   canDelete: boolean
@@ -47,7 +66,12 @@ export function TranslationPanel({
   id,
   isPrimary,
   languages,
+  languagesByBackend,
+  ensureBackendLanguages,
   loadingLanguages,
+  models,
+  loadingModels,
+  onRefreshModels,
   addToHistory,
   onDelete,
   canDelete
@@ -59,6 +83,11 @@ export function TranslationPanel({
 
   const [sourceLang, setSourceLang] = useState(() => localStorage.getItem(storageKey('sourceLang')) || 'auto')
   const [targetLang, setTargetLang] = useState(() => localStorage.getItem(storageKey('targetLang')) || 'zh-Hans')
+  const [model, setModel] = useState(() => localStorage.getItem(storageKey('model')) || '')
+  const [contextText, setContextText] = useState(() => localStorage.getItem(storageKey('context')) || '')
+  const [glossaryText, setGlossaryText] = useState(() => localStorage.getItem(storageKey('glossary')) || '')
+  const [showPromptOptions, setShowPromptOptions] = useState(false)
+  const [modelOpen, setModelOpen] = useState(false)
   const [sourceText, setSourceText] = useState('')
   const [translatedText, setTranslatedText] = useState('')
   const [loading, setLoading] = useState(false)
@@ -77,15 +106,35 @@ export function TranslationPanel({
       return []
     }
   })
-  const firstTranslateTipKey = `firstTranslateTipShown:v5:${sourceLang}:${targetLang}`
+  const firstTranslateTipKey = `firstTranslateTipShown:v5:${sourceLang}:${targetLang}:${model || 'default'}`
   const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const recognitionRef = useRef<any>(null)
 
   const translateTimeoutRef = useRef<number | null>(null)
 
+  const modelOptions = useMemo(() => buildSelectableModelOptions(models, t), [models, t])
+  const effectiveBackend = useMemo(() => resolveEffectiveBackend(model, models), [model, models])
+  const selectedModelOption = useMemo(
+    () => modelOptions.find(opt => opt.id === model) ?? modelOptions[0],
+    [modelOptions, model]
+  )
+
+  useEffect(() => {
+    if (model && ensureBackendLanguages) {
+      ensureBackendLanguages(effectiveBackend)
+    }
+  }, [model, effectiveBackend, ensureBackendLanguages])
+
+  const activeLanguages = useMemo(() => {
+    if (model && languagesByBackend?.[effectiveBackend]?.length) {
+      return languagesByBackend[effectiveBackend]!
+    }
+    return languages
+  }, [model, effectiveBackend, languagesByBackend, languages])
+
   const sortedLanguages = useMemo(() => {
-    return getSortedLanguages(languages, i18n.language)
-  }, [languages, i18n.language])
+    return getSortedLanguages(activeLanguages, i18n.language)
+  }, [activeLanguages, i18n.language])
 
   const commonLanguageCodes = useMemo(() => {
     const candidates = ['en', 'zh-Hans', 'ja']
@@ -114,6 +163,18 @@ export function TranslationPanel({
   }, [autoTranslate, id])
 
   useEffect(() => {
+    localStorage.setItem(storageKey('model'), model)
+  }, [model, id])
+
+  useEffect(() => {
+    localStorage.setItem(storageKey('context'), contextText)
+  }, [contextText, id])
+
+  useEffect(() => {
+    localStorage.setItem(storageKey('glossary'), glossaryText)
+  }, [glossaryText, id])
+
+  useEffect(() => {
     if (!isPrimary) return
 
     const handleLoadHistory = (event: Event) => {
@@ -122,6 +183,9 @@ export function TranslationPanel({
       if (item) {
         setSourceLang(item.from)
         setTargetLang(item.to)
+        if (typeof item.model === 'string') {
+          setModel(item.model)
+        }
         setSourceText(item.sourceText)
         setTranslatedText(item.translatedText)
       }
@@ -133,7 +197,7 @@ export function TranslationPanel({
     }
   }, [isPrimary])
 
-  const handleTranslate = useCallback(async (text?: string, showToast = true) => {
+  const handleTranslate = useCallback(async (text?: string, showToast = true, overrideModel?: string) => {
     const textToTranslate = text ?? sourceText
     if (!textToTranslate.trim()) {
       if (showToast) {
@@ -147,6 +211,11 @@ export function TranslationPanel({
       toast(t('firstTranslationTip'), { position: 'bottom-right' })
     }
 
+    const activeModel = overrideModel !== undefined ? overrideModel : model
+    const activeBackend = resolveEffectiveBackend(activeModel, models)
+    const parsedGlossary = activeBackend === 'hy-mt3' ? parseGlossaryText(glossaryText) : undefined
+    const trimmedContext = activeBackend === 'hy-mt3' ? contextText.trim() : ''
+
     setLoading(true)
     setTranslatedText('')
 
@@ -155,7 +224,10 @@ export function TranslationPanel({
         from: sourceLang,
         to: targetLang,
         text: textToTranslate,
-        html: false
+        html: false,
+        ...(activeModel ? { model: activeModel } : {}),
+        ...(parsedGlossary ? { glossary: parsedGlossary } : {}),
+        ...(trimmedContext ? { context: trimmedContext } : {}),
       }
 
       const headers: HeadersInit = {
@@ -177,8 +249,8 @@ export function TranslationPanel({
         if (response.status === 401) {
           throw new Error(t('apiTokenPlaceholder'))
         }
-        const error = await response.json()
-        throw new Error(error.error || t('translationFailed'))
+        const error = await response.json().catch(() => ({}))
+        throw new Error(error.message || error.error || t('translationFailed'))
       }
 
       const data: TranslateResponse = await response.json()
@@ -187,9 +259,12 @@ export function TranslationPanel({
       addToHistory({
         from: sourceLang,
         to: targetLang,
+        ...(activeModel ? { model: activeModel } : {}),
         sourceText: textToTranslate,
         translatedText: data.result
       })
+
+      onRefreshModels()
 
       if (showToast) {
         toast.success(t('translationCompleted'))
@@ -205,7 +280,7 @@ export function TranslationPanel({
         sourceTextareaRef.current?.focus()
       }, 0)
     }
-  }, [sourceLang, targetLang, sourceText, t, addToHistory])
+  }, [sourceLang, targetLang, sourceText, model, models, glossaryText, contextText, firstTranslateTipKey, t, addToHistory, onRefreshModels])
 
   const scheduleAutoTranslate = useCallback((text: string) => {
     if (autoTranslate && text.trim()) {
@@ -307,6 +382,14 @@ export function TranslationPanel({
     setTargetLang(code)
     saveRecentLanguage(code)
     setTargetOpen(false)
+  }
+
+  const handleModelChange = (nextModel: string) => {
+    setModel(nextModel)
+    setModelOpen(false)
+    if (autoTranslate && sourceText.trim()) {
+      handleTranslate(sourceText, false, nextModel)
+    }
   }
 
   const handleCopy = async (text: string) => {
@@ -533,7 +616,114 @@ export function TranslationPanel({
             </Popover>
           </div>
 
-          <div className="flex items-center gap-2 justify-end flex-shrink-0 ml-auto sm:ml-0">
+          <div className="flex items-center gap-2 justify-end flex-wrap flex-shrink-0 ml-auto sm:ml-0">
+            <Popover
+              open={modelOpen}
+              onOpenChange={(open) => {
+                setModelOpen(open)
+                if (open) onRefreshModels()
+              }}
+            >
+              <PopoverTrigger asChild>
+                <Button
+                  variant="outline"
+                  className="h-9 max-w-[180px] sm:max-w-[210px] justify-between gap-1.5"
+                  aria-label={t('translationModel')}
+                  data-testid={`model-selector-${id}`}
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <Cpu className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                        selectedModelOption?.loaded ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                      }`}
+                    />
+                    <span className="truncate text-xs sm:text-sm">
+                      {selectedModelOption?.shortLabel || t('modelAutoDefault')}
+                    </span>
+                  </span>
+                  <ChevronDown className="h-3.5 w-3.5 opacity-50 shrink-0" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-80 p-2" align="end">
+                <div className="flex items-center justify-between px-1 pb-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {t('translationModel')}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-6 w-6"
+                    onClick={onRefreshModels}
+                    disabled={loadingModels}
+                    aria-label={t('refreshModels')}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingModels ? 'animate-spin' : ''}`} />
+                  </Button>
+                </div>
+                <Command>
+                  <CommandInput placeholder={t('modelSearchPlaceholder')} autoFocus />
+                  <CommandList>
+                    <CommandEmpty>{t('noResults')}</CommandEmpty>
+                    <CommandGroup>
+                      {modelOptions.map((opt) => (
+                        <CommandItem
+                          key={opt.id || '__default__'}
+                          value={`${opt.label} ${opt.id} ${opt.description}`}
+                          onSelect={() => handleModelChange(opt.id)}
+                          className="flex items-start justify-between gap-2 py-2"
+                        >
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <Check
+                              className={`h-4 w-4 mt-0.5 shrink-0 ${
+                                model === opt.id ? 'opacity-100' : 'opacity-0'
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-medium truncate">{opt.label}</div>
+                              <div className="text-xs text-muted-foreground line-clamp-1">
+                                {opt.description}
+                              </div>
+                            </div>
+                          </div>
+                          <Badge
+                            variant={opt.loaded ? 'secondary' : 'outline'}
+                            className="text-[10px] px-1.5 py-0 h-5 shrink-0"
+                          >
+                            {opt.loaded
+                              ? t('modelStatusLoaded')
+                              : opt.local
+                                ? t('modelStatusLocal')
+                                : t('modelStatusRemote')}
+                          </Badge>
+                        </CommandItem>
+                      ))}
+                    </CommandGroup>
+                  </CommandList>
+                </Command>
+              </PopoverContent>
+            </Popover>
+
+            {effectiveBackend === 'hy-mt3' && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant={showPromptOptions || Boolean(contextText.trim() || glossaryText.trim()) ? 'secondary' : 'outline'}
+                    size="icon"
+                    className="h-9 w-9 shrink-0"
+                    onClick={() => setShowPromptOptions(prev => !prev)}
+                    aria-label={t('promptOptions')}
+                    aria-expanded={showPromptOptions}
+                  >
+                    <SlidersHorizontal className="h-4 w-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  <p>{t('promptOptions')}</p>
+                </TooltipContent>
+              </Tooltip>
+            )}
+
             <Switch
               id={`auto-translate-${id}`}
               checked={autoTranslate}
@@ -562,6 +752,36 @@ export function TranslationPanel({
             )}
           </div>
         </div>
+
+        {effectiveBackend === 'hy-mt3' && showPromptOptions && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded-lg border bg-muted/30 p-3">
+            <div className="space-y-1.5">
+              <Label htmlFor={`context-${id}`} className="text-xs text-muted-foreground">
+                {t('contextLabel')}
+              </Label>
+              <Input
+                id={`context-${id}`}
+                placeholder={t('contextPlaceholder')}
+                value={contextText}
+                onChange={(e) => setContextText(e.target.value)}
+                className="bg-background text-sm"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={`glossary-${id}`} className="text-xs text-muted-foreground">
+                {t('glossaryLabel')}
+              </Label>
+              <Textarea
+                id={`glossary-${id}`}
+                placeholder={t('glossaryPlaceholder')}
+                value={glossaryText}
+                onChange={(e) => setGlossaryText(e.target.value)}
+                rows={2}
+                className="min-h-[60px] resize-y bg-background text-sm"
+              />
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4 flex-1">
           <div className="relative group h-full flex flex-col">

@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Badge } from '@/components/ui/badge'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
 import { toast } from 'sonner'
@@ -37,9 +38,19 @@ type FormState = {
     maxSentenceLength: string
     checkUpdate: boolean
     cacheSize: string
+    fast: boolean
+    hyMt3: string
+    hyMt3Device: string
+    hyMt3MemLimit: string
     modelDir: string
     configDir: string
   }
+}
+
+function normalizeHyMt3SelectValue(value: string | false | undefined): string {
+  if (!value) return 'false'
+  if (value === '30b') return '30b-a3b'
+  return value
 }
 
 function toForm(config: DesktopConfig): FormState {
@@ -60,6 +71,10 @@ function toForm(config: DesktopConfig): FormState {
       maxSentenceLength: String(config.server.maxSentenceLength),
       checkUpdate: config.server.checkUpdate,
       cacheSize: String(config.server.cacheSize),
+      fast: Boolean(config.server.fast),
+      hyMt3: normalizeHyMt3SelectValue(config.server.hyMt3),
+      hyMt3Device: config.server.hyMt3Device || 'auto',
+      hyMt3MemLimit: String(config.server.hyMt3MemLimit ?? 0),
       modelDir: config.server.modelDir,
       configDir: config.server.configDir
     }
@@ -82,6 +97,7 @@ export function DesktopSettingsPage() {
   const [form, setForm] = useState<FormState | null>(null)
   const [status, setStatus] = useState('')
   const [version, setVersion] = useState('')
+  const [engines, setEngines] = useState<Array<Record<string, unknown>>>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
 
@@ -93,6 +109,7 @@ export function DesktopSettingsPage() {
         setForm(toForm(response.config))
         setStatus(response.status)
         setVersion(response.version)
+        setEngines(Array.isArray(response.engines) ? response.engines : [])
       })
       .catch(() => {
         toast.error(t('loadingConfigFailed'))
@@ -126,6 +143,10 @@ export function DesktopSettingsPage() {
         maxSentenceLength: toNumber(form.server.maxSentenceLength, config.server.maxSentenceLength),
         checkUpdate: form.server.checkUpdate,
         cacheSize: toNumber(form.server.cacheSize, config.server.cacheSize),
+        fast: form.server.fast,
+        hyMt3: form.server.hyMt3 === 'false' ? false : form.server.hyMt3,
+        hyMt3Device: form.server.hyMt3Device,
+        hyMt3MemLimit: toNumber(form.server.hyMt3MemLimit, config.server.hyMt3MemLimit ?? 0),
         modelDir: form.server.modelDir,
         configDir: form.server.configDir
       }
@@ -137,6 +158,7 @@ export function DesktopSettingsPage() {
         setForm(toForm(response.config))
         setStatus(response.status)
         setVersion(response.version)
+        setEngines(Array.isArray(response.engines) ? response.engines : [])
         toast.success(t('settingsApplied'))
       }
     } catch {
@@ -272,6 +294,91 @@ export function DesktopSettingsPage() {
                 </div>
                 <Switch checked={form.server.checkUpdate} onCheckedChange={(checked) => setForm({ ...form, server: { ...form.server, checkUpdate: checked } })} />
               </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="gap-4 py-4">
+          <CardHeader className="px-4 pb-3">
+            <CardTitle>{t('modelSettings')}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3 px-4">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-2">
+                <label className="text-sm font-medium">{t('defaultBackendModel')}</label>
+                <Select
+                  value={form.server.hyMt3}
+                  onValueChange={(value) => setForm({ ...form, server: { ...form.server, hyMt3: value } })}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="false">{t('defaultModelAutoMt')}</SelectItem>
+                    <SelectItem value="1.8b">Hy-MT3 1.8B</SelectItem>
+                    <SelectItem value="7b">Hy-MT3 7B</SelectItem>
+                    <SelectItem value="30b-a3b">Hy-MT3 30B-A3B</SelectItem>
+                    {!['false', '1.8b', '7b', '30b-a3b', '30b-q4'].includes(form.server.hyMt3) && (
+                      <SelectItem value={form.server.hyMt3}>{form.server.hyMt3}</SelectItem>
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">{t('hyMt3Device')}</label>
+                <Select
+                  value={form.server.hyMt3Device}
+                  onValueChange={(value) => setForm({ ...form, server: { ...form.server, hyMt3Device: value } })}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">auto</SelectItem>
+                    <SelectItem value="cpu">cpu</SelectItem>
+                    <SelectItem value="gpu">gpu</SelectItem>
+                    <SelectItem value="cuda">cuda</SelectItem>
+                    <SelectItem value="metal">metal</SelectItem>
+                    <SelectItem value="webgpu">webgpu</SelectItem>
+                    <SelectItem value="dml">dml</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium">{t('hyMt3MemLimit')}</label>
+                <Input
+                  value={form.server.hyMt3MemLimit}
+                  onChange={(e) => setForm({ ...form, server: { ...form.server, hyMt3MemLimit: e.target.value } })}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
+                <div>
+                  <div className="text-sm font-medium">{t('fastMode')}</div>
+                  <div className="text-xs text-muted-foreground">{t('fastModeDesc')}</div>
+                </div>
+                <Switch
+                  checked={form.server.fast}
+                  onCheckedChange={(checked) => setForm({ ...form, server: { ...form.server, fast: checked } })}
+                />
+              </div>
+            </div>
+            <Separator />
+            <div className="space-y-2">
+              <div className="text-sm font-medium">{t('loadedEngines')}</div>
+              {engines.length === 0 ? (
+                <div className="text-xs text-muted-foreground">{t('noLoadedEngines')}</div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {engines.map((engine, index) => (
+                    <Badge key={index} variant="secondary" className="text-xs">
+                      {engine.engine === 'hy-mt3'
+                        ? `Hy-MT3 ${String(engine.variant ?? '')}`
+                        : `${String(engine.from ?? '')} -> ${String(engine.to ?? '')}`}{' '}
+                      ({String(engine.runtime ?? engine.provider ?? 'cpu')})
+                    </Badge>
+                  ))}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>
