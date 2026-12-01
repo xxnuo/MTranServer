@@ -169,16 +169,18 @@ mtranserver --offline
 | `--languages [过滤]` | 列出可下载的方向 |
 | `--worker-idle-timeout <秒>` | 空闲后释放引擎，默认 60 |
 | `--cache-size <条数>` | 缓存最近译文，默认 1000，`0` 为关闭 |
-| `--fast` / `--no-fast` | 启用快速模式，默认关闭；可能增加误译 |
+| `--hy-mt3 [变体]` | 将默认后端设为 Hy-MT（如 `1.8b`、`30b-a3b`） |
 | `--api-token <令牌>` | API 访问令牌 |
 
 环境变量和其余参数见 [API.md](API.md)，或运行 `mtranserver --help`。
 
 ## 性能
 
+传统机器翻译（Firefox NMT，`firefox-nmt`）默认启用基于 Lexical Shortlist 与原生 SSRU 的加速档位（如遇无 lex 文件的语向自动回退标准 K9）。如需后续恢复非 Fast 模式，详见[恢复说明](docs/restore-non-fast-nmt.md)。
+
 AMD Ryzen 9 9950X（4 CPU 配额、3 GiB 内存、纯 CPU、关闭缓存），HTTP 三轮轮换中位数，详见[CPU 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md)与[双模式优化报告](docs/benchmarks/performance-optimization-2026-11-23.md)。毫秒越低越好，次/秒越高越好。
 
-| 方向 | 输入 | 并发 | 默认 | Fast |
+| 方向 | 输入 | 并发 | 标准 K9（历史参考） | 默认（Fast / SSRU） |
 | --- | --- | --- | --- | --- |
 | 英 → 中 | 短句 | 1 | 1.6 ms | **1.4 ms** |
 | 英 → 中 | 段落 | 1 | 4.5 ms | **3.8 ms** |
@@ -189,12 +191,10 @@ AMD Ryzen 9 9950X（4 CPU 配额、3 GiB 内存、纯 CPU、关闭缓存），HT
 | 英 → 中 | 短句 | 8 | 1212 次/秒 | **1974 次/秒** |
 | 中 → 英 | 短句 | 8 | 1125 次/秒 | **2134 次/秒** |
 
-同时加载英中、中英模型后，热态内存约为：普通 442 MiB（热启动就绪 0.98 s）、Fast 506 MiB（就绪 0.78 s）。
+同时加载英中、中英模型后，热态内存约为 506 MiB（就绪 0.78 s）。长文支持句子并发与连续批调度；详见[2026-11-23 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md)与[性能优化报告](docs/benchmarks/performance-optimization-2026-11-23.md)。[译文对比](tests/fixtures/translation-quality-regressions.json)。
 
-长文支持句子并发与连续批调度；详见[2026-11-23 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md)与[性能优化报告](docs/benchmarks/performance-optimization-2026-11-23.md)。`--fast` 开启 Fast，默认关闭；可能增加误译。[译文对比](tests/fixtures/translation-quality-regressions.json)。
-
-- 桌面场景：推荐普通模式，优先保证翻译准确性；支持 GPU 加速，独显在适合的负载下可能比 CPU 快数倍。
-- 服务器场景：推荐 Fast 模式，侧重稳定吞吐与速度，可利用多种 CPU 指令集加速。
+- 机器翻译（`firefox-nmt`）：极低资源占用、毫秒级吞吐；支持 `MT_CPU_ONLY=false` 时按语向自动探测加速后端。
+- 大模型翻译（`hy-mt-1.8b`、`hy-mt-30b-a3b`）：支持 102 语种互译、上下文背景、术语干预以及 OpenAI / Anthropic 兼容接口。
 
 ## 同类项目
 

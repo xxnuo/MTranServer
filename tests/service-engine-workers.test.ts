@@ -41,7 +41,7 @@ test.each(['loaded', 'pending', 'pending-prepare', 'pending-failure', 'snapshot'
     mock.module('./src/services/detector.ts', () => ({ detectLanguage: async () => 'en', detectMultipleLanguages: async () => [] }));
     mock.module('./src/utils/cache.ts', () => ({ readCache: () => null, writeCache: () => {} }));
     const { translateWithPivot, cleanupAllEngines } = await import('./src/services/engine.ts');
-    setConfig({modelDir:root, workersPerLanguage:0, fast:true, workerIdleTimeout:3600, cacheSize:0});
+    setConfig({modelDir:root, workersPerLanguage:0, workerIdleTimeout:3600, cacheSize:0});
     const translate = () => translateWithPivot('en', 'de', 'text');
     try {
       if (scenario.startsWith('pending')) {

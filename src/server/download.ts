@@ -9,11 +9,15 @@ export type DownloadModelFn = (to: string, from: string) => Promise<unknown>;
 export function parseHyMt3DownloadSpec(arg: string, defaultSpec: string | false = false): string | null {
   const trimmed = arg.trim();
   const lower = trimmed.toLowerCase();
-  if (lower === 'hy-mt3') {
+  if (lower === 'hy-mt3' || lower === 'hy-mt') {
     return typeof defaultSpec === 'string' && defaultSpec ? defaultSpec : '1.8b';
   }
   if (lower.startsWith('hy-mt3-')) {
     const suffix = trimmed.slice('hy-mt3-'.length).trim();
+    return suffix || '1.8b';
+  }
+  if (lower.startsWith('hy-mt-')) {
+    const suffix = trimmed.slice('hy-mt-'.length).trim();
     return suffix || '1.8b';
   }
   return null;

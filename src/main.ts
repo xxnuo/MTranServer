@@ -24,9 +24,7 @@ Options:
   --max-sentence-length <length>  Text splitting limit (default: 512)
   --cache-size <count>      Cached translation results (default: 1000; 0 disables caching)
   --fullwidth-zh-punctuation  Fullwidth punctuation for Chinese output (default: true)
-  --fast / --no-fast       Faster translation, but may reduce accuracy; falls back without lex (default: false)
-  --lexical-shortlist / --no-lexical-shortlist  Compatibility aliases for --fast / --no-fast
-  --hy-mt3 [variant|path]  Enable Hy-MT3 LLM engine (default: false; bare flag uses 1.8b)
+  --hy-mt3 [variant|path]  Default to Hy-MT3 LLM engine (default: false; bare flag uses 1.8b)
   --no-hy-mt3              Disable Hy-MT3 LLM engine
   --hy-mt3-mem-limit <mb>  Memory limit in MB for Hy-MT3 mmap experts (default: 0, unlimited)
   --hy-mt3-device <mode>   Hy-MT3 device: auto, cpu, gpu, cuda, metal, webgpu, dml (default: auto)
@@ -47,7 +45,7 @@ Environment Variables:
   MT_LOG_DIR, MT_ENABLE_UI, MT_OFFLINE, MT_WORKER_IDLE_TIMEOUT,
   MT_WORKERS_PER_LANGUAGE, MT_MAX_SENTENCE_LENGTH, MT_CACHE_SIZE, MT_API_TOKEN,
   MT_LOG_TO_FILE, MT_LOG_CONSOLE, MT_LOG_REQUESTS, MT_CHECK_UPDATE,
-  MT_FULLWIDTH_ZH_PUNCTUATION, MT_FAST, MT_LEXICAL_SHORTLIST (alias of MT_FAST),
+  MT_FULLWIDTH_ZH_PUNCTUATION,
   MT_HY_MT3, MT_HY_MT3_MEM_LIMIT, MT_HY_MT3_DEVICE, MT_HY_MT3_URL,
   MT_NATIVE_SSRU (CPU default: enabled; set 0 to disable)
 `);

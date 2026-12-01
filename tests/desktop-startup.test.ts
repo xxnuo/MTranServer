@@ -66,7 +66,7 @@ test.each(['records-exit', 'records-restart', 'prepare-exit', 'prepare-restart',
     const {getDefaultDesktopConfig} = await import('./desktop/config.js');
     const {startServerWithConfig,stopServerInstance,getServerStatus} = await import('./desktop/server.js');
     const {getEngineRuntimes,translateWithPivot} = await import('./src/services/engine.ts');
-    const config = {...getDefaultDesktopConfig().server, host:'127.0.0.1',port:0,modelDir:root,configDir:root,logDir:root,checkUpdate:false,logConsole:false,logToFile:false,fast:true};
+    const config = {...getDefaultDesktopConfig().server, host:'127.0.0.1',port:0,modelDir:root,configDir:root,logDir:root,checkUpdate:false,logConsole:false,logToFile:false};
     let closed = false;
     const starting = startServerWithConfig(config).then(()=>null,error=>error);
     let restarting;
@@ -74,12 +74,11 @@ test.each(['records-exit', 'records-restart', 'prepare-exit', 'prepare-restart',
       await entered;
       assert.equal(getServerStatus(),'starting');
       const closing = Promise.all([stopServerInstance(),stopServerInstance()]).then(()=>{closed=true;});
-      if (scenario.endsWith('-restart')) restarting = startServerWithConfig({...config,fast:false});
+      if (scenario.endsWith('-restart')) restarting = startServerWithConfig({...config,workersPerLanguage:2});
       assert.equal(signals[0].aborted,true,'stop immediately cancels the pending start');
       for (let i=0;i<5;i++) await new Promise(resolve=>setImmediate(resolve));
       assert.equal(closed,false,'stop waits for initialization and cleanup');
       assert.equal(starts,1,'restart waits for the old startup to settle');
-      assert.equal(process.env.MT_FAST,'true','queued config cannot change an active startup');
       release();
       assert.match(String(await starting),/interrupted by shutdown/);
       await closing;
@@ -89,7 +88,7 @@ test.each(['records-exit', 'records-restart', 'prepare-exit', 'prepare-restart',
         assert.equal(server.listening,true);
         assert.equal(getServerStatus(),'running');
         assert.equal(live, scenario.startsWith('records-') ? 0 : 1);
-        assert.equal(await translateWithPivot('en','de','hello'),'standard');
+        assert.equal(await translateWithPivot('en','de','hello'),'fast');
         assert.equal(live, 1);
         const response = await fetch('http://127.0.0.1:'+server.address().port+'/health');
         assert.deepEqual(await response.json(),{status:'ok'});

@@ -30,11 +30,7 @@ const booleanFlags = new Set([
   '--fullwidth-zh-punctuation',
   '--no-fullwidth-zh-punctuation',
   '--check-update',
-  '--no-check-update',
-  '--fast',
-  '--no-fast',
-  '--lexical-shortlist',
-  '--no-lexical-shortlist'
+  '--no-check-update'
 ]);
 
 function stripServerArgs() {
@@ -82,7 +78,6 @@ function applyConfigToEnv(config) {
   process.env.MT_FULLWIDTH_ZH_PUNCTUATION = String(config.fullwidthZhPunctuation ?? true);
   process.env.MT_CHECK_UPDATE = String(config.checkUpdate);
   process.env.MT_CACHE_SIZE = String(config.cacheSize);
-  process.env.MT_FAST = String(config.fast ?? config.lexicalShortlist ?? false);
   process.env.MT_MODEL_DIR = config.modelDir;
   process.env.MT_CONFIG_DIR = config.configDir;
 }
@@ -110,12 +105,6 @@ export function startServerWithConfig(config) {
   }).finally(() => startupControllers.delete(controller));
   lifecycle = starting.catch(() => {});
   return starting;
-}
-
-export async function updateServerFastMode(fast) {
-  const serverModule = await loadServerModule();
-  serverModule.setConfig({ fast });
-  process.env.MT_FAST = String(fast);
 }
 
 async function stopCurrentServer() {

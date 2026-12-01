@@ -44,7 +44,6 @@ export function getDefaultDesktopConfig() {
       fullwidthZhPunctuation: true,
       checkUpdate: true,
       cacheSize: 1000,
-      fast: false,
       modelDir: getDefaultModelDir(),
       configDir: serverConfigDir
     }
@@ -100,7 +99,6 @@ function normalizeConfig(input, { strict = false } = {}) {
         : defaults.server.fullwidthZhPunctuation,
       checkUpdate: typeof server.checkUpdate === 'boolean' ? server.checkUpdate : defaults.server.checkUpdate,
       cacheSize: normalizeNumber(server.cacheSize, defaults.server.cacheSize, { min: 0 }),
-      fast: typeof server.fast === 'boolean' ? server.fast : server.lexicalShortlist === true,
       modelDir: normalizeString(server.modelDir, defaults.server.modelDir),
       configDir: normalizeString(server.configDir, defaults.server.configDir)
     }

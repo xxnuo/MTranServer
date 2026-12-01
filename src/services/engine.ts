@@ -21,7 +21,6 @@ import { VALID_PAIR_RE } from '../converter/fs-utils.js';
 
 interface EngineInfo {
   engine: TranslationEngine;
-  lexicalShortlist: boolean;
   workersPerLanguage: number;
   lastUsed: Date;
   fromLang: string;
@@ -37,7 +36,7 @@ interface EngineInfo {
 const engines = new Map<string, EngineInfo>();
 const inFlightTranslations = new WeakMap<object, Map<string, Promise<string>>>();
 const hyMt3InFlightTranslations = new Map<string, Promise<string>>();
-const loadingPromises = new Map<string, { lexicalShortlist: boolean; workersPerLanguage: number; promise: Promise<EngineInfo> }>();
+const loadingPromises = new Map<string, { workersPerLanguage: number; promise: Promise<EngineInfo> }>();
 const manifestIdentityCache = new Map<string, { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; identity: unknown }>();
 const manifestExistsCache = new Map<string, { exists: boolean; checkedAt: number }>();
 const tuningStringCache = new WeakMap<object, string>();
@@ -263,8 +262,7 @@ async function getOrCreateSingleEngine(
     if (!loading) {
       const fastConfig = getConfig();
       const existingFast = engines.get(key);
-      if (existingFast && existingFast.lexicalShortlist === (fastConfig.lexicalShortlist === true)
-        && existingFast.workersPerLanguage === fastConfig.workersPerLanguage) {
+      if (existingFast && existingFast.workersPerLanguage === fastConfig.workersPerLanguage) {
         const now = Date.now();
         let valid = existingFast.manifestModelDir === fastConfig.modelDir
           && now - existingFast.manifestCheckedAt < MANIFEST_CHECK_INTERVAL_MS;
@@ -285,19 +283,16 @@ async function getOrCreateSingleEngine(
         }
       }
       const request = {
-        lexicalShortlist: fastConfig.lexicalShortlist === true,
         workersPerLanguage: fastConfig.workersPerLanguage,
         promise: Promise.resolve().then(async (): Promise<EngineInfo> => {
           const config = getConfig();
-          request.lexicalShortlist = config.lexicalShortlist === true;
           request.workersPerLanguage = config.workersPerLanguage;
           const existing = engines.get(key);
           const manifestPath = path.join(config.modelDir, `${fromLang}_${toLang}`, 'manifest.json');
           if (existing) {
             resetIdleTimer(existing);
             const identity = await readFile(manifestPath, 'utf8').then(s => JSON.parse(s).identity).catch(() => null);
-            if (identity === existing.engine.identity && existing.lexicalShortlist === request.lexicalShortlist
-              && existing.workersPerLanguage === request.workersPerLanguage) {
+            if (identity === existing.engine.identity && existing.workersPerLanguage === request.workersPerLanguage) {
               existing.lastUsed = new Date();
               existing.manifestModelDir = config.modelDir;
               existing.manifestPath = manifestPath;
@@ -312,8 +307,8 @@ async function getOrCreateSingleEngine(
 
           logger.info(`Creating new engine for ${fromLang} -> ${toLang}`);
           const model = localOnly
-            ? await models.prepareModel(toLang, fromLang, undefined, request.lexicalShortlist, true)
-            : await models.prepareModel(toLang, fromLang, undefined, request.lexicalShortlist);
+            ? await models.prepareModel(toLang, fromLang, undefined, true, true)
+            : await models.prepareModel(toLang, fromLang, undefined, true);
           signal?.throwIfAborted();
           const engine = new coreEngine.TranslationEngine({ sourceLang: fromLang, targetLang: toLang });
           try {
@@ -327,8 +322,6 @@ async function getOrCreateSingleEngine(
           }
           const info: EngineInfo = {
             engine,
-            // Keep the requested mode even when a model without lex falls back to K9.
-            lexicalShortlist: request.lexicalShortlist,
             workersPerLanguage: request.workersPerLanguage,
             lastUsed: new Date(),
             fromLang,
@@ -350,11 +343,9 @@ async function getOrCreateSingleEngine(
     try {
       const info = await loading.promise;
       signal?.throwIfAborted();
-      if (info.lexicalShortlist === (getConfig().lexicalShortlist === true)
-        && info.workersPerLanguage === getConfig().workersPerLanguage) return info.engine;
+      if (info.workersPerLanguage === getConfig().workersPerLanguage) return info.engine;
     } catch (error) {
-      if (loading.lexicalShortlist === (getConfig().lexicalShortlist === true)
-        && loading.workersPerLanguage === getConfig().workersPerLanguage) throw error;
+      if (loading.workersPerLanguage === getConfig().workersPerLanguage) throw error;
     }
     // Configuration changed while waiting; prepare again before serving a translation.
   }
@@ -430,7 +421,7 @@ export function warmupEngines(): Promise<void> {
     }
     while (true) {
       controller.signal.throwIfAborted();
-      const { modelDir, lexicalShortlist, workersPerLanguage } = getConfig();
+      const { modelDir, workersPerLanguage } = getConfig();
       const entries = (await readdir(modelDir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       for (const entry of entries) {
         controller.signal.throwIfAborted();
@@ -448,8 +439,7 @@ export function warmupEngines(): Promise<void> {
       }
       controller.signal.throwIfAborted();
       const current = getConfig();
-      if (modelDir === current.modelDir && lexicalShortlist === current.lexicalShortlist
-        && workersPerLanguage === current.workersPerLanguage) return;
+      if (modelDir === current.modelDir && workersPerLanguage === current.workersPerLanguage) return;
     }
   }).finally(() => {
     warmupPromise = undefined;
@@ -937,215 +927,18 @@ export interface AvailableModelCard {
   object: 'model';
   created: number;
   owned_by: string;
-  type: 'llm' | 'mt';
-  backend: 'hy-mt3' | 'bergamot';
-  local: boolean;
-  loaded: boolean;
-  default: boolean;
-  variant?: string;
-  arch?: string;
-  from?: string;
-  to?: string;
 }
 
-const BUILTIN_HY_VARIANTS: Array<{ id: string; variant: string; dir: string }> = [
-  { id: 'hy-mt3-1.8b', variant: '1.8b', dir: 'hy-mt3-1.8b' },
-  { id: 'hy-mt3-7b', variant: '7b', dir: 'hy-mt3-7b' },
-  { id: 'hy-mt3-30b-a3b', variant: '30b-a3b', dir: 'hy-mt3-30b-a3b' },
+const OPENAI_MODEL_CREATED = 1735689600;
+
+export const AVAILABLE_OPENAI_MODELS: ReadonlyArray<AvailableModelCard> = [
+  { id: 'firefox-nmt', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mozilla' },
+  { id: 'hy-mt-1.8b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
+  { id: 'hy-mt-30b-a3b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
 ];
 
-export async function listAvailableModels(
-  options: { includeRemotePairs?: boolean } = {}
-): Promise<AvailableModelCard[]> {
-  const config = getConfig();
-  const created = Math.floor(Date.now() / 1000);
-  const loadedHyInfos = getSharedHyMt3RuntimeInfos();
-  const loadedHyVariants = new Set(loadedHyInfos.map(r => r.variant.toLowerCase()));
-  const loadedHyDirs = new Set(loadedHyInfos.map(r => path.basename(path.dirname(r.modelPath)).toLowerCase()));
-
-  const localHyDirs = new Map<string, { arch?: string; variant?: string }>();
-  const localBergamotPairs = new Set<string>();
-
-  const entries = await readdir(config.modelDir, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const manifestPath = path.join(config.modelDir, entry.name, 'manifest.json');
-    try {
-      const raw = await readFile(manifestPath, 'utf8');
-      const parsed = JSON.parse(raw) as {
-        schema?: unknown;
-        variant?: unknown;
-        arch?: unknown;
-        config?: { arch?: unknown; modelType?: unknown };
-      };
-      if (parsed?.schema === 1 && typeof parsed?.config?.modelType === 'string') {
-        const arch = typeof parsed.arch === 'string'
-          ? parsed.arch
-          : (typeof parsed.config?.arch === 'string' ? parsed.config.arch : undefined);
-        const variant = typeof parsed.variant === 'string' ? parsed.variant : undefined;
-        localHyDirs.set(entry.name, { arch, variant });
-        continue;
-      }
-      if (VALID_PAIR_RE.test(entry.name)) {
-        localBergamotPairs.add(entry.name);
-      }
-    } catch {
-      continue;
-    }
-  }
-
-  const defaultHyVariant = typeof config.hyMt3 === 'string'
-    ? (config.hyMt3.toLowerCase().startsWith('hy-mt3-')
-        ? config.hyMt3.slice('hy-mt3-'.length)
-        : (config.hyMt3.toLowerCase() === 'hy-mt3' ? '1.8b' : config.hyMt3))
-    : '1.8b';
-  const defaultHyIsCustom = Boolean(
-    typeof config.hyMt3 === 'string' && (config.hyMt3.includes('/') || config.hyMt3.includes('\\'))
-  );
-  const defaultHyDirName = defaultHyIsCustom && typeof config.hyMt3 === 'string'
-    ? path.basename(config.hyMt3)
-    : `hy-mt3-${defaultHyVariant === '30b' ? '30b-a3b' : defaultHyVariant}`;
-
-  const seen = new Set<string>();
-  const cards: AvailableModelCard[] = [];
-  const push = (card: AvailableModelCard) => {
-    if (!card.id || seen.has(card.id)) return;
-    seen.add(card.id);
-    cards.push(card);
-  };
-
-  const hasLoadedBergamot = engines.size > 0;
-  const hasAnyLocalBergamot = localBergamotPairs.size > 0;
-
-  push({
-    id: 'mtran',
-    object: 'model',
-    created,
-    owned_by: 'mtranserver',
-    type: 'mt',
-    backend: 'bergamot',
-    local: hasAnyLocalBergamot,
-    loaded: hasLoadedBergamot,
-    default: !config.hyMt3,
-  });
-
-  push({
-    id: 'bergamot',
-    object: 'model',
-    created,
-    owned_by: 'mozilla',
-    type: 'mt',
-    backend: 'bergamot',
-    local: hasAnyLocalBergamot,
-    loaded: hasLoadedBergamot,
-    default: false,
-  });
-
-  const defaultHyLoaded = loadedHyInfos.length > 0 && (
-    loadedHyVariants.has(defaultHyVariant.toLowerCase()) ||
-    loadedHyDirs.has(defaultHyDirName.toLowerCase()) ||
-    (defaultHyVariant === '30b' && loadedHyVariants.has('30b-a3b'))
-  );
-
-  push({
-    id: 'hy-mt3',
-    object: 'model',
-    created,
-    owned_by: 'tencent',
-    type: 'llm',
-    backend: 'hy-mt3',
-    local: localHyDirs.has(defaultHyDirName),
-    loaded: defaultHyLoaded,
-    default: Boolean(config.hyMt3),
-    variant: defaultHyVariant,
-  });
-
-  for (const preset of BUILTIN_HY_VARIANTS) {
-    const localMeta = localHyDirs.get(preset.dir);
-    const isLoaded = loadedHyVariants.has(preset.variant) || loadedHyDirs.has(preset.dir);
-    const isDefault = Boolean(
-      config.hyMt3 && (
-        defaultHyVariant.toLowerCase() === preset.variant ||
-        (preset.variant === '30b-a3b' && defaultHyVariant.toLowerCase() === '30b')
-      )
-    );
-    push({
-      id: preset.id,
-      object: 'model',
-      created,
-      owned_by: 'tencent',
-      type: 'llm',
-      backend: 'hy-mt3',
-      local: Boolean(localMeta),
-      loaded: isLoaded,
-      default: isDefault,
-      variant: localMeta?.variant ?? preset.variant,
-      ...(localMeta?.arch ? { arch: localMeta.arch } : {}),
-    });
-  }
-
-  for (const [dirName, meta] of [...localHyDirs.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    const id = dirName;
-    const isLoaded = loadedHyDirs.has(dirName.toLowerCase()) ||
-      Boolean(meta.variant && loadedHyVariants.has(meta.variant.toLowerCase()));
-    push({
-      id,
-      object: 'model',
-      created,
-      owned_by: 'tencent',
-      type: 'llm',
-      backend: 'hy-mt3',
-      local: true,
-      loaded: isLoaded,
-      default: Boolean(defaultHyIsCustom && dirName === defaultHyDirName),
-      variant: meta.variant ?? dirName,
-      ...(meta.arch ? { arch: meta.arch } : {}),
-    });
-  }
-
-  for (const pair of [...localBergamotPairs].sort()) {
-    const [from, to] = pair.split('_');
-    push({
-      id: `mtran:${from}->${to}`,
-      object: 'model',
-      created,
-      owned_by: 'mtranserver',
-      type: 'mt',
-      backend: 'bergamot',
-      local: true,
-      loaded: engines.has(`${from}-${to}`),
-      default: false,
-      from,
-      to,
-    });
-  }
-
-  if (options.includeRemotePairs && models.globalRecords?.data) {
-    const remotePairs = new Set<string>();
-    for (const record of models.globalRecords.data) {
-      if (record.sourceLanguage && record.targetLanguage) {
-        remotePairs.add(`${record.sourceLanguage}_${record.targetLanguage}`);
-      }
-    }
-    for (const pair of [...remotePairs].sort()) {
-      const [from, to] = pair.split('_');
-      push({
-        id: `mtran:${from}->${to}`,
-        object: 'model',
-        created,
-        owned_by: 'mtranserver',
-        type: 'mt',
-        backend: 'bergamot',
-        local: localBergamotPairs.has(pair),
-        loaded: engines.has(`${from}-${to}`),
-        default: false,
-        from,
-        to,
-      });
-    }
-  }
-
-  return cards;
+export async function listAvailableModels(): Promise<AvailableModelCard[]> {
+  return AVAILABLE_OPENAI_MODELS.map(card => ({ ...card }));
 }
 
 export function getEngineRuntimes() {

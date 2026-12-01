@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { Express, NextFunction, Request, Response } from 'express';
-import { Body, Controller, Get, Header, Post, Query, Route, SuccessResponse, Tags } from 'tsoa';
+import { Body, Controller, Get, Header, Post, Route, SuccessResponse, Tags } from 'tsoa';
 import { getConfig, type Config } from '@/config/index.js';
 import { VALID_PAIR_RE } from '@/converter/fs-utils.js';
 import { HY_MT3_LANGUAGES, resolveHyMt3Language } from '@/hy-mt3/languages.js';
@@ -80,15 +80,6 @@ interface ModelCard {
   object: 'model';
   created: number;
   owned_by: string;
-  type?: 'llm' | 'mt';
-  backend?: 'hy-mt3' | 'bergamot';
-  local?: boolean;
-  loaded?: boolean;
-  default?: boolean;
-  variant?: string;
-  arch?: string;
-  from?: string;
-  to?: string;
 }
 
 interface ModelListResponse {
@@ -225,22 +216,41 @@ const KNOWN_HY_BARE_VARIANTS = new Set([
   '1.8b',
   '1.8b-q8',
   '1.8b-q4',
-  '7b',
-  '7b-q8',
-  '7b-q4',
   '30b',
   '30b-a3b',
   '30b-q4',
 ]);
 
 const KNOWN_BERGAMOT_BASES = new Set([
+  'firefox-nmt',
   'mtran',
   'mtran-mt',
   'bergamot',
   'bergamot-mt',
   'mt',
+  'nmt',
   'firefox-translations',
+  '快速 - 机器翻译(firefox nmt)',
+  '快速 - 机器翻译 (firefox nmt)',
 ]);
+
+const DISPLAY_LABEL_TO_VARIANT = new Map<string, string>([
+  ['均衡 - 大模型翻译(hy-mt-1.8b)', '1.8b'],
+  ['均衡 - 大模型翻译 (hy-mt-1.8b)', '1.8b'],
+  ['准确 - 大模型翻译(hy-mt-30b-a3b)', '30b-a3b'],
+  ['准确 - 大模型翻译 (hy-mt-30b-a3b)', '30b-a3b'],
+]);
+
+function isRemovedHy7bSpec(lowerBase: string): boolean {
+  return (
+    lowerBase === '7b' ||
+    lowerBase.startsWith('7b-') ||
+    lowerBase === 'hy-mt-7b' ||
+    lowerBase.startsWith('hy-mt-7b-') ||
+    lowerBase === 'hy-mt3-7b' ||
+    lowerBase.startsWith('hy-mt3-7b-')
+  );
+}
 
 export function resolveLlmModelSpec(
   rawModel: string | undefined,
@@ -248,9 +258,12 @@ export function resolveLlmModelSpec(
 ): ResolvedLlmModelSpec {
   const trimmed = (rawModel ?? '').trim();
   if (!trimmed) {
+    const defaultHyId = typeof config.hyMt3 === 'string' && config.hyMt3.toLowerCase().includes('30b')
+      ? 'hy-mt-30b-a3b'
+      : 'hy-mt-1.8b';
     return {
       backend: config.hyMt3 ? 'hy-mt3' : 'bergamot',
-      modelId: config.hyMt3 ? 'hy-mt3' : 'mtran',
+      modelId: config.hyMt3 ? defaultHyId : 'firefox-nmt',
     };
   }
 
@@ -287,14 +300,25 @@ export function resolveLlmModelSpec(
   }
 
   const lowerBase = base.toLowerCase();
+  if (isRemovedHy7bSpec(lowerBase)) {
+    throw new Error(`Unsupported Hy-MT3 variant: ${base}`);
+  }
   if (KNOWN_BERGAMOT_BASES.has(lowerBase)) {
     return { backend: 'bergamot', modelId: trimmed, modelFrom, modelTo };
   }
-  if (lowerBase === 'hy-mt3') {
+  const displayVariant = DISPLAY_LABEL_TO_VARIANT.get(lowerBase);
+  if (displayVariant) {
+    return { backend: 'hy-mt3', variantSpec: displayVariant, modelId: trimmed, modelFrom, modelTo };
+  }
+  if (lowerBase === 'hy-mt3' || lowerBase === 'hy-mt') {
     return { backend: 'hy-mt3', variantSpec: undefined, modelId: trimmed, modelFrom, modelTo };
   }
   if (lowerBase.startsWith('hy-mt3-')) {
     const variantSpec = base.slice('hy-mt3-'.length);
+    return { backend: 'hy-mt3', variantSpec, modelId: trimmed, modelFrom, modelTo };
+  }
+  if (lowerBase.startsWith('hy-mt-')) {
+    const variantSpec = base.slice('hy-mt-'.length);
     return { backend: 'hy-mt3', variantSpec, modelId: trimmed, modelFrom, modelTo };
   }
   if (KNOWN_HY_BARE_VARIANTS.has(lowerBase)) {
@@ -605,34 +629,23 @@ function mergeGlossary(
   return explicitGlossary ?? parsedGlossary;
 }
 
+const OPENAI_MODEL_CREATED = 1735689600;
+
 function buildFallbackModelsList(): ModelListResponse {
-  const config = getConfig();
-  const now = Math.floor(Date.now() / 1000);
-  const seen = new Set<string>();
-  const data: ModelCard[] = [];
-  const add = (id: string, owned_by: string, type: 'llm' | 'mt', backend: 'hy-mt3' | 'bergamot') => {
-    if (!id || seen.has(id)) return;
-    seen.add(id);
-    data.push({ id, object: 'model', created: now, owned_by, type, backend });
+  return {
+    object: 'list',
+    data: [
+      { id: 'firefox-nmt', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'mozilla' },
+      { id: 'hy-mt-1.8b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
+      { id: 'hy-mt-30b-a3b', object: 'model', created: OPENAI_MODEL_CREATED, owned_by: 'tencent' },
+    ],
   };
-
-  add('mtran', 'mtranserver', 'mt', 'bergamot');
-  add('bergamot', 'mozilla', 'mt', 'bergamot');
-  add('hy-mt3', 'tencent', 'llm', 'hy-mt3');
-  if (typeof config.hyMt3 === 'string' && !config.hyMt3.includes('/') && !config.hyMt3.includes('\\')) {
-    add(config.hyMt3.startsWith('hy-mt3') ? config.hyMt3 : `hy-mt3-${config.hyMt3}`, 'tencent', 'llm', 'hy-mt3');
-  }
-  add('hy-mt3-1.8b', 'tencent', 'llm', 'hy-mt3');
-  add('hy-mt3-7b', 'tencent', 'llm', 'hy-mt3');
-  add('hy-mt3-30b-a3b', 'tencent', 'llm', 'hy-mt3');
-
-  return { object: 'list', data };
 }
 
-async function buildModelsList(includeRemotePairs = false): Promise<ModelListResponse> {
+async function buildModelsList(): Promise<ModelListResponse> {
   const services = await getServices();
   if (typeof services.listAvailableModels === 'function') {
-    const data = await services.listAvailableModels({ includeRemotePairs });
+    const data = await services.listAvailableModels();
     return { object: 'list', data };
   }
   return buildFallbackModelsList();
@@ -641,35 +654,8 @@ async function buildModelsList(includeRemotePairs = false): Promise<ModelListRes
 async function findModelCard(modelId: string): Promise<ModelCard | null> {
   const decodedId = decodeURIComponent(modelId).trim();
   if (!decodedId) return null;
-  const list = await buildModelsList(true);
-  const exact = list.data.find(m => m.id === decodedId || m.id.toLowerCase() === decodedId.toLowerCase());
-  if (exact) return exact;
-
-  const config = getConfig();
-  const resolved = resolveLlmModelSpec(decodedId, config);
-  const baseLower = decodedId.split(/[:/]/)[0].trim().toLowerCase();
-  const isKnownExplicit =
-    KNOWN_BERGAMOT_BASES.has(baseLower) ||
-    baseLower === 'hy-mt3' ||
-    baseLower.startsWith('hy-mt3-') ||
-    KNOWN_HY_BARE_VARIANTS.has(baseLower) ||
-    Boolean(resolved.variantSpec);
-  if (!isKnownExplicit) return null;
-
-  return {
-    id: decodedId,
-    object: 'model',
-    created: Math.floor(Date.now() / 1000),
-    owned_by: resolved.backend === 'bergamot' ? 'mtranserver' : 'tencent',
-    type: resolved.backend === 'bergamot' ? 'mt' : 'llm',
-    backend: resolved.backend,
-    local: false,
-    loaded: false,
-    default: false,
-    ...(resolved.variantSpec ? { variant: resolved.variantSpec } : {}),
-    ...(resolved.modelFrom ? { from: resolved.modelFrom } : {}),
-    ...(resolved.modelTo ? { to: resolved.modelTo } : {}),
-  };
+  const list = await buildModelsList();
+  return list.data.find(m => m.id === decodedId || m.id.toLowerCase() === decodedId.toLowerCase()) ?? null;
 }
 
 function writeSseEvent(res: Response, payload: unknown, eventName?: string): void {
@@ -925,9 +911,7 @@ export function registerLlmRoutes(app: Express): void {
   app.get(['/v1/models', '/models'], async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!requireAuth(req, res)) return;
-      const q = req.query as Record<string, unknown>;
-      const includeRemotePairs = q.all === 'true' || q.all === '1' || q.include_remote_pairs === 'true' || q.include_remote_pairs === '1';
-      res.json(await buildModelsList(includeRemotePairs));
+      res.json(await buildModelsList());
     } catch (error) {
       next(error);
     }
@@ -1147,13 +1131,12 @@ export class LlmController extends Controller {
   @Get('models')
   @SuccessResponse('200', 'Success')
   public async listModels(
-    @Header('Authorization') authorization?: string,
-    @Query() all?: boolean
+    @Header('Authorization') authorization?: string
   ): Promise<ModelListResponse> {
     if (!verifyApiToken(authorization?.replace(/^Bearer\s+/i, '') ?? '')) {
       throw new UnauthorizedError();
     }
-    return buildModelsList(Boolean(all));
+    return buildModelsList();
   }
 
   @Post('chat/completions')

@@ -40,20 +40,6 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
   },
-  '7b': {
-    variant: '7b',
-    repoId: 'tencent/Hy-MT3-7B-GGUF',
-    filename: 'Hy-MT3-7B-Q8_0.gguf',
-    recommendedRepetitionPenalty: 1.05,
-    defaultExpertBits: 4,
-  },
-  '7b-q4': {
-    variant: '7b-q4',
-    repoId: 'tencent/Hy-MT3-7B-GGUF',
-    filename: 'Hy-MT3-7B-Q4_K_M.gguf',
-    recommendedRepetitionPenalty: 1.05,
-    defaultExpertBits: 4,
-  },
   '30b': {
     variant: '30b-a3b',
     repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
@@ -312,7 +298,10 @@ export function resolveExportSource(input?: string, variant?: string): ExportSou
     }
     const resolved = path.resolve(rawInput);
     const stem = path.basename(resolved, path.extname(resolved)).toLowerCase();
-    const inferredVariant = rawVariant || (stem.includes('30b') ? '30b-a3b' : stem.includes('7b') ? '7b' : '1.8b');
+    if (rawVariant === '7b' || rawVariant.startsWith('7b-') || stem.includes('7b')) {
+      throw new Error(`Unsupported Hy-MT3 export variant: ${rawVariant || stem}`);
+    }
+    const inferredVariant = rawVariant || (stem.includes('30b') ? '30b-a3b' : '1.8b');
     return {
       variant: inferredVariant,
       localPath: resolved,

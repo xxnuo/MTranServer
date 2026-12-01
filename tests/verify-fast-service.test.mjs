@@ -19,7 +19,7 @@ test('CLI accepts Unicode/space paths and rejects ambiguous or invalid options',
 });
 
 test('first settings response requires both warm engines and the exact runtime', () => {
-  const settings = { status: 'running', config: { server: { fast: true, cacheSize: 0, enableOfflineMode: true, checkUpdate: false } },
+  const settings = { status: 'running', config: { server: { cacheSize: 0, enableOfflineMode: true, checkUpdate: false } },
     engines: [{ from: 'en', to: 'zh-Hans', provider: 'cpu', runtime: 'native-ssru' },
       { from: 'zh-Hans', to: 'en', provider: 'cpu', runtime: 'native-ssru' }] };
   assertSettings(settings, 'native-ssru');

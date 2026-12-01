@@ -419,7 +419,7 @@ describe('Hy-MT3 BPE tokenizer & 3 chat templates', () => {
     expect(tok.decode(plain)).toBe(specialText);
   });
 
-  test('supports all 3 chat templates (1.8B, 7B, 30B-A3B) split right before sourceText', () => {
+  test('supports both chat templates (1.8B, 30B-A3B) split right before sourceText', () => {
     const vocab = buildMiniBpeVocab();
 
     const tok18 = new HyMt3Tokenizer({
@@ -439,23 +439,6 @@ describe('Hy-MT3 BPE tokenizer & 3 chat templates', () => {
       '<｜hy_begin▁of▁sentence｜><｜hy_User｜>Translate the following text into French.'
     );
     expect(tok18.decode(p18.suffixIds, { skipSpecialTokens: false })).toBe('Hello world<｜hy_Assistant｜>');
-
-    const tok7 = new HyMt3Tokenizer({
-      version: 1,
-      preTokenizer: 'hunyuan-dense',
-      tokens: vocab.tokens,
-      tokenTypes: vocab.tokenTypes,
-      merges: vocab.merges,
-      bosTokenId: vocab.bosId,
-      eosTokenId: vocab.eosId,
-      stopTokenIds: [vocab.eosId],
-      chatTemplate: "<|startoftext|>{{ messages[0]['content'] }}<|extra_0|>",
-      arch: 'hunyuan-dense',
-    });
-    const p7 = tok7.encodeTranslationPrompt('en', 'zh-Hans', 'Hello');
-    expect(p7.templateKind).toBe('7b');
-    expect(tok7.decode(p7.prefixIds, { skipSpecialTokens: false })).toStartWith('<|startoftext|>将以下文本翻译为中文');
-    expect(tok7.decode(p7.suffixIds, { skipSpecialTokens: false })).toBe('Hello<|extra_0|>');
 
     const tok30 = new HyMt3Tokenizer({
       version: 1,
@@ -479,14 +462,16 @@ describe('Hy-MT3 BPE tokenizer & 3 chat templates', () => {
 });
 
 describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU/GPU ONNX parity', () => {
-  test('resolves package variants and rejects raw .gguf files at runtime', async () => {
+  test('resolves package variants and rejects 7B or raw .gguf files at runtime', async () => {
     expect(resolveHyMt3Variant('1.8b')).toMatchObject({
       variant: '1.8b',
       packageDirName: 'hy-mt3-1.8b',
     });
-    expect(resolveHyMt3Variant('7b').packageDirName).toBe('hy-mt3-7b');
+    expect(resolveHyMt3Variant('hy-mt-1.8b').packageDirName).toBe('hy-mt3-1.8b');
+    expect(() => resolveHyMt3Variant('7b')).toThrow(/Unsupported Hy-MT3 variant/i);
     expect(resolveHyMt3Variant('30b').packageDirName).toBe('hy-mt3-30b-a3b');
     expect(resolveHyMt3Variant('30b-a3b').packageDirName).toBe('hy-mt3-30b-a3b');
+    expect(resolveHyMt3Variant('hy-mt-30b-a3b').packageDirName).toBe('hy-mt3-30b-a3b');
     expect(resolveHyMt3Variant('30b').defaultExpertBits).toBe(4);
     expect(resolveHyMt3Variant('30b-a3b').defaultExpertBits).toBe(4);
     expect(resolveExportSource(undefined, '30b').defaultExpertBits).toBe(4);

@@ -250,6 +250,12 @@ test('HyMt3EngineImpl coalesces 64 concurrent generateChatAsync requests and cus
 });
 
 test('LLM model routing and prompt intent parser handle Bergamot MT and Hy-MT3 prompts accurately', async () => {
+  expect(resolveLlmModelSpec('firefox-nmt', { hyMt3: '1.8b' })).toEqual({
+    backend: 'bergamot',
+    modelId: 'firefox-nmt',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
   expect(resolveLlmModelSpec('mtran', { hyMt3: '1.8b' })).toEqual({
     backend: 'bergamot',
     modelId: 'mtran',
@@ -268,6 +274,20 @@ test('LLM model routing and prompt intent parser handle Bergamot MT and Hy-MT3 p
     modelFrom: undefined,
     modelTo: 'ja',
   });
+  expect(resolveLlmModelSpec('hy-mt-1.8b', { hyMt3: false })).toEqual({
+    backend: 'hy-mt3',
+    variantSpec: '1.8b',
+    modelId: 'hy-mt-1.8b',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
+  expect(resolveLlmModelSpec('hy-mt-30b-a3b', { hyMt3: false })).toEqual({
+    backend: 'hy-mt3',
+    variantSpec: '30b-a3b',
+    modelId: 'hy-mt-30b-a3b',
+    modelFrom: undefined,
+    modelTo: undefined,
+  });
   expect(resolveLlmModelSpec('hy-mt3-30b-a3b:fr->de', { hyMt3: false })).toEqual({
     backend: 'hy-mt3',
     variantSpec: '30b-a3b',
@@ -275,6 +295,8 @@ test('LLM model routing and prompt intent parser handle Bergamot MT and Hy-MT3 p
     modelFrom: 'fr',
     modelTo: 'de',
   });
+  expect(() => resolveLlmModelSpec('hy-mt3-7b')).toThrow(/Unsupported Hy-MT3 variant/i);
+  expect(() => resolveLlmModelSpec('7b')).toThrow(/Unsupported Hy-MT3 variant/i);
   expect(resolveLlmModelSpec('gpt-4o-mini', { hyMt3: false }).backend).toBe('bergamot');
   expect(resolveLlmModelSpec('gpt-4o-mini', { hyMt3: '1.8b' }).backend).toBe('hy-mt3');
 
@@ -397,9 +419,14 @@ test('HTTP server exposes OpenAI/Anthropic LLM endpoints for both Bergamot MT an
       const modelsRes = await fetch(base + '/v1/models', { headers: { 'x-api-key': 'llm-tok' } });
       assert.equal(modelsRes.status, 200);
       const modelsJson = await modelsRes.json();
-      assert.ok(modelsJson.data.some(m => m.id === 'mtran'));
-      assert.ok(modelsJson.data.some(m => m.id === 'bergamot'));
-      assert.ok(modelsJson.data.some(m => m.id === 'hy-mt3'));
+      assert.equal(modelsJson.object, 'list');
+      assert.deepEqual(
+        modelsJson.data.map(m => m.id),
+        ['firefox-nmt', 'hy-mt-1.8b', 'hy-mt-30b-a3b']
+      );
+      for (const card of modelsJson.data) {
+        assert.deepEqual(Object.keys(card).sort(), ['created', 'id', 'object', 'owned_by']);
+      }
 
       // 2. /translate & /translate/batch with glossary + context
       const trRes = await fetch(base + '/translate', {
@@ -844,21 +871,30 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
       assert.equal(bergamotInits.length, 0);
       assert.equal(loadedHy.size, 0);
 
-      // 2. Model list reports local + un-loaded models dynamically
+      // 2. Strict OpenAI model list reports only the 3 canonical models
       const m0 = await (await fetch(base + '/v1/models')).json();
-      const byId0 = new Map(m0.data.map(c => [c.id, c]));
-      assert.equal(byId0.get('mtran').local, true);
-      assert.equal(byId0.get('mtran').loaded, false);
-      assert.equal(byId0.get('mtran').default, true);
-      assert.equal(byId0.get('hy-mt3-1.8b').local, true);
-      assert.equal(byId0.get('hy-mt3-1.8b').loaded, false);
-      assert.equal(byId0.get('hy-mt3-custom').local, true);
-      assert.equal(byId0.get('hy-mt3-custom').arch, 'hunyuan-moe');
-      assert.equal(byId0.get('mtran:en->zh-Hans').local, true);
-      assert.equal(byId0.get('hy-mt3-7b').local, false);
+      assert.equal(m0.object, 'list');
+      assert.deepEqual(
+        m0.data.map(c => ({ id: c.id, object: c.object, owned_by: c.owned_by })),
+        [
+          { id: 'firefox-nmt', object: 'model', owned_by: 'mozilla' },
+          { id: 'hy-mt-1.8b', object: 'model', owned_by: 'tencent' },
+          { id: 'hy-mt-30b-a3b', object: 'model', owned_by: 'tencent' },
+        ]
+      );
+      for (const card of m0.data) {
+        assert.deepEqual(Object.keys(card).sort(), ['created', 'id', 'object', 'owned_by']);
+        assert.equal(typeof card.created, 'number');
+      }
 
-      const singleCard = await (await fetch(base + '/v1/models/' + encodeURIComponent('mtran:en->zh-Hans'))).json();
-      assert.equal(singleCard.backend, 'bergamot');
+      const singleMt = await (await fetch(base + '/v1/models/firefox-nmt')).json();
+      assert.deepEqual(Object.keys(singleMt).sort(), ['created', 'id', 'object', 'owned_by']);
+      assert.equal(singleMt.id, 'firefox-nmt');
+      assert.equal(singleMt.owned_by, 'mozilla');
+      assert.equal((await fetch(base + '/v1/models/hy-mt-1.8b')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/hy-mt-30b-a3b')).status, 200);
+      assert.equal((await fetch(base + '/v1/models/mtran')).status, 404);
+      assert.equal((await fetch(base + '/v1/models/hy-mt3-7b')).status, 404);
       assert.equal((await fetch(base + '/v1/models/nonexistent-unknown-model')).status, 404);
 
       // 3. /languages?model=hy-mt3 vs /languages?model=mtran
@@ -869,7 +905,7 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
       const tHy = await fetch(base + '/translate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ from: 'ja', to: 'fr', text: 'こんにちは', model: 'hy-mt3-1.8b', glossary: { 'こんにちは': 'Bonjour' } }),
+        body: JSON.stringify({ from: 'ja', to: 'fr', text: 'こんにちは', model: 'hy-mt-1.8b', glossary: { 'こんにちは': 'Bonjour' } }),
       });
       assert.equal(tHy.status, 200);
       assert.equal((await tHy.json()).result, 'hy:1.8b:ja->fr|G:こんにちは');
@@ -885,19 +921,21 @@ test('lazy startup, free model discovery (/v1/models), and dynamic switching on 
       const tMt = await fetch(base + '/translate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ from: 'en', to: 'zh-CN', text: 'Hello', model: 'mtran' }),
+        body: JSON.stringify({ from: 'en', to: 'zh-CN', text: 'Hello', model: 'firefox-nmt' }),
       });
       assert.equal(tMt.status, 200);
       assert.equal((await tMt.json()).result, 'mt:en->zh-Hans:Hello');
 
-      // 5. /v1/models now shows loaded=true for mtran, mtran:en->zh-Hans, hy-mt3-1.8b, and hy-mt3-custom
+      // 5. /models keeps returning the exact 3 OpenAI models without custom metadata
       const m1 = await (await fetch(base + '/models')).json();
-      const byId1 = new Map(m1.data.map(c => [c.id, c]));
-      assert.equal(byId1.get('mtran').loaded, true);
-      assert.equal(byId1.get('mtran:en->zh-Hans').loaded, true);
-      assert.equal(byId1.get('hy-mt3-1.8b').loaded, true);
-      assert.equal(byId1.get('hy-mt3-custom').loaded, true);
-      assert.equal(byId1.get('hy-mt3-30b-a3b').loaded, false);
+      assert.equal(m1.object, 'list');
+      assert.deepEqual(
+        m1.data.map(c => c.id),
+        ['firefox-nmt', 'hy-mt-1.8b', 'hy-mt-30b-a3b']
+      );
+      for (const card of m1.data) {
+        assert.deepEqual(Object.keys(card).sort(), ['created', 'id', 'object', 'owned_by']);
+      }
     } finally {
       await running.stop();
       await rm(root, { recursive: true, force: true });

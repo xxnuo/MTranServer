@@ -20,6 +20,6 @@ exec timeout --signal=TERM --kill-after=5s 210s gdb --batch \
   -ex 'handle SIGPIPE nostop noprint pass' -ex 'handle SIGTERM nostop noprint pass' \
   -ex run -ex 'thread apply all bt full' -ex 'info sharedlibrary' -ex 'info proc mappings' \
   --args "$electron" "$entry" --host 127.0.0.1 --port 0 --config-dir "$output/config" \
-  --model-dir "$models" --log-dir "$output/logs" --fast --offline --cache-size 0 \
+  --model-dir "$models" --log-dir "$output/logs" --offline --cache-size 0 \
   --no-check-update --ui --log-console --log-level debug --worker-idle-timeout 600 \
   > "$output/gdb.log" 2>&1

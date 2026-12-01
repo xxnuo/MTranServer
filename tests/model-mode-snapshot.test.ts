@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { fileURLToPath } from 'node:url';
 
-test.each(['default-false', 'default-true', 'explicit-false', 'explicit-true'])('prepareModel snapshots shortlist before registry initialization: %s', async scenario => {
+test.each(['default-true', 'explicit-false', 'explicit-true'])('prepareModel defaults to shortlist and preserves internal fallback parameter: %s', async scenario => {
   const script = `
     import { mock } from 'bun:test';
     import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ test.each(['default-false', 'default-true', 'explicit-false', 'explicit-true'])(
     import path from 'node:path';
     import { setConfig } from './src/config/index.ts';
     const scenario = ${JSON.stringify(scenario)};
-    const expected = scenario.endsWith('true');
+    const expected = scenario !== 'explicit-false';
     await mkdir('.tmp', {recursive:true});
     const root = await mkdtemp(path.resolve('.tmp/model-snapshot-'));
     let releaseRegistry, enteredRegistry, releaseConversion, enteredConversion;
@@ -35,18 +35,15 @@ test.each(['default-false', 'default-true', 'explicit-false', 'explicit-true'])(
       await conversionGate;
       return {identity:mode ? 'shortlist' : 'K9'};
     } }));
-    setConfig({configDir:root, modelDir:root, enableOfflineMode:false,
-      lexicalShortlist:scenario.startsWith('default') ? expected : !expected});
+    setConfig({configDir:root, modelDir:root, enableOfflineMode:false});
     const { prepareModel } = await import('./src/models/records.ts');
     try {
-      const pending = scenario.startsWith('default')
+      const pending = scenario === 'default-true'
         ? prepareModel('de','en','1.0')
         : prepareModel('de','en','1.0',expected);
       await registryEntered;
-      setConfig({lexicalShortlist:!expected});
       releaseRegistry();
       await conversionEntered;
-      setConfig({lexicalShortlist:expected});
       releaseConversion();
       assert.deepEqual(await pending, {identity:expected ? 'shortlist' : 'K9'});
       assert.equal(convertedMode, expected);

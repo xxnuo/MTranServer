@@ -352,7 +352,7 @@ function resolveModelFiles(modelDir: string, fromLang: string, toLang: string, r
   return { model: files.model, vocab_src: files.vocab_src, vocab_trg: files.vocab_trg, ...(files.lex ? { lex: files.lex } : {}) };
 }
 
-export async function prepareModel(toLang: string, fromLang: string, version?: string, lexicalShortlist = getConfig().lexicalShortlist === true, localOnly = false) {
+export async function prepareModel(toLang: string, fromLang: string, version?: string, lexicalShortlist = true, localOnly = false) {
   if (!globalRecords) await initRecords();
   const config = getConfig();
   const records = selectRecords(fromLang, toLang, version);

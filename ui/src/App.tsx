@@ -9,7 +9,7 @@ import { HistorySheet } from '@/components/HistorySheet'
 import { TranslationPanel } from '@/components/TranslationPanel'
 import { useHistory } from '@/hooks/use-history'
 import { DesktopSettingsPage } from '@/components/DesktopSettingsPage'
-import { fetchAvailableModels, type ModelInfo } from '@/lib/models'
+import { fetchAvailableModels, normalizeUiModelId, type CanonicalModelId, type ModelInfo } from '@/lib/models'
 
 function getRoute(pathname: string) {
   const normalized = pathname.replace(/\/+$/, '')
@@ -27,6 +27,7 @@ function MainPage() {
   const backendLangsFetchedRef = useRef<Set<string>>(new Set())
   const [loadingLanguages, setLoadingLanguages] = useState(true)
   const [models, setModels] = useState<ModelInfo[]>([])
+  const [defaultModelId, setDefaultModelId] = useState<CanonicalModelId>('firefox-nmt')
   const [loadingModels, setLoadingModels] = useState(true)
   const [widescreen, setWidescreen] = useState(() => localStorage.getItem('widescreen') === 'true')
   const [showTokenDialog, setShowTokenDialog] = useState(false)
@@ -136,6 +137,18 @@ function MainPage() {
     localStorage.setItem('translationPanels', JSON.stringify(panels))
   }, [panels])
 
+  const fetchDefaultModel = useCallback(async () => {
+    try {
+      const response = await fetch('/ui/api/settings')
+      if (!response.ok) return
+      const data = await response.json()
+      const hyMt3 = data?.config?.server?.hyMt3
+      setDefaultModelId(normalizeUiModelId(typeof hyMt3 === 'string' ? hyMt3 : 'firefox-nmt'))
+    } catch {
+      // Ignore if settings endpoint is unavailable
+    }
+  }, [])
+
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search)
     const tokenFromUrl = urlParams.get('token')
@@ -144,8 +157,9 @@ function MainPage() {
     }
     fetchLanguages()
     refreshModels()
+    fetchDefaultModel()
     fetchVersion()
-  }, [fetchLanguages, refreshModels])
+  }, [fetchLanguages, refreshModels, fetchDefaultModel])
 
   const addPanel = () => {
     setPanels(prev => [...prev, 'panel-' + Date.now()])
@@ -260,6 +274,7 @@ function MainPage() {
                 ensureBackendLanguages={ensureBackendLanguages}
                 loadingLanguages={loadingLanguages}
                 models={models}
+                defaultModelId={defaultModelId}
                 loadingModels={loadingModels}
                 onRefreshModels={refreshModels}
                 addToHistory={addToHistory}

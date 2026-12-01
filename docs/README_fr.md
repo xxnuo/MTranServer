@@ -145,16 +145,18 @@ mtranserver --offline
 | `--languages [filtre]` | Liste les sens téléchargeables |
 | `--worker-idle-timeout <secondes>` | Libère le moteur après inactivité, 60 par défaut |
 | `--cache-size <nombre>` | Met en cache les traductions récentes, 1000 par défaut ; `0` le désactive |
-| `--fast` / `--no-fast` | Activer fast, désactivé par défaut ; peut augmenter les erreurs |
+| `--hy-mt3 [variante]` | Utiliser Hy-MT LLM par défaut (`1.8b`, `30b-a3b`) |
 | `--api-token <jeton>` | Jeton d'accès à l'API |
 
 Les variables d'environnement et les autres options sont dans [API_fr.md](API_fr.md), ou exécutez `mtranserver --help`.
 
 ## Performances
 
+Firefox NMT (`firefox-nmt`) utilise désormais par défaut Lexical Shortlist + SSRU natif (avec repli sur K9 si un sens n'a pas de fichier `.lex`). Voir [restore-non-fast-nmt.md](restore-non-fast-nmt.md) pour restaurer le mode K9 standard.
+
 AMD Ryzen 9 9950X (quota 4 CPU, 3 GiB RAM, CPU uniquement, cache désactivé) ; médianes de trois séries HTTP alternées, voir la [comparaison CPU](benchmarks/cpu-comparison-2026-11-23.md) et le [rapport d'optimisation](benchmarks/performance-optimization-2026-11-23.md). Moins de ms et plus de req/s sont préférables.
 
-| Sens | Entrée | Concurrence | Défaut | Fast |
+| Sens | Entrée | Concurrence | K9 (Référence) | Défaut (Fast / SSRU) |
 | --- | --- | --- | --- | --- |
 | Anglais → chinois | Courte | 1 | 1.6 ms | **1.4 ms** |
 | Anglais → chinois | Paragraphe | 1 | 4.5 ms | **3.8 ms** |
@@ -165,12 +167,7 @@ AMD Ryzen 9 9950X (quota 4 CPU, 3 GiB RAM, CPU uniquement, cache désactivé) ; 
 | Anglais → chinois | Courte | 8 | 1212 req/s | **1974 req/s** |
 | Chinois → anglais | Courte | 8 | 1125 req/s | **2134 req/s** |
 
-Avec les deux sens de traduction chargés : RSS à chaud d'environ 442 MiB en Défaut (démarrage 0.98 s) et 506 MiB en Fast (démarrage 0.78 s).
-
-Les textes longs utilisent le traitement concurrent par phrase et l'ordonnancement continu par lots ; voir la [comparaison CPU du 2026-11-23](benchmarks/cpu-comparison-2026-11-23.md) et le [rapport d'optimisation](benchmarks/performance-optimization-2026-11-23.md). `--fast` active Fast, désactivé par défaut car il peut augmenter les erreurs de traduction. [Exemples](../tests/fixtures/translation-quality-regressions.json).
-
-- Sur ordinateur : privilégier le mode Défaut pour la précision des traductions. L’accélération GPU est prise en charge ; un GPU dédié peut être plusieurs fois plus rapide que le CPU sur des charges adaptées.
-- Sur serveur : privilégier le mode Fast pour un débit stable et une vitesse élevée, avec une accélération exploitant plusieurs jeux d’instructions CPU.
+Avec les deux sens chargés, le RSS à chaud est d'environ 506 MiB (démarrage 0.78 s). [Exemples](../tests/fixtures/translation-quality-regressions.json).
 
 ## Projets similaires
 

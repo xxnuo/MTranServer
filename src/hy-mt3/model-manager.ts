@@ -35,24 +35,6 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
   },
-  '7b': {
-    variant: '7b',
-    packageDirName: 'hy-mt3-7b',
-    recommendedRepetitionPenalty: 1.05,
-    defaultExpertBits: 4,
-  },
-  '7b-q8': {
-    variant: '7b',
-    packageDirName: 'hy-mt3-7b',
-    recommendedRepetitionPenalty: 1.05,
-    defaultExpertBits: 4,
-  },
-  '7b-q4': {
-    variant: '7b',
-    packageDirName: 'hy-mt3-7b',
-    recommendedRepetitionPenalty: 1.05,
-    defaultExpertBits: 4,
-  },
   '30b': {
     variant: '30b-a3b',
     packageDirName: 'hy-mt3-30b-a3b',
@@ -112,21 +94,37 @@ export function resolveHyMt3Variant(spec?: string | false, modelDir?: string): H
     );
   }
 
-  if (!raw || lower === 'true' || lower === '1' || lower === 'hy-mt3' || lower === 'hy-mt3-1.8b') {
+  if (
+    !raw ||
+    lower === 'true' ||
+    lower === '1' ||
+    lower === 'hy-mt3' ||
+    lower === 'hy-mt' ||
+    lower === 'hy-mt3-1.8b' ||
+    lower === 'hy-mt-1.8b'
+  ) {
     return { ...VARIANT_MAP['1.8b'] };
   }
 
-  const stripped = lower.startsWith('hy-mt3-') ? lower.slice('hy-mt3-'.length) : lower;
+  const stripped = lower.startsWith('hy-mt3-')
+    ? lower.slice('hy-mt3-'.length)
+    : (lower.startsWith('hy-mt-') ? lower.slice('hy-mt-'.length) : lower);
+
+  if (stripped === '7b' || stripped.startsWith('7b-')) {
+    throw new Error(`Unsupported Hy-MT3 variant: ${raw}`);
+  }
+
   if (VARIANT_MAP[stripped]) {
     return { ...VARIANT_MAP[stripped] };
   }
 
   if (modelDir && !path.isAbsolute(raw) && !raw.includes('..') && !raw.includes('\\')) {
     const cleanRel = raw.replace(/^\/+|\/+$/g, '');
-    const cleanStripped = cleanRel.toLowerCase().startsWith('hy-mt3-')
+    const cleanLower = cleanRel.toLowerCase();
+    const cleanStripped = cleanLower.startsWith('hy-mt3-')
       ? cleanRel.slice('hy-mt3-'.length)
-      : cleanRel;
-    for (const relName of [cleanRel, `hy-mt3-${cleanStripped}`]) {
+      : (cleanLower.startsWith('hy-mt-') ? cleanRel.slice('hy-mt-'.length) : cleanRel);
+    for (const relName of [cleanRel, `hy-mt3-${cleanStripped}`, `hy-mt-${cleanStripped}`]) {
       const localSpec = tryResolveLocalPackageDir(path.join(modelDir, relName), cleanStripped);
       if (localSpec) return localSpec;
     }

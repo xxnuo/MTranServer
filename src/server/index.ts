@@ -72,7 +72,6 @@ export function getSettingsPayload() {
         fullwidthZhPunctuation: current.fullwidthZhPunctuation,
         checkUpdate: current.checkUpdate,
         cacheSize: current.cacheSize,
-        fast: current.fast,
         hyMt3: current.hyMt3,
         hyMt3MemLimit: current.hyMt3MemLimit,
         hyMt3Device: current.hyMt3Device,
@@ -106,7 +105,6 @@ function applyServerConfig(input: Record<string, unknown>) {
     fullwidthZhPunctuation: toBool(input.fullwidthZhPunctuation, current.fullwidthZhPunctuation),
     checkUpdate: toBool(input.checkUpdate, current.checkUpdate),
     cacheSize: toNumber(input.cacheSize, current.cacheSize),
-    fast: toBool(input.fast, toBool(input.lexicalShortlist, current.fast)),
     hyMt3: input.hyMt3 !== undefined ? parseHyMt3Option(input.hyMt3) : current.hyMt3,
     hyMt3MemLimit: input.hyMt3MemLimit !== undefined
       ? parseHyMt3MemLimitOption(input.hyMt3MemLimit, current.hyMt3MemLimit)

@@ -15,7 +15,6 @@ export type DesktopServerConfig = {
   fullwidthZhPunctuation: boolean
   checkUpdate: boolean
   cacheSize: number
-  fast?: boolean
   hyMt3?: string | false
   hyMt3MemLimit?: number
   hyMt3Device?: string

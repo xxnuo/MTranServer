@@ -120,7 +120,7 @@ function insertTrie(root: SpecialTrieNode, token: string, id: number): void {
   node.tokenId = id;
 }
 
-export type HyMt3ChatTemplateKind = '1.8b' | '7b' | '30b-a3b';
+export type HyMt3ChatTemplateKind = '1.8b' | '30b-a3b';
 
 export interface SerializedHyMt3Tokenizer {
   version: 1;
@@ -331,22 +331,10 @@ export class HyMt3Tokenizer {
     ) {
       return '30b-a3b';
     }
-    if (
-      tpl.includes('<|extra_0|>') ||
-      (this.tokenToId.has('<|startoftext|>') && this.tokenToId.has('<|extra_0|>') && !this.tokenToId.has('<｜hy_User｜>'))
-    ) {
-      return '7b';
-    }
     return '1.8b';
   }
 
   private buildTemplateAffixes(kind: HyMt3ChatTemplateKind): { prefix: string; suffix: string } {
-    if (kind === '7b') {
-      return {
-        prefix: '<|startoftext|>',
-        suffix: '<|extra_0|>',
-      };
-    }
     if (kind === '30b-a3b') {
       const tpl = this.chatTemplate ?? '';
       const hytkMatch = tpl.match(/set\s+HYTK\s*=\s*['"]([^'"]*)['"]/);
@@ -651,12 +639,10 @@ export class HyMt3Tokenizer {
     } else {
       const prefixChunks: string[] = [this.templatePrefix];
       if (systemText) prefixChunks.push(`${systemText}\n\n`);
-      const turnEnd = this.templateKind === '7b'
-        ? '<|eos|>'
-        : (this.tokenToId.has('<｜hy_place▁holder▁no▁2｜>')
-          ? '<｜hy_place▁holder▁no▁2｜>'
-          : (this.tokens[this.eosTokenId] ?? ''));
-      const userTag = this.templateKind === '7b' ? '<|startoftext|>' : '<｜hy_User｜>';
+      const turnEnd = this.tokenToId.has('<｜hy_place▁holder▁no▁2｜>')
+        ? '<｜hy_place▁holder▁no▁2｜>'
+        : (this.tokens[this.eosTokenId] ?? '');
+      const userTag = '<｜hy_User｜>';
       const limit = lastUserIdx >= 0 ? lastUserIdx : turns.length;
       for (let i = 0; i < limit; i++) {
         const turn = turns[i];

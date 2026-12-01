@@ -14,7 +14,6 @@ import {
   CommandList,
 } from '@/components/ui/command'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
-import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Spinner } from '@/components/ui/spinner'
@@ -25,8 +24,10 @@ import { useIsMobile } from '@/hooks/use-mobile'
 import { getSortedLanguages } from '@/lib/languages'
 import {
   buildSelectableModelOptions,
+  normalizeUiModelId,
   parseGlossaryText,
   resolveEffectiveBackend,
+  type CanonicalModelId,
   type ModelInfo,
 } from '@/lib/models'
 
@@ -55,6 +56,7 @@ interface TranslationPanelProps {
   ensureBackendLanguages?: (backend: 'bergamot' | 'hy-mt3') => void
   loadingLanguages: boolean
   models: ModelInfo[]
+  defaultModelId?: CanonicalModelId
   loadingModels: boolean
   onRefreshModels: () => void
   addToHistory: (item: any) => void
@@ -70,6 +72,7 @@ export function TranslationPanel({
   ensureBackendLanguages,
   loadingLanguages,
   models,
+  defaultModelId = 'firefox-nmt',
   loadingModels,
   onRefreshModels,
   addToHistory,
@@ -81,9 +84,12 @@ export function TranslationPanel({
 
   const storageKey = (key: string) => `panel_${id}_${key}`
 
+  const hasExplicitModelRef = useRef(Boolean(localStorage.getItem(storageKey('model'))))
   const [sourceLang, setSourceLang] = useState(() => localStorage.getItem(storageKey('sourceLang')) || 'auto')
   const [targetLang, setTargetLang] = useState(() => localStorage.getItem(storageKey('targetLang')) || 'zh-Hans')
-  const [model, setModel] = useState(() => localStorage.getItem(storageKey('model')) || '')
+  const [model, setModel] = useState<CanonicalModelId>(() =>
+    normalizeUiModelId(localStorage.getItem(storageKey('model')), defaultModelId),
+  )
   const [contextText, setContextText] = useState(() => localStorage.getItem(storageKey('context')) || '')
   const [glossaryText, setGlossaryText] = useState(() => localStorage.getItem(storageKey('glossary')) || '')
   const [showPromptOptions, setShowPromptOptions] = useState(false)
@@ -163,7 +169,15 @@ export function TranslationPanel({
   }, [autoTranslate, id])
 
   useEffect(() => {
-    localStorage.setItem(storageKey('model'), model)
+    if (!hasExplicitModelRef.current) {
+      setModel(defaultModelId)
+    }
+  }, [defaultModelId])
+
+  useEffect(() => {
+    if (hasExplicitModelRef.current) {
+      localStorage.setItem(storageKey('model'), model)
+    }
   }, [model, id])
 
   useEffect(() => {
@@ -184,7 +198,8 @@ export function TranslationPanel({
         setSourceLang(item.from)
         setTargetLang(item.to)
         if (typeof item.model === 'string') {
-          setModel(item.model)
+          hasExplicitModelRef.current = true
+          setModel(normalizeUiModelId(item.model, defaultModelId))
         }
         setSourceText(item.sourceText)
         setTranslatedText(item.translatedText)
@@ -385,10 +400,12 @@ export function TranslationPanel({
   }
 
   const handleModelChange = (nextModel: string) => {
-    setModel(nextModel)
+    hasExplicitModelRef.current = true
+    const normalized = normalizeUiModelId(nextModel, defaultModelId)
+    setModel(normalized)
     setModelOpen(false)
     if (autoTranslate && sourceText.trim()) {
-      handleTranslate(sourceText, false, nextModel)
+      handleTranslate(sourceText, false, normalized)
     }
   }
 
@@ -627,19 +644,14 @@ export function TranslationPanel({
               <PopoverTrigger asChild>
                 <Button
                   variant="outline"
-                  className="h-9 max-w-[180px] sm:max-w-[210px] justify-between gap-1.5"
+                  className="h-9 max-w-[230px] sm:max-w-[280px] justify-between gap-1.5"
                   aria-label={t('translationModel')}
                   data-testid={`model-selector-${id}`}
                 >
                   <span className="flex items-center gap-1.5 min-w-0">
                     <Cpu className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                        selectedModelOption?.loaded ? 'bg-emerald-500' : 'bg-muted-foreground/40'
-                      }`}
-                    />
                     <span className="truncate text-xs sm:text-sm">
-                      {selectedModelOption?.shortLabel || t('modelAutoDefault')}
+                      {selectedModelOption?.label || model}
                     </span>
                   </span>
                   <ChevronDown className="h-3.5 w-3.5 opacity-50 shrink-0" />
@@ -662,40 +674,26 @@ export function TranslationPanel({
                   </Button>
                 </div>
                 <Command>
-                  <CommandInput placeholder={t('modelSearchPlaceholder')} autoFocus />
                   <CommandList>
-                    <CommandEmpty>{t('noResults')}</CommandEmpty>
                     <CommandGroup>
                       {modelOptions.map((opt) => (
                         <CommandItem
-                          key={opt.id || '__default__'}
-                          value={`${opt.label} ${opt.id} ${opt.description}`}
+                          key={opt.id}
+                          value={`${opt.label} ${opt.id}`}
                           onSelect={() => handleModelChange(opt.id)}
-                          className="flex items-start justify-between gap-2 py-2"
+                          className="flex items-start gap-2 py-2"
                         >
-                          <div className="flex items-start gap-2 min-w-0 flex-1">
-                            <Check
-                              className={`h-4 w-4 mt-0.5 shrink-0 ${
-                                model === opt.id ? 'opacity-100' : 'opacity-0'
-                              }`}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="text-sm font-medium truncate">{opt.label}</div>
-                              <div className="text-xs text-muted-foreground line-clamp-1">
-                                {opt.description}
-                              </div>
+                          <Check
+                            className={`h-4 w-4 mt-0.5 shrink-0 ${
+                              model === opt.id ? 'opacity-100' : 'opacity-0'
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-medium truncate">{opt.label}</div>
+                            <div className="text-xs text-muted-foreground line-clamp-1">
+                              {opt.description}
                             </div>
                           </div>
-                          <Badge
-                            variant={opt.loaded ? 'secondary' : 'outline'}
-                            className="text-[10px] px-1.5 py-0 h-5 shrink-0"
-                          >
-                            {opt.loaded
-                              ? t('modelStatusLoaded')
-                              : opt.local
-                                ? t('modelStatusLocal')
-                                : t('modelStatusRemote')}
-                          </Badge>
                         </CommandItem>
                       ))}
                     </CommandGroup>

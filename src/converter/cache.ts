@@ -130,7 +130,7 @@ async function writeManifest(target: string, manifest: Manifest) {
   await replaceFile(staged, path.join(target, 'manifest.json'));
 }
 
-export function ensureConverted(root: string, pair: string, source: ConversionSource, repairSource: () => Promise<SourceFiles>, lexicalShortlist = false): Promise<ConvertedModel> {
+export function ensureConverted(root: string, pair: string, source: ConversionSource, repairSource: () => Promise<SourceFiles>, lexicalShortlist = true): Promise<ConvertedModel> {
   if (!VALID_PAIR_RE.test(pair)) return Promise.reject(new Error('Invalid language pair'));
   const target = path.resolve(root, pair);
   lexicalShortlist = lexicalShortlist === true && !!source.files.lex;
@@ -143,7 +143,7 @@ export function ensureConverted(root: string, pair: string, source: ConversionSo
   return task;
 }
 
-async function prepare(target: string, source: ConversionSource, repairSource: () => Promise<SourceFiles>, lexicalShortlist = false): Promise<ConvertedModel> {
+async function prepare(target: string, source: ConversionSource, repairSource: () => Promise<SourceFiles>, lexicalShortlist = true): Promise<ConvertedModel> {
   await fs.mkdir(target, { recursive: true });
   const unlock = await lock(target, { stale: 30000, update: 5000, retries: { forever: true, minTimeout: 100, maxTimeout: 1000 } });
   const revision = sourceRevision(source.records, lexicalShortlist);

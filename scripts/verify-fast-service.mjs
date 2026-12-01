@@ -130,7 +130,6 @@ async function prepareModels(source, directory, registry, fixtures) {
 export function assertSettings(settings, runtime) {
   const config = settings.config?.server;
   assert.equal(settings.status, 'running');
-  assert.equal(config?.fast, true);
   assert.equal(config.cacheSize, 0);
   assert.equal(config.enableOfflineMode, true);
   assert.equal(config.checkUpdate, false);
@@ -183,7 +182,7 @@ async function scenario(name, entry, runtime, context, result) {
   const args = ['--import', 'data:text/javascript,' + encodeURIComponent(servicePreload), entry,
     '--host', '127.0.0.1', '--port', String(port), '--config-dir', config,
     '--model-dir', context.models, '--log-dir', path.join(directory, 'logs'),
-    '--fast', '--offline', '--cache-size', '0', '--no-check-update', '--ui', '--log-console', '--log-level', 'info',
+    '--offline', '--cache-size', '0', '--no-check-update', '--ui', '--log-console', '--log-level', 'info',
     '--worker-idle-timeout', '600'];
   Object.assign(result, { name, entry, native_ssru_env: env.MT_NATIVE_SSRU ?? null, expected_runtime: runtime ?? 'standard-ort',
     status: 'running', http: [], startup: { refused_connections: 0 }, log: path.join(directory, 'service.log') });

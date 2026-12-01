@@ -19,7 +19,7 @@ function printHelp(): void {
 
 Options:
   --input <path|variant>   Local GGUF file path or variant name
-  --variant <name>         Model variant: 1.8b (default Q8_0), 7b, 30b
+  --variant <name>         Model variant: 1.8b (default Q8_0), 30b-a3b
   --output <dir>           Output package directory (default: ./dist-hy-mt3/hy-mt3-<variant>)
   --expert-bits <2|4>      MoE expert quantization bits (2 or 4)
   --cache-dir <dir>        Directory to cache downloaded GGUF files

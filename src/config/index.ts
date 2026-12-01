@@ -26,8 +26,6 @@ export interface Config {
   maxBodySize: string;
   checkUpdate: boolean;
   cacheSize: number;
-  fast: boolean;
-  lexicalShortlist: boolean;
   fullwidthZhPunctuation: boolean;
   hyMt3: string | false;
   hyMt3MemLimit: number;
@@ -101,18 +99,6 @@ function getBool(flag: string, envKey: string, defaultValue: boolean): boolean {
     return envVal.toLowerCase() === 'true' || envVal === '1';
   }
   return defaultValue;
-}
-
-function getFast(fileConfig: Partial<Config>): boolean {
-  for (const flag of ['--fast', '--lexical-shortlist']) {
-    const value = getArgValue(flag);
-    if (value !== null) return value.toLowerCase() === 'true' || value === '1';
-    if (hasFlag(flag)) return true;
-    if (hasFlag(`--no-${flag.slice(2)}`)) return false;
-  }
-  const value = process.env.MT_FAST ?? process.env.MT_LEXICAL_SHORTLIST;
-  if (value !== undefined) return value.toLowerCase() === 'true' || value === '1';
-  return (fileConfig.fast ?? fileConfig.lexicalShortlist) === true;
 }
 
 export function parseHyMt3Option(raw: unknown): string | false {
@@ -222,21 +208,11 @@ function getHyMt3MemLimit(fileConfig: Partial<Config>): number {
   return parseHyMt3MemLimitOption(fileConfig.hyMt3MemLimit, 0);
 }
 
-function withFastAlias(config: Config): Config {
-  return Object.defineProperty(config, 'lexicalShortlist', {
-    enumerable: true,
-    configurable: true,
-    get: () => config.fast,
-    set: (value: boolean) => { config.fast = value === true; },
-  });
-}
-
 function mergeConfig(current: Config, config: Partial<Config>): Config {
   if (config.workersPerLanguage !== undefined) validateWorkers(config.workersPerLanguage);
-  return withFastAlias({
+  return {
     ...current,
     ...config,
-    fast: config.fast ?? config.lexicalShortlist ?? current.fast,
     hyMt3: config.hyMt3 !== undefined ? parseHyMt3Option(config.hyMt3) : current.hyMt3,
     hyMt3MemLimit: config.hyMt3MemLimit !== undefined
       ? parseHyMt3MemLimitOption(config.hyMt3MemLimit, current.hyMt3MemLimit)
@@ -247,7 +223,7 @@ function mergeConfig(current: Config, config: Partial<Config>): Config {
     hyMt3Url: config.hyMt3Url !== undefined
       ? String(config.hyMt3Url).trim()
       : current.hyMt3Url,
-  });
+  };
 }
 
 function validateWorkers(value: number): number {
@@ -333,7 +309,7 @@ export function getConfig(): Config {
   const modelDir = getString('--model-dir', 'MT_MODEL_DIR', fileConfig.modelDir || defaultModelDir);
   const logDir = getString('--log-dir', 'MT_LOG_DIR', fileConfig.logDir || path.join(homeDir, 'logs'));
 
-  globalConfig = withFastAlias({
+  globalConfig = {
     homeDir,
     configDir,
     modelDir,
@@ -360,8 +336,6 @@ export function getConfig(): Config {
 
     checkUpdate: getBool('--check-update', 'MT_CHECK_UPDATE', fileConfig.checkUpdate ?? true),
 
-    fast: getFast(fileConfig),
-    lexicalShortlist: false,
     cacheSize: getInt('--cache-size', 'MT_CACHE_SIZE', fileConfig.cacheSize ?? 1000),
     hyMt3: getHyMt3(fileConfig),
     hyMt3MemLimit: getHyMt3MemLimit(fileConfig),
@@ -372,7 +346,7 @@ export function getConfig(): Config {
       typeof fileConfig.hyMt3Url === 'string' ? fileConfig.hyMt3Url : '',
       true
     ).trim(),
-  });
+  };
 
   return globalConfig;
 }

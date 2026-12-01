@@ -106,7 +106,7 @@ test('models registry handles offline loading, version selection, filename valid
     };
 
     // 1. Offline mode fails on missing/corrupt cache, then succeeds on valid records.json.
-    setConfig({ configDir: root, modelDir: root, enableOfflineMode: true, lexicalShortlist: false });
+    setConfig({ configDir: root, modelDir: root, enableOfflineMode: true });
     const models = await import('./src/models/records.ts');
     await assert.rejects(() => models.initRecords(), /offline mode/);
     await fs.writeFile(path.join(root, 'records.json'), JSON.stringify({ nope: true }));
@@ -142,7 +142,7 @@ test('models registry handles offline loading, version selection, filename valid
       },
     }));
 
-    setConfig({ configDir: root, modelDir: root, enableOfflineMode: false, lexicalShortlist: false });
+    setConfig({ configDir: root, modelDir: root, enableOfflineMode: false });
     await Promise.all([models.initRecords(), models.initRecords()]);
     assert.equal(fetches, 1);
 

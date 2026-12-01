@@ -11,7 +11,7 @@ async function isolated(script: string) {
   expect(code, stdout + stderr).toBe(0);
 }
 
-test.each(['idle', 'concurrent', 'failure', 'manifest-failure', 'shutdown', 'shutdown-prepare', 'mode', 'workers', 'late-mode', 'late-workers', 'disabled', 'missing-lex', 'empty'])(
+test.each(['idle', 'concurrent', 'failure', 'manifest-failure', 'shutdown', 'shutdown-prepare', 'workers', 'late-workers', 'missing-lex', 'empty'])(
   'startup warmup shares engines, stays local and respects lifecycle: %s', async scenario => isolated(`
     import { mock, spyOn } from 'bun:test';
     import assert from 'node:assert/strict';
@@ -53,8 +53,8 @@ test.each(['idle', 'concurrent', 'failure', 'manifest-failure', 'shutdown', 'shu
         this.identity = model.identity;
         configs.push(config);
         this.backend = {provider:'cpu', runtime:model.lex && process.env.MT_NATIVE_SSRU !== '0' ? 'native-ssru' : 'native-async'};
-        if ((['idle','late-mode','late-workers'].includes(scenario) && instances.length === 2) ||
-          (['concurrent','shutdown','mode','workers'].includes(scenario) && instances.length === 1)) {
+        if ((['idle','late-workers'].includes(scenario) && instances.length === 2) ||
+          (['concurrent','shutdown','workers'].includes(scenario) && instances.length === 1)) {
           enter(); await gate;
         }
         if (scenario === 'failure' && instances.length === 1) throw new Error('invalid local graph');
@@ -77,7 +77,7 @@ test.each(['idle', 'concurrent', 'failure', 'manifest-failure', 'shutdown', 'shu
     mock.module('./src/services/detector.ts', () => ({detectLanguage:async()=> 'en', detectMultipleLanguages:async()=> []}));
     mock.module('./src/utils/cache.ts', () => ({readCache:()=>null, writeCache:()=>{}}));
     const {warmupEngines, translateWithPivot, cleanupAllEngines, getEngineRuntimes} = await import('./src/services/engine.ts');
-    setConfig({modelDir:root, fast:scenario !== 'disabled', workerIdleTimeout:60, workersPerLanguage:2, cacheSize:0, logConsole:false});
+    setConfig({modelDir:root, workerIdleTimeout:60, workersPerLanguage:2, cacheSize:0, logConsole:false});
     const warm = warmupEngines();
     const result = warm.then(() => null, error => error);
     assert.equal(warmupEngines(), warm, 'concurrent startup shares one warmup');
@@ -115,22 +115,21 @@ test.each(['idle', 'concurrent', 'failure', 'manifest-failure', 'shutdown', 'shu
         assert.equal(timers.size, 0);
       } else if (scenario.startsWith('late-')) {
         await entered;
-        setConfig(scenario === 'late-mode' ? {fast:false} : {workersPerLanguage:4});
+        setConfig({workersPerLanguage:4});
         release(); assert.equal(await result, null);
         assert.equal(instances.length,4);
         assert.equal(instances[0].destroyed,1,'earlier prepared models also follow the final configuration');
         assert.equal(instances[1].destroyed,1);
-        assert.ok(prepares.slice(2).every(item=>item.fast === (scenario !== 'late-mode')));
-        assert.ok(configs.slice(2).every(item=>item['max-concurrent-runs'] === (scenario === 'late-workers' ? 4 : 2)));
-        assert.equal(await translateWithPivot('en','de','hello'),scenario === 'late-mode' ? 'standard' : 'fast');
+        assert.ok(prepares.slice(2).every(item=>item.fast === true));
+        assert.ok(configs.slice(2).every(item=>item['max-concurrent-runs'] === 4));
+        assert.equal(await translateWithPivot('en','de','hello'),'fast');
         assert.equal(instances.length,4);
-      } else if (['concurrent','mode','workers'].includes(scenario)) {
+      } else if (['concurrent','workers'].includes(scenario)) {
         await entered;
-        if (scenario === 'mode') setConfig({fast:false});
         if (scenario === 'workers') setConfig({workersPerLanguage:4});
         const request = translateWithPivot('en','de','hello');
         release(); assert.equal(await result, null);
-        assert.equal(await request, scenario === 'mode' ? 'standard' : 'fast');
+        assert.equal(await request, 'fast');
         assert.equal(instances.length, scenario === 'concurrent' ? 2 : 3);
         if (scenario !== 'concurrent') assert.equal(instances[0].destroyed, 1);
         assert.equal(configs.at(-1)['max-concurrent-runs'], scenario === 'workers' ? 4 : 2);
@@ -150,7 +149,7 @@ test.each(['idle', 'concurrent', 'failure', 'manifest-failure', 'shutdown', 'shu
         assert.equal(await result, null);
         assert.equal(instances.length, scenario === 'empty' ? 0 : 2);
         for (const runtime of getEngineRuntimes()) assert.equal(runtime.runtime, 'native-async');
-        if (scenario === 'disabled') assert.ok(prepares.every(item => !item.fast), 'startup respects fast=false');
+        assert.ok(prepares.every(item => item.fast === true), 'startup always uses shortlist');
       }
       assert.ok(prepares.every(item => item.localOnly === true), 'startup cannot download even on conversion repair');
       assert.ok(prepares.every(item => pairs.includes(item.pair)), 'raw-only and unknown directories stay lazy');
@@ -181,7 +180,7 @@ test('default HTTP startup is lazy and loads 0 models until first translation', 
   const probe = createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
-  setConfig({ homeDir: root, configDir: root, modelDir: root, host: '127.0.0.1', port: String(port), checkUpdate: false, fast: false, logConsole: false });
+  setConfig({ homeDir: root, configDir: root, modelDir: root, host: '127.0.0.1', port: String(port), checkUpdate: false, logConsole: false });
   let warmups = 0;
   mock.module('./src/logger/index.ts', () => ({ info: () => {}, debug: () => {}, warn: () => {}, important: () => {}, error: () => {} }));
   mock.module('./src/models/index.ts', () => ({ initRecords: async () => {} }));
@@ -221,7 +220,7 @@ test.each(['ready', 'scan-failure', 'listen-failure', 'signal', 'signal-records'
     const probe = createServer(); probe.listen(0,'127.0.0.1'); await once(probe, 'listening');
     const port = probe.address().port;
     if (scenario !== 'listen-failure') await new Promise(resolve => probe.close(resolve));
-    setConfig({homeDir:root, configDir:root, modelDir:root, host:'127.0.0.1', port:String(port), checkUpdate:false, fast:false});
+    setConfig({homeDir:root, configDir:root, modelDir:root, host:'127.0.0.1', port:String(port), checkUpdate:false});
     let enter, release, cleanups = 0, records = 0, warmups = 0;
     const entered = new Promise(resolve => enter = resolve);
     const gate = new Promise(resolve => release = resolve);
@@ -314,7 +313,7 @@ test('local startup model repair cannot download and a model without lex retains
   }}));
   const records = ['model','vocab'].map(fileType=>({fileType,version:'1',sourceLanguage:'en',targetLanguage:'de',attachment:{filename:fileType+'.zst',location:'unused'}}));
   await writeFile(path.join(root,'records.json'), JSON.stringify({data:records}));
-  setConfig({configDir:root,modelDir:root,fast:true,enableOfflineMode:true,logConsole:false});
+  setConfig({configDir:root,modelDir:root,enableOfflineMode:true,logConsole:false});
   const {initRecords,prepareModel} = await import('./src/models/records.ts');
   await initRecords();
   setConfig({enableOfflineMode:false});

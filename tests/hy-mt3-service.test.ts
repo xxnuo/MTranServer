@@ -127,7 +127,7 @@ test('hyMt3, hyMt3MemLimit, hyMt3Device, and hyMt3Url parse CLI flags, env vars,
     configure({}, { hyMt3: '0' }, []);
     expect(getConfig().hyMt3).toBe(false);
 
-    configure({ hyMt3: '30b' }, { hyMt3: '7b' }, ['--no-hy-mt3']);
+    configure({ hyMt3: '30b' }, { hyMt3: '1.8b' }, ['--no-hy-mt3']);
     expect(getConfig().hyMt3).toBe(false);
 
     configure({ hyMt3: '30b' }, { hyMt3: 'false' }, []);
@@ -336,11 +336,11 @@ test('--download handles --hy-mt3 --download, --download hy-mt3*, and regular Be
       await runDownloadCommand(
         records,
         async (to, from) => { bergamotDownloads.push({ to, from }); },
-        ['node', 'mtran', '--download', 'hy-mt3-7b']
+        ['node', 'mtran', '--download', 'hy-mt-1.8b']
       )
     ).toBe(0);
     expect(prepared[5]).toEqual({
-      spec: '7b',
+      spec: '1.8b',
       modelDir: tempRoot,
       offline: true,
       device: 'cpu',
@@ -698,11 +698,11 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       const applyRes = await fetch(base + '/ui/api/settings/apply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ server: { hyMt3: '7b', hyMt3MemLimit: 4096, hyMt3Device: 'cpu', hyMt3Url: 'https://next.example/hy-mt3' } }),
+        body: JSON.stringify({ server: { hyMt3: '1.8b', hyMt3MemLimit: 4096, hyMt3Device: 'cpu', hyMt3Url: 'https://next.example/hy-mt3' } }),
       });
       assert.equal(applyRes.status, 200);
       const applyJson = await applyRes.json();
-      assert.equal(applyJson.config.server.hyMt3, '7b');
+      assert.equal(applyJson.config.server.hyMt3, '1.8b');
       assert.equal(applyJson.config.server.hyMt3MemLimit, 4096);
       assert.equal(applyJson.config.server.hyMt3Device, 'cpu');
       assert.equal(applyJson.config.server.hyMt3Url, 'https://next.example/hy-mt3');
@@ -713,14 +713,14 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
         service.translateWithPivot('fr', 'de', 'Bonjour dedup', false),
         service.translateWithPivot('fr', 'de', 'Bonjour dedup', false),
       ]);
-      assert.equal(d1, '[hy:7b:fr->de:Bonjour dedup]');
-      assert.equal(d2, '[hy:7b:fr->de:Bonjour dedup]');
+      assert.equal(d1, '[hy:1.8b:fr->de:Bonjour dedup]');
+      assert.equal(d2, '[hy:1.8b:fr->de:Bonjour dedup]');
       assert.equal(hySingleCalls.length, beforeDedupCalls + 1);
 
       // Device change isolates cache key cleanly
       setConfig({ hyMt3Device: 'webgpu' });
       const d3 = await service.translateWithPivot('fr', 'de', 'Bonjour dedup', false);
-      assert.equal(d3, '[hy:7b:fr->de:Bonjour dedup]');
+      assert.equal(d3, '[hy:1.8b:fr->de:Bonjour dedup]');
       assert.equal(hySingleCalls.length, beforeDedupCalls + 2);
       assert.equal(hySingleCalls.at(-1).device, 'webgpu');
 

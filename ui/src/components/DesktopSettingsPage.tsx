@@ -38,7 +38,6 @@ type FormState = {
     maxSentenceLength: string
     checkUpdate: boolean
     cacheSize: string
-    fast: boolean
     hyMt3: string
     hyMt3Device: string
     hyMt3MemLimit: string
@@ -49,7 +48,10 @@ type FormState = {
 
 function normalizeHyMt3SelectValue(value: string | false | undefined): string {
   if (!value) return 'false'
-  if (value === '30b') return '30b-a3b'
+  const lower = value.trim().toLowerCase()
+  if (lower === 'firefox-nmt' || lower === 'mtran' || lower === '7b' || lower === 'hy-mt3-7b') return 'false'
+  if (lower === 'hy-mt-1.8b' || lower === 'hy-mt3-1.8b') return '1.8b'
+  if (lower === '30b' || lower === 'hy-mt-30b-a3b' || lower === 'hy-mt3-30b-a3b') return '30b-a3b'
   return value
 }
 
@@ -71,7 +73,6 @@ function toForm(config: DesktopConfig): FormState {
       maxSentenceLength: String(config.server.maxSentenceLength),
       checkUpdate: config.server.checkUpdate,
       cacheSize: String(config.server.cacheSize),
-      fast: Boolean(config.server.fast),
       hyMt3: normalizeHyMt3SelectValue(config.server.hyMt3),
       hyMt3Device: config.server.hyMt3Device || 'auto',
       hyMt3MemLimit: String(config.server.hyMt3MemLimit ?? 0),
@@ -143,7 +144,6 @@ export function DesktopSettingsPage() {
         maxSentenceLength: toNumber(form.server.maxSentenceLength, config.server.maxSentenceLength),
         checkUpdate: form.server.checkUpdate,
         cacheSize: toNumber(form.server.cacheSize, config.server.cacheSize),
-        fast: form.server.fast,
         hyMt3: form.server.hyMt3 === 'false' ? false : form.server.hyMt3,
         hyMt3Device: form.server.hyMt3Device,
         hyMt3MemLimit: toNumber(form.server.hyMt3MemLimit, config.server.hyMt3MemLimit ?? 0),
@@ -314,11 +314,10 @@ export function DesktopSettingsPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="false">{t('defaultModelAutoMt')}</SelectItem>
-                    <SelectItem value="1.8b">Hy-MT3 1.8B</SelectItem>
-                    <SelectItem value="7b">Hy-MT3 7B</SelectItem>
-                    <SelectItem value="30b-a3b">Hy-MT3 30B-A3B</SelectItem>
-                    {!['false', '1.8b', '7b', '30b-a3b', '30b-q4'].includes(form.server.hyMt3) && (
+                    <SelectItem value="false">{t('defaultModelFirefoxNmt')}</SelectItem>
+                    <SelectItem value="1.8b">{t('defaultModelHy18b')}</SelectItem>
+                    <SelectItem value="30b-a3b">{t('defaultModelHy30b')}</SelectItem>
+                    {!['false', '1.8b', '30b-a3b', '30b-q4'].includes(form.server.hyMt3) && (
                       <SelectItem value={form.server.hyMt3}>{form.server.hyMt3}</SelectItem>
                     )}
                   </SelectContent>
@@ -349,16 +348,6 @@ export function DesktopSettingsPage() {
                 <Input
                   value={form.server.hyMt3MemLimit}
                   onChange={(e) => setForm({ ...form, server: { ...form.server, hyMt3MemLimit: e.target.value } })}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
-                <div>
-                  <div className="text-sm font-medium">{t('fastMode')}</div>
-                  <div className="text-xs text-muted-foreground">{t('fastModeDesc')}</div>
-                </div>
-                <Switch
-                  checked={form.server.fast}
-                  onCheckedChange={(checked) => setForm({ ...form, server: { ...form.server, fast: checked } })}
                 />
               </div>
             </div>

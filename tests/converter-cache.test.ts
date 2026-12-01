@@ -49,18 +49,18 @@ test('default K9 reuses legacy metadata, ignores lex changes, and mode switches 
   const repair = async (): Promise<never> => { throw new Error('reconversion required'); };
   try {
     await writeFile(path.join(target, 'manifest.json'), JSON.stringify(manifest));
-    expect(await ensureConverted(root, pair, { files, records }, repair)).toMatchObject({ identity: 'legacy-k9' });
-    expect((await ensureConverted(root, pair, { files, records }, repair)).lex).toBeUndefined();
+    expect(await ensureConverted(root, pair, { files, records }, repair, false)).toMatchObject({ identity: 'legacy-k9' });
+    expect((await ensureConverted(root, pair, { files, records }, repair, false)).lex).toBeUndefined();
     await expect(ensureConverted(root, pair, { files, records }, repair, true)).rejects.toThrow('reconversion required');
     const { lex, ...withoutLex } = files;
     expect((await ensureConverted(root, pair, { files: withoutLex, records }, repair, true)).identity).toBe('legacy-k9');
     await writeFile(lex, 'fixture');
     await writeFile(path.join(target, 'manifest.json'), JSON.stringify({ ...manifest, identity: 'candidate-graph', conversion: shortlistConversion, sourceRevision: hash([...records].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))), lexSha256: createHash('sha256').update('fixture').digest('hex') }));
     expect((await ensureConverted(root, pair, { files, records }, repair, true)).lex).toBe(lex);
-    await expect(ensureConverted(root, pair, { files, records }, repair)).rejects.toThrow('reconversion required');
+    await expect(ensureConverted(root, pair, { files, records }, repair, false)).rejects.toThrow('reconversion required');
     // Same application version must not turn an unknown converter into a compatible cache.
     await writeFile(path.join(target, 'manifest.json'), JSON.stringify({ ...manifest, mtranserverVersion: VERSION, conversion: undefined, converterRevision: 'unknown' }));
-    await expect(ensureConverted(root, pair, { files, records }, repair)).rejects.toThrow('reconversion required');
+    await expect(ensureConverted(root, pair, { files, records }, repair, false)).rejects.toThrow('reconversion required');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -74,10 +74,10 @@ test('pending conversions coalesce only matching requests and reject concurrent 
   const blocked = new Promise<void>(resolve => { release = resolve; });
   const repair = async (): Promise<never> => { await blocked; throw new Error('stopped fixture'); };
   try {
-    const first = ensureConverted(root, 'en_de', source, repair);
-    expect(ensureConverted(root, 'en_de', source, repair)).toBe(first);
+    const first = ensureConverted(root, 'en_de', source, repair, false);
+    expect(ensureConverted(root, 'en_de', source, repair, false)).toBe(first);
     await expect(ensureConverted(root, 'en_de', source, repair, true)).rejects.toThrow('Conflicting conversion');
-    await expect(ensureConverted(root, 'en_de', { files, records: [{ fileType: 'model' }] }, repair)).rejects.toThrow('Conflicting conversion');
+    await expect(ensureConverted(root, 'en_de', { files, records: [{ fileType: 'model' }] }, repair, false)).rejects.toThrow('Conflicting conversion');
     release();
     await expect(first).rejects.toThrow('stopped fixture');
     await expect(ensureConverted(root, 'en_de', source, repair, true)).rejects.toThrow('stopped fixture');

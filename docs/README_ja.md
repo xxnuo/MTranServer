@@ -145,16 +145,18 @@ mtranserver --offline
 | `--languages [絞り込み]` | ダウンロードできる方向を一覧表示 |
 | `--worker-idle-timeout <秒>` | アイドル後にエンジンを解放。既定は 60 |
 | `--cache-size <件数>` | 最近の訳文をキャッシュ。既定は 1000。`0` で無効 |
-| `--fast` / `--no-fast` | Fast を有効化。既定は無効。誤訳が増える場合があります |
+| `--hy-mt3 [variant]` | Hy-MT を既定バックエンドに設定（例: `1.8b`, `30b-a3b`） |
 | `--api-token <トークン>` | API アクセストークン |
 
 環境変数とその他のオプションは [API_ja.md](API_ja.md) を参照するか、`mtranserver --help` を実行してください。
 
 ## 性能
 
+Firefox NMT（`firefox-nmt`）は Lexical Shortlist とネイティブ SSRU を既定で有効化します（`.lex` が無い言語ペアは標準 K9 にフォールバック）。非 Fast モードの復元手順は [restore-non-fast-nmt.md](restore-non-fast-nmt.md) を参照してください。
+
 AMD Ryzen 9 9950X（4 CPU クォータ、3 GiB メモリ、CPU のみ、キャッシュ無効）で HTTP を 3 回測定した中央値です。詳細は [CPU 比較テスト](benchmarks/cpu-comparison-2026-11-23.md)と[最適化レポート](benchmarks/performance-optimization-2026-11-23.md)を参照してください。ms は低いほど、回/秒は高いほど良好です。
 
-| 方向 | 入力 | 同時実行 | 通常 | Fast |
+| 方向 | 入力 | 同時実行 | 標準 K9（参考） | 既定（Fast / SSRU） |
 | --- | --- | --- | --- | --- |
 | 英 → 中 | 短文 | 1 | 1.6 ms | **1.4 ms** |
 | 英 → 中 | 段落 | 1 | 4.5 ms | **3.8 ms** |
@@ -165,12 +167,7 @@ AMD Ryzen 9 9950X（4 CPU クォータ、3 GiB メモリ、CPU のみ、キャ�
 | 英 → 中 | 短文 | 8 | 1212 回/秒 | **1974 回/秒** |
 | 中 → 英 | 短文 | 8 | 1125 回/秒 | **2134 回/秒** |
 
-英中・中英の両モデルを読み込んだ状態の RSS メモリ：通常 約 442 MiB（起動 0.98 s）、Fast 約 506 MiB（起動 0.78 s）。
-
-長文は文単位の並列翻訳と連続バッチスケジューリングに対応しています（[2026-11-23 CPU 比較](benchmarks/cpu-comparison-2026-11-23.md)・[最適化レポート](benchmarks/performance-optimization-2026-11-23.md)）。`--fast` で Fast を有効にできます。誤訳が増える可能性があるため、既定では無効です。[訳文比較](../tests/fixtures/translation-quality-regressions.json)。
-
-- デスクトップ：翻訳精度を優先する通常モードを推奨します。GPU アクセラレーションに対応し、適した処理では専用 GPU が CPU の数倍高速になる可能性があります。
-- サーバー：安定したスループットと速度を重視する Fast モードを推奨します。複数の CPU 命令セットによる高速化を利用できます。
+英中・中英の両モデルを読み込んだ状態の RSS メモリは約 506 MiB（起動 0.78 s）です。[訳文比較](../tests/fixtures/translation-quality-regressions.json)。
 
 ## 類似プロジェクト
 
