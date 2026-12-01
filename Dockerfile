@@ -93,4 +93,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=vulkan-builder /native/dist/vulkan ./vulkan
 
+FROM docker.io/nvidia/cuda:12.8.1-devel-ubuntu22.04 AS cuda-builder
+ARG CUDA_GENCODE="-gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_87,code=sm_87 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_120,code=sm_120"
+WORKDIR /native
+COPY native/hy-mt3 ./native/hy-mt3
+RUN mkdir -p /native/dist/cuda && \
+    nvcc -O3 -std=c++17 ${CUDA_GENCODE} native/hy-mt3/cuda_llm.cu -o /native/dist/cuda/hy-mt3-cuda-worker && \
+    test -x /native/dist/cuda/hy-mt3-cuda-worker
+
+FROM runtime AS cuda
+COPY --from=cuda-builder /native/dist/cuda ./cuda
+
 FROM runtime AS cpu
