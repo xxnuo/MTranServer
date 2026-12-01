@@ -9,6 +9,7 @@ function findNvcc(): string | null {
   const candidates = [
     process.env.NVCC,
     'nvcc',
+    '/opt/cuda/bin/nvcc',
     '/usr/local/cuda/bin/nvcc',
     ...(process.platform === 'win32' && process.env.CUDA_PATH
       ? [path.join(process.env.CUDA_PATH, 'bin/nvcc.exe')]
