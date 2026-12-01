@@ -5,11 +5,21 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
-function findGlslc(): string | null {
-  const candidates = [process.env.GLSLC, '/usr/bin/glslc', 'glslc'].filter((c): c is string => !!c);
-  for (const cmd of candidates) {
+interface ShaderCompiler {
+  cmd: string;
+  kind: 'glslc' | 'glslangValidator';
+}
+
+function findShaderCompiler(): ShaderCompiler | null {
+  const glslcCandidates = [process.env.GLSLC, '/usr/bin/glslc', 'glslc'].filter((c): c is string => !!c);
+  for (const cmd of glslcCandidates) {
     const res = spawnSync(cmd, ['--version'], { stdio: 'ignore' });
-    if (res.status === 0) return cmd;
+    if (res.status === 0) return { cmd, kind: 'glslc' };
+  }
+  const glslangCandidates = [process.env.GLSLANG_VALIDATOR, '/usr/bin/glslangValidator', 'glslangValidator'].filter((c): c is string => !!c);
+  for (const cmd of glslangCandidates) {
+    const res = spawnSync(cmd, ['--version'], { stdio: 'ignore' });
+    if (res.status === 0) return { cmd, kind: 'glslangValidator' };
   }
   return null;
 }
@@ -23,7 +33,7 @@ function findCompiler(): string | null {
   return null;
 }
 
-function compileShadersToHeader(glslc: string, shaderDir: string, outHeaderPath: string): void {
+function compileShadersToHeader(compiler: ShaderCompiler, shaderDir: string, outHeaderPath: string): void {
   const files = readdirSync(shaderDir)
     .filter(f => f.endsWith('.comp'))
     .sort();
@@ -55,6 +65,19 @@ function compileShadersToHeader(glslc: string, shaderDir: string, outHeaderPath:
     lines.push('');
   };
 
+  const compileOne = (srcPath: string, spvPath: string, defs: string[] = []) => {
+    const args = compiler.kind === 'glslc'
+      ? ['--target-env=vulkan1.3', '-O', ...defs, srcPath, '-o', spvPath]
+      : ['-V', '--target-env', 'vulkan1.3', ...defs, '-o', spvPath, srcPath];
+    const comp = spawnSync(compiler.cmd, args, {
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    if (comp.status !== 0) {
+      throw new Error(`${compiler.kind} failed for ${path.basename(srcPath)}: ${comp.stderr || comp.stdout}`);
+    }
+  };
+
   for (const file of files) {
     const name = file.replace(/\.comp$/, '').replace(/[^a-zA-Z0-9_]/g, '_');
     const srcPath = path.join(shaderDir, file);
@@ -62,25 +85,13 @@ function compileShadersToHeader(glslc: string, shaderDir: string, outHeaderPath:
       for (const tm of [4, 8, 16]) {
         const vName = `${name}_tm${tm}`;
         const spvPath = path.join(tmpSpvDir, `${vName}.spv`);
-        const comp = spawnSync(glslc, ['--target-env=vulkan1.3', '-O', `-DTM=${tm}`, srcPath, '-o', spvPath], {
-          encoding: 'utf8',
-          timeout: 30_000,
-        });
-        if (comp.status !== 0) {
-          throw new Error(`glslc failed for ${file} TM=${tm}: ${comp.stderr || comp.stdout}`);
-        }
+        compileOne(srcPath, spvPath, [`-DTM=${tm}`]);
         emitSpv(vName, spvPath);
       }
       continue;
     }
     const spvPath = path.join(tmpSpvDir, `${name}.spv`);
-    const comp = spawnSync(glslc, ['--target-env=vulkan1.3', '-O', srcPath, '-o', spvPath], {
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
-    if (comp.status !== 0) {
-      throw new Error(`glslc failed for ${file}: ${comp.stderr || comp.stdout}`);
-    }
+    compileOne(srcPath, spvPath);
     emitSpv(name, spvPath);
   }
 
@@ -94,9 +105,9 @@ export function buildHyMt3Vulkan(required = false): string | null {
   const stagingDir = `${outputDir}.hy-mt3-build-${process.pid}`;
 
   try {
-    const glslc = findGlslc();
-    if (!glslc) {
-      throw new Error('glslc not found (install shaderc / glslc)');
+    const shaderCompiler = findShaderCompiler();
+    if (!shaderCompiler) {
+      throw new Error('glslc / glslangValidator not found (install shaderc or glslang-tools)');
     }
     const cxx = findCompiler();
     if (!cxx) {
@@ -106,7 +117,7 @@ export function buildHyMt3Vulkan(required = false): string | null {
     mkdirSync(stagingDir, { recursive: true });
     const shaderDir = path.join(root, 'native/hy-mt3/vulkan_shaders');
     const spvHeader = path.join(stagingDir, 'vulkan_shaders_spv.h');
-    compileShadersToHeader(glslc, shaderDir, spvHeader);
+    compileShadersToHeader(shaderCompiler, shaderDir, spvHeader);
 
     const stagedBin = path.join(stagingDir, workerName);
     const source = path.join(root, 'native/hy-mt3/vulkan_llm.cc');
@@ -133,19 +144,23 @@ export function buildHyMt3Vulkan(required = false): string | null {
       throw new Error(compile.error?.message || compile.stderr.trim() || compile.stdout.trim() || 'Vulkan worker compilation failed');
     }
 
-    const checkArgs = ['--check'];
-    if (process.env.MTRAN_VULKAN_DEVICE) {
-      checkArgs.push('--device', process.env.MTRAN_VULKAN_DEVICE);
-    }
-    const check = spawnSync(stagedBin, checkArgs, { encoding: 'utf8', timeout: 30_000 });
-    if (check.status !== 0 || !check.stdout.trim().startsWith('GPU_RUNTIME_OK')) {
-      throw new Error(check.error?.message || check.stderr.trim() || check.stdout.trim() || 'Vulkan self-check failed');
+    let checkOut = 'check skipped';
+    if (process.env.HY_MT3_VULKAN_SKIP_CHECK !== '1') {
+      const checkArgs = ['--check'];
+      if (process.env.MTRAN_VULKAN_DEVICE) {
+        checkArgs.push('--device', process.env.MTRAN_VULKAN_DEVICE);
+      }
+      const check = spawnSync(stagedBin, checkArgs, { encoding: 'utf8', timeout: 30_000 });
+      if (check.status !== 0 || !check.stdout.trim().startsWith('GPU_RUNTIME_OK')) {
+        throw new Error(check.error?.message || check.stderr.trim() || check.stdout.trim() || 'Vulkan self-check failed');
+      }
+      checkOut = check.stdout.trim();
     }
 
     mkdirSync(outputDir, { recursive: true });
     renameSync(stagedBin, outputBin);
     rmSync(stagingDir, { recursive: true, force: true });
-    console.log(`[hy-mt3-vulkan] Built ${path.relative(root, outputBin)} (${check.stdout.trim()})`);
+    console.log(`[hy-mt3-vulkan] Built ${path.relative(root, outputBin)} (${checkOut})`);
     return outputBin;
   } catch (error) {
     rmSync(stagingDir, { recursive: true, force: true });

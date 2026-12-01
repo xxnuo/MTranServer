@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { buildCuda } from './build-cuda';
+import { buildHyMt3Cuda } from './build-hy-mt3-cuda';
+import { buildHyMt3Metal } from './build-hy-mt3-metal';
+import { buildHyMt3Vulkan } from './build-hy-mt3-vulkan';
 import { buildMetal } from './build-metal';
 import { collectNative } from './collect-native';
 import { verifyBundle } from './prepare-ort-macos-x64';
@@ -94,6 +97,9 @@ fs.copyFileSync('native/onnx-async/LICENSE.onnxruntime', 'dist/licenses/onnxrunt
 
 buildMetal();
 buildCuda();
+buildHyMt3Metal(false);
+buildHyMt3Cuda(false);
+buildHyMt3Vulkan(false);
 
 console.log('Building UI...');
 if (!fs.existsSync('ui/node_modules')) {

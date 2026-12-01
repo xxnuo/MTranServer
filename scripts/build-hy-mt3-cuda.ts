@@ -74,15 +74,19 @@ export function buildHyMt3Cuda(required = false): string | null {
       throw new Error(compile.error?.message || compile.stderr.trim() || compile.stdout.trim() || 'nvcc compilation failed');
     }
 
-    const check = spawnSync(stagedBin, ['--check'], { encoding: 'utf8', timeout: 30_000 });
-    if (check.status !== 0 || !check.stdout.trim().startsWith('GPU_RUNTIME_OK')) {
-      throw new Error(check.error?.message || check.stderr.trim() || check.stdout.trim() || 'CUDA self-check failed');
+    let checkOut = 'check skipped';
+    if (process.env.HY_MT3_CUDA_SKIP_CHECK !== '1') {
+      const check = spawnSync(stagedBin, ['--check'], { encoding: 'utf8', timeout: 30_000 });
+      if (check.status !== 0 || !check.stdout.trim().startsWith('GPU_RUNTIME_OK')) {
+        throw new Error(check.error?.message || check.stderr.trim() || check.stdout.trim() || 'CUDA self-check failed');
+      }
+      checkOut = check.stdout.trim();
     }
 
     mkdirSync(outputDir, { recursive: true });
     renameSync(stagedBin, outputBin);
     rmSync(stagingDir, { recursive: true, force: true });
-    console.log(`[hy-mt3-cuda] Built ${path.relative(root, outputBin)} (${check.stdout.trim()})`);
+    console.log(`[hy-mt3-cuda] Built ${path.relative(root, outputBin)} (${checkOut})`);
     return outputBin;
   } catch (error) {
     rmSync(stagingDir, { recursive: true, force: true });
