@@ -210,8 +210,35 @@ export type HyMt3DraftBatchProvider = (
   texts: string[]
 ) => Promise<(string | undefined)[]>;
 
+export interface HyMt3GlossaryEntry {
+  source: string;
+  target: string;
+}
+
+export type HyMt3GlossaryInput = Record<string, string> | HyMt3GlossaryEntry[];
+
+export interface HyMt3ChatMessage {
+  role: 'system' | 'developer' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface HyMt3ChatOptions {
+  maxTokens?: number;
+  repetitionPenalty?: number;
+  targetLangHint?: string;
+}
+
+export interface HyMt3ChatResult {
+  text: string;
+  promptTokens: number;
+  completionTokens: number;
+}
+
 export interface HyMt3TranslateOptions {
   html?: boolean;
+  glossary?: HyMt3GlossaryInput;
+  context?: string;
+  maxTokens?: number;
 }
 
 export interface PrepareHyMt3ModelOptions {
@@ -250,6 +277,7 @@ export interface GetSharedHyMt3EngineOptions {
   customOps?: boolean;
   device?: HyMt3DeviceMode;
   url?: string;
+  idleTimeoutSec?: number;
   draftProvider?: HyMt3DraftProvider;
   draftBatchProvider?: HyMt3DraftBatchProvider;
 }
@@ -257,6 +285,7 @@ export interface GetSharedHyMt3EngineOptions {
 export interface HyMt3ServiceEngine {
   readonly identity: string;
   readonly backend: HyMt3RuntimeInfo;
+  readonly busy?: boolean;
   translateAsync(
     fromLang: string,
     toLang: string,
@@ -269,5 +298,9 @@ export interface HyMt3ServiceEngine {
     texts: string[],
     options?: HyMt3TranslateOptions
   ): Promise<string[]>;
+  generateChatAsync?(
+    messages: HyMt3ChatMessage[],
+    options?: HyMt3ChatOptions
+  ): Promise<HyMt3ChatResult>;
   destroy(): Promise<void>;
 }

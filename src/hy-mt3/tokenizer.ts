@@ -3,9 +3,10 @@ import {
   buildHyMt3PromptParts,
   buildTargetShortlist,
   buildVocabShortlistIndex,
+  normalizeGlossaryPairs,
   type VocabShortlistIndex,
 } from './languages.js';
-import type { HyMt3ArchitectureConfig } from './types.js';
+import type { HyMt3ArchitectureConfig, HyMt3ChatMessage, HyMt3GlossaryInput } from './types.js';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: false });
@@ -185,6 +186,7 @@ export class HyMt3Tokenizer {
   private readonly bpeCache = new Map<string, number[]>();
   private readonly regexes: readonly RegExp[];
   private readonly prefixCache = new Map<string, Int32Array>();
+  private readonly customPrefixCache = new Map<string, Int32Array>();
   private readonly shortlistIndex: VocabShortlistIndex;
   private readonly roleSuffixIds: Int32Array;
   private readonly templatePrefix: string;
@@ -551,20 +553,48 @@ export class HyMt3Tokenizer {
     return result;
   }
 
+  private getCachedCustomPrefix(prefixText: string): Int32Array {
+    let ids = this.customPrefixCache.get(prefixText);
+    if (ids) return ids;
+    ids = this.encode(prefixText, { parseSpecial: true });
+    if (this.customPrefixCache.size >= 256) {
+      const oldest = this.customPrefixCache.keys().next().value;
+      if (oldest !== undefined) this.customPrefixCache.delete(oldest);
+    }
+    this.customPrefixCache.set(prefixText, ids);
+    return ids;
+  }
+
   encodeTranslationPrompt(
     fromLang: string,
     toLang: string,
     sourceText: string,
-    preEncodedSourceIds?: Int32Array
+    preEncodedSourceIds?: Int32Array,
+    options?: { glossary?: HyMt3GlossaryInput; context?: string }
   ): HyMt3PromptTokens {
-    const { instruction, useChinesePrompt, targetEntry } = buildHyMt3PromptParts(fromLang, toLang);
-    const cacheKey = `${useChinesePrompt ? 'zh' : 'en'}:${targetEntry.code}`;
-    let prefixIds = this.prefixCache.get(cacheKey);
-    if (!prefixIds) {
-      const prefixText = `${this.templatePrefix}${instruction}`;
-      prefixIds = this.encode(prefixText, { parseSpecial: true });
-      this.prefixCache.set(cacheKey, prefixIds);
+    const glossaryPairs = normalizeGlossaryPairs(options?.glossary);
+    const contextText = typeof options?.context === 'string' ? options.context.trim() : '';
+    const hasCustomPrompt = glossaryPairs.length > 0 || contextText.length > 0;
+
+    let prefixIds: Int32Array;
+    if (!hasCustomPrompt) {
+      const { instruction, useChinesePrompt, targetEntry } = buildHyMt3PromptParts(fromLang, toLang);
+      const cacheKey = `${useChinesePrompt ? 'zh' : 'en'}:${targetEntry.code}`;
+      const cached = this.prefixCache.get(cacheKey);
+      if (cached) {
+        prefixIds = cached;
+      } else {
+        prefixIds = this.encode(`${this.templatePrefix}${instruction}`, { parseSpecial: true });
+        this.prefixCache.set(cacheKey, prefixIds);
+      }
+    } else {
+      const { instruction } = buildHyMt3PromptParts(fromLang, toLang, {
+        glossary: options?.glossary,
+        context: contextText,
+      });
+      prefixIds = this.getCachedCustomPrefix(`${this.templatePrefix}${instruction}`);
     }
+
     const sourceIds = preEncodedSourceIds ?? this.encodePlain(sourceText);
     const suffixIds = new Int32Array(sourceIds.length + this.roleSuffixIds.length);
     suffixIds.set(sourceIds, 0);
@@ -574,6 +604,86 @@ export class HyMt3Tokenizer {
       suffixIds,
       sourceIds,
       templateKind: this.templateKind,
+    };
+  }
+
+  encodeChatPrompt(messages: HyMt3ChatMessage[]): {
+    prefixKey: string;
+    prefixIds: Int32Array;
+    suffixIds: Int32Array;
+    userIds: Int32Array;
+    promptTokens: number;
+  } {
+    const systemParts: string[] = [];
+    const turns: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const msg of messages) {
+      if (!msg || typeof msg.content !== 'string') continue;
+      if (msg.role === 'system' || msg.role === 'developer') {
+        const trimmed = msg.content.trim();
+        if (trimmed) systemParts.push(trimmed);
+      } else if (msg.role === 'user' || msg.role === 'assistant') {
+        turns.push({ role: msg.role, content: msg.content });
+      }
+    }
+
+    const systemText = systemParts.join('\n\n');
+    const lastUserIdx = (() => {
+      for (let i = turns.length - 1; i >= 0; i--) {
+        if (turns[i].role === 'user') return i;
+      }
+      return -1;
+    })();
+    const lastUserContent = lastUserIdx >= 0 ? turns[lastUserIdx].content : '';
+
+    let prefixStr = this.templatePrefix;
+    let userBody = lastUserContent;
+
+    if (turns.length <= 1) {
+      if (systemText) {
+        prefixStr = `${this.templatePrefix}${systemText}\n\n`;
+      } else {
+        const headerMatch = lastUserContent.match(/^([^\n]{4,240}[:：]\s*\n+)([\s\S]+)$/);
+        if (headerMatch) {
+          prefixStr = `${this.templatePrefix}${headerMatch[1]}`;
+          userBody = headerMatch[2];
+        }
+      }
+    } else {
+      const prefixChunks: string[] = [this.templatePrefix];
+      if (systemText) prefixChunks.push(`${systemText}\n\n`);
+      const turnEnd = this.templateKind === '7b'
+        ? '<|eos|>'
+        : (this.tokenToId.has('<｜hy_place▁holder▁no▁2｜>')
+          ? '<｜hy_place▁holder▁no▁2｜>'
+          : (this.tokens[this.eosTokenId] ?? ''));
+      const userTag = this.templateKind === '7b' ? '<|startoftext|>' : '<｜hy_User｜>';
+      const limit = lastUserIdx >= 0 ? lastUserIdx : turns.length;
+      for (let i = 0; i < limit; i++) {
+        const turn = turns[i];
+        if (turn.role === 'user') {
+          prefixChunks.push(turn.content, this.templateSuffix);
+        } else {
+          prefixChunks.push(turn.content, turnEnd, userTag);
+        }
+      }
+      if (lastUserIdx < 0 && turns.length > 0 && turns[turns.length - 1].role === 'assistant') {
+        userBody = '';
+      }
+      prefixStr = prefixChunks.join('');
+    }
+
+    const prefixIds = this.getCachedCustomPrefix(prefixStr);
+    const userIds = this.encodePlain(userBody);
+    const suffixIds = new Int32Array(userIds.length + this.roleSuffixIds.length);
+    suffixIds.set(userIds, 0);
+    suffixIds.set(this.roleSuffixIds, userIds.length);
+
+    return {
+      prefixKey: prefixStr,
+      prefixIds,
+      suffixIds,
+      userIds,
+      promptTokens: prefixIds.length + suffixIds.length,
     };
   }
 

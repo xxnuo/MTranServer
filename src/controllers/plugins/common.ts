@@ -64,9 +64,13 @@ export async function translatePluginText(
   from: string,
   to: string,
   text: string,
-  html = false
+  html = false,
+  options?: import('@/services/engine.js').TranslateServiceOptions
 ): Promise<string> {
   const { translateWithPivot } = await getServices();
+  if (options) {
+    return translateWithPivot(from, to, text, html, options);
+  }
   return translateWithPivot(from, to, text, html);
 }
 
@@ -77,9 +81,13 @@ export async function translatePluginBatch(
   from: string,
   to: string,
   texts: string[],
-  html = false
+  html = false,
+  options?: import('@/services/engine.js').TranslateServiceOptions
 ): Promise<string[]> {
   const { translateBatchWithPivot } = await getServices();
+  if (options) {
+    return translateBatchWithPivot(from, to, texts, html, options);
+  }
   return translateBatchWithPivot(from, to, texts, html);
 }
 

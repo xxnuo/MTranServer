@@ -44,7 +44,7 @@ test.each(['records-exit', 'records-restart', 'prepare-exit', 'prepare-restart',
       initRecords:async()=>{ if (++records === 1 && scenario.startsWith('records-')) { enter(); await gate; } },
       hasLanguagePair:()=>true,
       prepareModel:async(_to,_from,_version,fast,localOnly)=>{
-        assert.equal(localOnly,true);
+        assert.equal(localOnly, scenario.startsWith('records-') ? undefined : true);
         if (++prepares === 1 && scenario.startsWith('prepare-')) { enter(); await gate; }
         const identity = fast ? 'fast' : 'standard';
         await writeFile(path.join(root,'en_de/manifest.json'),JSON.stringify({identity}));
@@ -61,7 +61,7 @@ test.each(['records-exit', 'records-restart', 'prepare-exit', 'prepare-restart',
       starts++;
       assert.equal(options.handleSignals,false);
       signals.push(options.signal);
-      return startServer(options);
+      return startServer({ ...options, warmup: !scenario.startsWith('records-') });
     }}));
     const {getDefaultDesktopConfig} = await import('./desktop/config.js');
     const {startServerWithConfig,stopServerInstance,getServerStatus} = await import('./desktop/server.js');
@@ -88,8 +88,9 @@ test.each(['records-exit', 'records-restart', 'prepare-exit', 'prepare-restart',
         assert.equal(starts,2);
         assert.equal(server.listening,true);
         assert.equal(getServerStatus(),'running');
-        assert.equal(live,1);
+        assert.equal(live, scenario.startsWith('records-') ? 0 : 1);
         assert.equal(await translateWithPivot('en','de','hello'),'standard');
+        assert.equal(live, 1);
         const response = await fetch('http://127.0.0.1:'+server.address().port+'/health');
         assert.deepEqual(await response.json(),{status:'ok'});
       } else {

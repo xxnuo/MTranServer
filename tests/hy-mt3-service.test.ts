@@ -581,17 +581,16 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       if (!server.listening) await once(server, 'listening');
       const base = 'http://127.0.0.1:' + server.address().port;
 
-      // Warmup preloaded Hy-MT3 engine and exposed it in /ui/api/settings engines
-      assert.ok(activeRuntime !== null);
-      const settingsRes = await fetch(base + '/ui/api/settings');
-      assert.equal(settingsRes.status, 200);
-      const settingsJson = await settingsRes.json();
-      assert.equal(settingsJson.config.server.hyMt3, '1.8b');
-      assert.equal(settingsJson.config.server.hyMt3MemLimit, 2048);
-      assert.equal(settingsJson.config.server.hyMt3Device, 'cuda');
-      assert.equal(settingsJson.config.server.hyMt3Url, 'https://custom.example/hy-mt3');
-      assert.ok(settingsJson.engines.some(e => e.engine === 'hy-mt3' && e.runtime === 'native-cuda'));
-      assert.deepEqual(seenEngineOptions[0], { spec: '1.8b', device: 'cuda', url: 'https://custom.example/hy-mt3' });
+      // Startup is lazy: 0 engines preloaded until first translation request
+      assert.equal(activeRuntime, null);
+      const beforeSettingsRes = await fetch(base + '/ui/api/settings');
+      assert.equal(beforeSettingsRes.status, 200);
+      const beforeSettingsJson = await beforeSettingsRes.json();
+      assert.equal(beforeSettingsJson.config.server.hyMt3, '1.8b');
+      assert.equal(beforeSettingsJson.config.server.hyMt3MemLimit, 2048);
+      assert.equal(beforeSettingsJson.config.server.hyMt3Device, 'cuda');
+      assert.equal(beforeSettingsJson.config.server.hyMt3Url, 'https://custom.example/hy-mt3');
+      assert.equal(beforeSettingsJson.engines.length, 0);
 
       // /languages returns 102 languages and 102*101 pairs
       const langsRes = await fetch(base + '/languages');
@@ -600,7 +599,7 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       assert.equal(langsJson.languages.length, 102);
       assert.equal(langsJson.pairs.length, 102 * 101);
 
-      // Direct non-pivot ja -> fr routing (only 1 call, no English pivot)
+      // Direct non-pivot ja -> fr routing lazy-loads Hy-MT3 on first request (only 1 call, no English pivot)
       const jaFrRes = await fetch(base + '/translate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -610,6 +609,12 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
       assert.deepEqual(await jaFrRes.json(), { result: '[hy:1.8b:ja->fr:こんにちは]' });
       assert.equal(hySingleCalls.length, 1);
       assert.equal(draftResults[0].draft, undefined);
+      assert.ok(activeRuntime !== null);
+      assert.deepEqual(seenEngineOptions[0], { spec: '1.8b', device: 'cuda', url: 'https://custom.example/hy-mt3' });
+      const afterSettingsRes = await fetch(base + '/ui/api/settings');
+      assert.equal(afterSettingsRes.status, 200);
+      const afterSettingsJson = await afterSettingsRes.json();
+      assert.ok(afterSettingsJson.engines.some(e => e.engine === 'hy-mt3' && e.runtime === 'native-cuda'));
 
       // html=true and zh-tr -> zh-Hant + fullwidthZhPunctuation
       const htmlRes = await fetch(base + '/translate', {

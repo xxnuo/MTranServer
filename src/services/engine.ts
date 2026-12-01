@@ -8,7 +8,9 @@ import { getConfig, getEffectiveHyMt3Device, type Config } from '@/config/index.
 import {
   cleanupSharedHyMt3Engine,
   getSharedHyMt3Engine,
-  getSharedHyMt3RuntimeInfo,
+  getSharedHyMt3RuntimeInfos,
+  isHyMt3LanguageSupported,
+  type HyMt3GlossaryInput,
   type HyMt3ServiceEngine,
 } from '@/hy-mt3-bridge.js';
 import * as logger from '@/logger/index.js';
@@ -147,21 +149,60 @@ export async function getHyMt3DraftBatch(
   }
 }
 
-function ensureHyMt3Engine(config: Config = getConfig()): Promise<HyMt3ServiceEngine> {
+export interface TranslateServiceOptions {
+  backend?: 'auto' | 'bergamot' | 'hy-mt3';
+  variantSpec?: string;
+  glossary?: HyMt3GlossaryInput;
+  context?: string;
+}
+
+function resolveHyMt3SpecForLlm(config: Config, variantSpec?: string): string | false | undefined {
+  if (!variantSpec) return config.hyMt3 || '1.8b';
+  if (typeof config.hyMt3 === 'string' && config.hyMt3) {
+    const base = path.basename(config.hyMt3).toLowerCase();
+    const norm = variantSpec.toLowerCase();
+    if (config.hyMt3.toLowerCase() === norm || base === `hy-mt3-${norm}`) {
+      return config.hyMt3;
+    }
+  }
+  return variantSpec;
+}
+
+function ensureHyMt3Engine(config: Config = getConfig(), variantSpec?: string): Promise<HyMt3ServiceEngine> {
   return getSharedHyMt3Engine({
-    spec: config.hyMt3,
+    spec: resolveHyMt3SpecForLlm(config, variantSpec),
     modelDir: config.modelDir,
     offline: config.enableOfflineMode,
     memLimitMb: config.hyMt3MemLimit,
     device: getEffectiveHyMt3Device(config.hyMt3Device),
     url: config.hyMt3Url || undefined,
+    idleTimeoutSec: config.workerIdleTimeout,
     draftProvider: hyMt3DraftProvider,
     draftBatchProvider: getHyMt3DraftBatch,
   });
 }
 
-function getHyMt3CacheScope(hyMt3Engine: HyMt3ServiceEngine, config: Config): string {
-  return `hy-mt3:${hyMt3Engine.identity}:${config.hyMt3}:${getEffectiveHyMt3Device(config.hyMt3Device)}`;
+export function getHyMt3EngineForLlm(variantSpec?: string): Promise<HyMt3ServiceEngine> {
+  return ensureHyMt3Engine(getConfig(), variantSpec);
+}
+
+function serializePromptExtrasForCache(options?: TranslateServiceOptions): string {
+  if (!options?.glossary && !options?.context?.trim()) return '';
+  const glossaryNorm = Array.isArray(options.glossary)
+    ? options.glossary
+    : options.glossary && typeof options.glossary === 'object'
+      ? Object.entries(options.glossary).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      : undefined;
+  return `|p=${JSON.stringify({ g: glossaryNorm, c: options.context?.trim() ?? '' })}`;
+}
+
+function getHyMt3CacheScope(
+  hyMt3Engine: HyMt3ServiceEngine,
+  config: Config,
+  options?: TranslateServiceOptions
+): string {
+  const specLabel = options?.variantSpec || config.hyMt3 || '1.8b';
+  return `hy-mt3:${hyMt3Engine.identity}:${specLabel}:${getEffectiveHyMt3Device(config.hyMt3Device)}${serializePromptExtrasForCache(options)}`;
 }
 
 function formatChinesePunctuation(text: string, toLang: string, isHTML: boolean, enabled: boolean): string {
@@ -174,9 +215,30 @@ function formatChinesePunctuation(text: string, toLang: string, isHTML: boolean,
   return text.replace(zhCommaGlobal, '，');
 }
 
-function needsPivotTranslation(fromLang: string, toLang: string): boolean {
+function shouldUseHyMt3Backend(config: Config, options?: TranslateServiceOptions): boolean {
+  if (options?.backend === 'bergamot') return false;
+  if (options?.backend === 'hy-mt3') return true;
+  return Boolean(config.hyMt3);
+}
+
+function needsPivotTranslation(
+  fromLang: string,
+  toLang: string,
+  backendMode: 'auto' | 'bergamot' | 'hy-mt3' = 'auto'
+): boolean {
   if (fromLang === 'en' || toLang === 'en') {
     return false;
+  }
+
+  if (backendMode === 'hy-mt3') {
+    return !(fromLang !== toLang && isHyMt3LanguageSupported(fromLang) && isHyMt3LanguageSupported(toLang));
+  }
+
+  if (backendMode === 'bergamot') {
+    const hasBergamot = typeof models.hasBergamotLanguagePair === 'function'
+      ? models.hasBergamotLanguagePair(fromLang, toLang)
+      : models.hasLanguagePair(fromLang, toLang);
+    return !hasBergamot;
   }
 
   if (models.hasLanguagePair(fromLang, toLang)) {
@@ -465,11 +527,17 @@ function runHyMt3Batch(
   fromLang: string,
   toLang: string,
   texts: string[],
-  isHTML: boolean
+  isHTML: boolean,
+  options?: TranslateServiceOptions
 ): Promise<string[]> {
+  const hyOpts = {
+    html: isHTML,
+    ...(options?.glossary !== undefined ? { glossary: options.glossary } : {}),
+    ...(options?.context !== undefined ? { context: options.context } : {}),
+  };
   return typeof engine.translateBatchAsync === 'function'
-    ? engine.translateBatchAsync(fromLang, toLang, texts, { html: isHTML })
-    : Promise.all(texts.map(text => engine.translateAsync(fromLang, toLang, text, { html: isHTML })));
+    ? engine.translateBatchAsync(fromLang, toLang, texts, hyOpts)
+    : Promise.all(texts.map(text => engine.translateAsync(fromLang, toLang, text, hyOpts)));
 }
 
 async function translateCachedText(
@@ -571,12 +639,18 @@ async function translateSingleLanguageText(
   fromLang: string,
   toLang: string,
   text: string,
-  isHTML: boolean
+  isHTML: boolean,
+  options?: TranslateServiceOptions
 ): Promise<string> {
   const config = getConfig();
-  if (config.hyMt3) {
-    const hyMt3Engine = await ensureHyMt3Engine(config);
-    const cacheScope = getHyMt3CacheScope(hyMt3Engine, config);
+  if (shouldUseHyMt3Backend(config, options)) {
+    const hyMt3Engine = await ensureHyMt3Engine(config, options?.variantSpec);
+    const cacheScope = getHyMt3CacheScope(hyMt3Engine, config, options);
+    const hyOpts = {
+      html: isHTML,
+      ...(options?.glossary !== undefined ? { glossary: options.glossary } : {}),
+      ...(options?.context !== undefined ? { context: options.context } : {}),
+    };
     return translateCachedText(
       hyMt3Engine,
       fromLang,
@@ -584,7 +658,7 @@ async function translateSingleLanguageText(
       text,
       isHTML,
       cacheScope,
-      input => hyMt3Engine.translateAsync(fromLang, toLang, input, { html: isHTML })
+      input => hyMt3Engine.translateAsync(fromLang, toLang, input, hyOpts)
     );
   }
   const engine = await getOrCreateSingleEngine(fromLang, toLang, text);
@@ -603,15 +677,16 @@ async function translateSingleLanguageBatch(
   fromLang: string,
   toLang: string,
   texts: string[],
-  isHTML: boolean
+  isHTML: boolean,
+  options?: TranslateServiceOptions
 ): Promise<string[]> {
   if (texts.length === 0) return [];
-  if (texts.length === 1) return [await translateSingleLanguageText(fromLang, toLang, texts[0], isHTML)];
+  if (texts.length === 1) return [await translateSingleLanguageText(fromLang, toLang, texts[0], isHTML, options)];
 
   const config = getConfig();
-  if (config.hyMt3) {
-    const hyMt3Engine = await ensureHyMt3Engine(config);
-    const cacheScope = getHyMt3CacheScope(hyMt3Engine, config);
+  if (shouldUseHyMt3Backend(config, options)) {
+    const hyMt3Engine = await ensureHyMt3Engine(config, options?.variantSpec);
+    const cacheScope = getHyMt3CacheScope(hyMt3Engine, config, options);
     return translateCachedBatch(
       hyMt3Engine,
       fromLang,
@@ -619,7 +694,7 @@ async function translateSingleLanguageBatch(
       texts,
       isHTML,
       cacheScope,
-      inputs => runHyMt3Batch(hyMt3Engine, fromLang, toLang, inputs, isHTML)
+      inputs => runHyMt3Batch(hyMt3Engine, fromLang, toLang, inputs, isHTML, options)
     );
   }
 
@@ -639,30 +714,35 @@ async function translateSegmentBatch(
   fromLang: string,
   toLang: string,
   texts: string[],
-  isHTML: boolean
+  isHTML: boolean,
+  options?: TranslateServiceOptions
 ): Promise<string[]> {
   if (fromLang === toLang) return texts;
-  if (!needsPivotTranslation(fromLang, toLang)) return translateSingleLanguageBatch(fromLang, toLang, texts, isHTML);
-  const intermediate = await translateSingleLanguageBatch(fromLang, 'en', texts, isHTML);
-  return translateSingleLanguageBatch('en', toLang, intermediate, isHTML);
+  const backendMode = options?.backend ?? 'auto';
+  if (!needsPivotTranslation(fromLang, toLang, backendMode)) {
+    return translateSingleLanguageBatch(fromLang, toLang, texts, isHTML, options);
+  }
+  const intermediate = await translateSingleLanguageBatch(fromLang, 'en', texts, isHTML, options);
+  return translateSingleLanguageBatch('en', toLang, intermediate, isHTML, options);
 }
 
 export async function translateBatchWithPivot(
   fromLang: string,
   toLang: string,
   texts: string[],
-  isHTML: boolean = false
+  isHTML: boolean = false,
+  options?: TranslateServiceOptions
 ): Promise<string[]> {
   if (texts.length === 0) return [];
-  if (texts.length === 1) return [await translateWithPivot(fromLang, toLang, texts[0], isHTML)];
+  if (texts.length === 1) return [await translateWithPivot(fromLang, toLang, texts[0], isHTML, options)];
 
   let results: string[];
   if (fromLang !== 'auto' && fromLang === toLang) {
     results = [...texts];
   } else if (fromLang !== 'auto') {
-    results = await translateSegmentBatch(fromLang, toLang, texts, isHTML);
+    results = await translateSegmentBatch(fromLang, toLang, texts, isHTML, options);
   } else if (isHTML) {
-    results = await Promise.all(texts.map(text => translateWithPivot(fromLang, toLang, text, true)));
+    results = await Promise.all(texts.map(text => translateWithPivot(fromLang, toLang, text, true, options)));
   } else {
     const config = getConfig();
     const detected = await Promise.all(texts.map(async text => {
@@ -687,13 +767,13 @@ export async function translateBatchWithPivot(
         indices.push(i);
       } else {
         complexPromises.push(
-          translateWithPivot(fromLang, toLang, item.text, false).then(res => { out[i] = res; })
+          translateWithPivot(fromLang, toLang, item.text, false, options).then(res => { out[i] = res; })
         );
       }
     }
     const groupPromises = [...groups.entries()].map(async ([lang, indices]) => {
       const batchTexts = indices.map(idx => texts[idx]);
-      const batchOut = await translateSegmentBatch(lang, toLang, batchTexts, false);
+      const batchOut = await translateSegmentBatch(lang, toLang, batchTexts, false, options);
       for (let j = 0; j < indices.length; j++) out[indices[j]] = batchOut[j];
     });
     await Promise.all([...groupPromises, ...complexPromises]);
@@ -709,25 +789,28 @@ async function translateSegment(
   fromLang: string,
   toLang: string,
   text: string,
-  isHTML: boolean
+  isHTML: boolean,
+  options?: TranslateServiceOptions
 ): Promise<string> {
   if (fromLang === toLang) {
     return text;
   }
 
-  if (!needsPivotTranslation(fromLang, toLang)) {
-    return translateSingleLanguageText(fromLang, toLang, text, isHTML);
+  const backendMode = options?.backend ?? 'auto';
+  if (!needsPivotTranslation(fromLang, toLang, backendMode)) {
+    return translateSingleLanguageText(fromLang, toLang, text, isHTML, options);
   }
 
-  const intermediateText = await translateSingleLanguageText(fromLang, 'en', text, isHTML);
-  return translateSingleLanguageText('en', toLang, intermediateText, isHTML);
+  const intermediateText = await translateSingleLanguageText(fromLang, 'en', text, isHTML, options);
+  return translateSingleLanguageText('en', toLang, intermediateText, isHTML, options);
 }
 
 export async function translateWithPivot(
   fromLang: string,
   toLang: string,
   text: string,
-  isHTML: boolean = false
+  isHTML: boolean = false,
+  options?: TranslateServiceOptions
 ): Promise<string> {
   logger.debug(
     `TranslateWithPivot: ${fromLang} -> ${toLang}, text length: ${text.length}, isHTML: ${isHTML}`
@@ -739,7 +822,7 @@ export async function translateWithPivot(
   if (fromLang !== 'auto' && fromLang === toLang) {
     result = text;
   } else if (fromLang !== 'auto') {
-    result = await translateSegment(fromLang, toLang, text, isHTML);
+    result = await translateSegment(fromLang, toLang, text, isHTML, options);
   } else if (isHTML) {
     const parts: string[] = [];
     const visit = (node: any) => {
@@ -750,7 +833,7 @@ export async function translateWithPivot(
     visit(parseFragment(text));
     const language = await detectLanguage(parts.join(' '));
     if (!language) throw new Error('Failed to detect source language');
-    result = language === toLang ? text : await translateSegment(language, toLang, text, true);
+    result = language === toLang ? text : await translateSegment(language, toLang, text, true, options);
   } else {
     const segments = await detectMultipleLanguages(text);
 
@@ -773,10 +856,10 @@ export async function translateWithPivot(
       } else if (!isHTML) {
         config = config ?? getConfig();
         result = text.length > config.maxSentenceLength
-          ? await translateLongText(effectiveFromLang, toLang, text)
-          : await translateSegment(effectiveFromLang, toLang, text, isHTML);
+          ? await translateLongText(effectiveFromLang, toLang, text, options)
+          : await translateSegment(effectiveFromLang, toLang, text, isHTML, options);
       } else {
-        result = await translateSegment(effectiveFromLang, toLang, text, isHTML);
+        result = await translateSegment(effectiveFromLang, toLang, text, isHTML, options);
       }
     } else {
       logger.debug(`Detected ${segments.length} language segments`);
@@ -784,7 +867,7 @@ export async function translateWithPivot(
         segments.map(async seg => {
           if (seg.language === toLang) return seg.text;
           try {
-            return await translateSegment(seg.language, toLang, seg.text, isHTML);
+            return await translateSegment(seg.language, toLang, seg.text, isHTML, options);
           } catch (error) {
             if (isGenerationLimitError(error)) throw error;
             logger.error(`Failed to translate segment: ${error}`);
@@ -819,7 +902,8 @@ export async function translateWithPivot(
 async function translateLongText(
   fromLang: string,
   toLang: string,
-  text: string
+  text: string,
+  options?: TranslateServiceOptions
 ): Promise<string> {
   logger.debug(`Splitting long text (${text.length} chars) into sentences`);
 
@@ -830,13 +914,13 @@ async function translateLongText(
   if (segments.length === 0) return '';
 
   try {
-    const translated = await translateSegmentBatch(fromLang, toLang, segments, false);
+    const translated = await translateSegmentBatch(fromLang, toLang, segments, false, options);
     return translated.join('');
   } catch {
     const results = await Promise.all(
       segments.map(async (segment, i) => {
         try {
-          return await translateSegment(fromLang, toLang, segment, false);
+          return await translateSegment(fromLang, toLang, segment, false, options);
         } catch (error) {
           if (isGenerationLimitError(error)) throw error;
           logger.error(`Failed to translate sentence ${i + 1}: ${error}`);
@@ -848,20 +932,234 @@ async function translateLongText(
   }
 }
 
+export interface AvailableModelCard {
+  id: string;
+  object: 'model';
+  created: number;
+  owned_by: string;
+  type: 'llm' | 'mt';
+  backend: 'hy-mt3' | 'bergamot';
+  local: boolean;
+  loaded: boolean;
+  default: boolean;
+  variant?: string;
+  arch?: string;
+  from?: string;
+  to?: string;
+}
+
+const BUILTIN_HY_VARIANTS: Array<{ id: string; variant: string; dir: string }> = [
+  { id: 'hy-mt3-1.8b', variant: '1.8b', dir: 'hy-mt3-1.8b' },
+  { id: 'hy-mt3-7b', variant: '7b', dir: 'hy-mt3-7b' },
+  { id: 'hy-mt3-30b-a3b', variant: '30b-a3b', dir: 'hy-mt3-30b-a3b' },
+];
+
+export async function listAvailableModels(
+  options: { includeRemotePairs?: boolean } = {}
+): Promise<AvailableModelCard[]> {
+  const config = getConfig();
+  const created = Math.floor(Date.now() / 1000);
+  const loadedHyInfos = getSharedHyMt3RuntimeInfos();
+  const loadedHyVariants = new Set(loadedHyInfos.map(r => r.variant.toLowerCase()));
+  const loadedHyDirs = new Set(loadedHyInfos.map(r => path.basename(path.dirname(r.modelPath)).toLowerCase()));
+
+  const localHyDirs = new Map<string, { arch?: string; variant?: string }>();
+  const localBergamotPairs = new Set<string>();
+
+  const entries = await readdir(config.modelDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = path.join(config.modelDir, entry.name, 'manifest.json');
+    try {
+      const raw = await readFile(manifestPath, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        schema?: unknown;
+        variant?: unknown;
+        arch?: unknown;
+        config?: { arch?: unknown; modelType?: unknown };
+      };
+      if (parsed?.schema === 1 && typeof parsed?.config?.modelType === 'string') {
+        const arch = typeof parsed.arch === 'string'
+          ? parsed.arch
+          : (typeof parsed.config?.arch === 'string' ? parsed.config.arch : undefined);
+        const variant = typeof parsed.variant === 'string' ? parsed.variant : undefined;
+        localHyDirs.set(entry.name, { arch, variant });
+        continue;
+      }
+      if (VALID_PAIR_RE.test(entry.name)) {
+        localBergamotPairs.add(entry.name);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  const defaultHyVariant = typeof config.hyMt3 === 'string'
+    ? (config.hyMt3.toLowerCase().startsWith('hy-mt3-')
+        ? config.hyMt3.slice('hy-mt3-'.length)
+        : (config.hyMt3.toLowerCase() === 'hy-mt3' ? '1.8b' : config.hyMt3))
+    : '1.8b';
+  const defaultHyIsCustom = Boolean(
+    typeof config.hyMt3 === 'string' && (config.hyMt3.includes('/') || config.hyMt3.includes('\\'))
+  );
+  const defaultHyDirName = defaultHyIsCustom && typeof config.hyMt3 === 'string'
+    ? path.basename(config.hyMt3)
+    : `hy-mt3-${defaultHyVariant === '30b' ? '30b-a3b' : defaultHyVariant}`;
+
+  const seen = new Set<string>();
+  const cards: AvailableModelCard[] = [];
+  const push = (card: AvailableModelCard) => {
+    if (!card.id || seen.has(card.id)) return;
+    seen.add(card.id);
+    cards.push(card);
+  };
+
+  const hasLoadedBergamot = engines.size > 0;
+  const hasAnyLocalBergamot = localBergamotPairs.size > 0;
+
+  push({
+    id: 'mtran',
+    object: 'model',
+    created,
+    owned_by: 'mtranserver',
+    type: 'mt',
+    backend: 'bergamot',
+    local: hasAnyLocalBergamot,
+    loaded: hasLoadedBergamot,
+    default: !config.hyMt3,
+  });
+
+  push({
+    id: 'bergamot',
+    object: 'model',
+    created,
+    owned_by: 'mozilla',
+    type: 'mt',
+    backend: 'bergamot',
+    local: hasAnyLocalBergamot,
+    loaded: hasLoadedBergamot,
+    default: false,
+  });
+
+  const defaultHyLoaded = loadedHyInfos.length > 0 && (
+    loadedHyVariants.has(defaultHyVariant.toLowerCase()) ||
+    loadedHyDirs.has(defaultHyDirName.toLowerCase()) ||
+    (defaultHyVariant === '30b' && loadedHyVariants.has('30b-a3b'))
+  );
+
+  push({
+    id: 'hy-mt3',
+    object: 'model',
+    created,
+    owned_by: 'tencent',
+    type: 'llm',
+    backend: 'hy-mt3',
+    local: localHyDirs.has(defaultHyDirName),
+    loaded: defaultHyLoaded,
+    default: Boolean(config.hyMt3),
+    variant: defaultHyVariant,
+  });
+
+  for (const preset of BUILTIN_HY_VARIANTS) {
+    const localMeta = localHyDirs.get(preset.dir);
+    const isLoaded = loadedHyVariants.has(preset.variant) || loadedHyDirs.has(preset.dir);
+    const isDefault = Boolean(
+      config.hyMt3 && (
+        defaultHyVariant.toLowerCase() === preset.variant ||
+        (preset.variant === '30b-a3b' && defaultHyVariant.toLowerCase() === '30b')
+      )
+    );
+    push({
+      id: preset.id,
+      object: 'model',
+      created,
+      owned_by: 'tencent',
+      type: 'llm',
+      backend: 'hy-mt3',
+      local: Boolean(localMeta),
+      loaded: isLoaded,
+      default: isDefault,
+      variant: localMeta?.variant ?? preset.variant,
+      ...(localMeta?.arch ? { arch: localMeta.arch } : {}),
+    });
+  }
+
+  for (const [dirName, meta] of [...localHyDirs.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const id = dirName;
+    const isLoaded = loadedHyDirs.has(dirName.toLowerCase()) ||
+      Boolean(meta.variant && loadedHyVariants.has(meta.variant.toLowerCase()));
+    push({
+      id,
+      object: 'model',
+      created,
+      owned_by: 'tencent',
+      type: 'llm',
+      backend: 'hy-mt3',
+      local: true,
+      loaded: isLoaded,
+      default: Boolean(defaultHyIsCustom && dirName === defaultHyDirName),
+      variant: meta.variant ?? dirName,
+      ...(meta.arch ? { arch: meta.arch } : {}),
+    });
+  }
+
+  for (const pair of [...localBergamotPairs].sort()) {
+    const [from, to] = pair.split('_');
+    push({
+      id: `mtran:${from}->${to}`,
+      object: 'model',
+      created,
+      owned_by: 'mtranserver',
+      type: 'mt',
+      backend: 'bergamot',
+      local: true,
+      loaded: engines.has(`${from}-${to}`),
+      default: false,
+      from,
+      to,
+    });
+  }
+
+  if (options.includeRemotePairs && models.globalRecords?.data) {
+    const remotePairs = new Set<string>();
+    for (const record of models.globalRecords.data) {
+      if (record.sourceLanguage && record.targetLanguage) {
+        remotePairs.add(`${record.sourceLanguage}_${record.targetLanguage}`);
+      }
+    }
+    for (const pair of [...remotePairs].sort()) {
+      const [from, to] = pair.split('_');
+      push({
+        id: `mtran:${from}->${to}`,
+        object: 'model',
+        created,
+        owned_by: 'mtranserver',
+        type: 'mt',
+        backend: 'bergamot',
+        local: localBergamotPairs.has(pair),
+        loaded: engines.has(`${from}-${to}`),
+        default: false,
+        from,
+        to,
+      });
+    }
+  }
+
+  return cards;
+}
+
 export function getEngineRuntimes() {
   const runtimes: Array<Record<string, unknown>> = [...engines.values()].map(
     ({ fromLang, toLang, engine }) => ({ from: fromLang, to: toLang, ...engine.backend })
   );
-  if (getConfig().hyMt3) {
-    const hyMt3Runtime = getSharedHyMt3RuntimeInfo();
-    if (hyMt3Runtime) {
-      runtimes.unshift({
-        from: 'auto',
-        to: 'multi',
-        engine: 'hy-mt3',
-        ...hyMt3Runtime,
-      });
-    }
+  const hyRuntimes = getSharedHyMt3RuntimeInfos();
+  for (let i = hyRuntimes.length - 1; i >= 0; i--) {
+    runtimes.unshift({
+      from: 'auto',
+      to: 'multi',
+      engine: 'hy-mt3',
+      ...hyRuntimes[i],
+    });
   }
   return runtimes;
 }

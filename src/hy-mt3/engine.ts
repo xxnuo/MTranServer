@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createNativeLlmSession, hasNativeLlm } from '../core/native-llm.js';
 import * as logger from '../logger/index.js';
+import { normalizeGlossaryPairs } from './languages.js';
 import { prepareHyMt3Model, resolveHyMt3Variant } from './model-manager.js';
 import {
   HyMt3Tokenizer,
@@ -15,9 +16,13 @@ import {
 } from './tokenizer.js';
 import type {
   GetSharedHyMt3EngineOptions,
+  HyMt3ChatMessage,
+  HyMt3ChatOptions,
+  HyMt3ChatResult,
   HyMt3DeviceMode,
   HyMt3DraftBatchProvider,
   HyMt3DraftProvider,
+  HyMt3GlossaryInput,
   HyMt3Provider,
   HyMt3RuntimeInfo,
   HyMt3RuntimeKind,
@@ -557,15 +562,26 @@ interface SegmentInput {
 }
 
 interface CoalesceItem extends SegmentInput {
+  preEncodedSuffixIds?: Int32Array;
+  maxTokens?: number;
+  repetitionPenalty?: number;
   resolve: (out: string) => void;
   reject: (err: unknown) => void;
+  onChatComplete?: (text: string, completionTokens: number) => void;
 }
 
-interface CoalesceGroup {
+interface WaveSpec {
+  kind: 'translate' | 'chat';
   fromLang: string;
   toLang: string;
+  glossary?: HyMt3GlossaryInput;
+  context?: string;
+  chatPrefixIds?: Int32Array;
+  targetLangHint?: string;
   items: CoalesceItem[];
 }
+
+interface CoalesceGroup extends WaveSpec {}
 
 interface PreparedWave {
   items: CoalesceItem[];
@@ -577,9 +593,17 @@ interface PreparedWave {
   batchRequest?: TranslateBatchBackendRequest;
 }
 
+function buildPromptOptionsKey(glossary?: HyMt3GlossaryInput, context?: string): string {
+  const pairs = normalizeGlossaryPairs(glossary);
+  const ctx = typeof context === 'string' ? context.trim() : '';
+  if (pairs.length === 0 && !ctx) return '';
+  return `${JSON.stringify(pairs)}\0${ctx}`;
+}
+
 export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   readonly identity: string;
   readonly backend: HyMt3RuntimeInfo;
+  public lastActiveAt = Date.now();
 
   private readonly maxBatch: number;
   private closing = false;
@@ -594,6 +618,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   private preppedWave: PreparedWave | null = null;
   private hwRunning = false;
   private hwPromise: Promise<void> | null = null;
+
+  get busy(): boolean {
+    return this.hwRunning || this.prepRunning || this.preppedWave !== null || this.groupQueue.length > 0;
+  }
 
   constructor(
     private readonly prepared: PreparedHyMt3Model,
@@ -655,7 +683,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     return false;
   }
 
-  private popNextWave(): { fromLang: string; toLang: string; items: CoalesceItem[] } | null {
+  private popNextWave(): WaveSpec | null {
     while (this.groupQueue.length > 0) {
       const key = this.groupQueue.shift()!;
       const group = this.pendingGroups.get(key);
@@ -667,27 +695,108 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         group.items.sort((a, b) => a.sourceIds.length - b.sourceIds.length);
         const items = group.items.splice(0, this.maxBatch);
         this.groupQueue.push(key);
-        return { fromLang: group.fromLang, toLang: group.toLang, items };
+        return {
+          kind: group.kind,
+          fromLang: group.fromLang,
+          toLang: group.toLang,
+          glossary: group.glossary,
+          context: group.context,
+          chatPrefixIds: group.chatPrefixIds,
+          targetLangHint: group.targetLangHint,
+          items,
+        };
       }
       this.pendingGroups.delete(key);
-      return { fromLang: group.fromLang, toLang: group.toLang, items: group.items };
+      return group;
     }
     return null;
   }
 
-  private async buildPreparedWave(
-    fromLang: string,
-    toLang: string,
-    items: CoalesceItem[]
-  ): Promise<PreparedWave> {
-    const repPenalty =
+  private async buildPreparedWave(wave: WaveSpec): Promise<PreparedWave> {
+    const { items, fromLang, toLang, glossary, context } = wave;
+    const defaultRepPenalty =
       this.prepared.config.recommendedRepetitionPenalty ??
       (this.prepared.config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
+
+    if (wave.kind === 'chat') {
+      const sharedPrefixIds = wave.chatPrefixIds!;
+      const repPenalty = items[0]?.repetitionPenalty ?? defaultRepPenalty;
+      if (items.length === 1) {
+        const item = items[0];
+        const shortlistIds = wave.targetLangHint
+          ? this.tokenizer.buildShortlist(wave.targetLangHint, item.sourceIds)
+          : null;
+        const maxNewTokens = Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(128, item.sourceIds.length * 4 + 64)));
+        return {
+          items,
+          order: [0],
+          sharedPrefixIds,
+          shortlistIds,
+          repetitionPenalty: repPenalty,
+          singleRequest: {
+            prefixIds: sharedPrefixIds,
+            suffixIds: item.preEncodedSuffixIds!,
+            shortlistIds,
+            penalizedIds: null,
+            eosTokenId: this.tokenizer.eosTokenId,
+            stopTokenIds: this.tokenizer.stopTokenIds,
+            maxNewTokens,
+            repetitionPenalty: repPenalty,
+            draftIds: null,
+            ngramSpeculative: true,
+            specDraftLen: 8,
+          },
+        };
+      }
+
+      let totalSourceLen = 0;
+      for (let i = 0; i < items.length; i++) totalSourceLen += items[i].sourceIds.length;
+      const unionSourceIds = new Int32Array(totalSourceLen);
+      let unionOff = 0;
+      const rawItems: TranslateBatchBackendItem[] = new Array(items.length);
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        unionSourceIds.set(item.sourceIds, unionOff);
+        unionOff += item.sourceIds.length;
+        rawItems[i] = {
+          suffixIds: item.preEncodedSuffixIds!,
+          draftIds: null,
+          maxNewTokens: Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(128, item.sourceIds.length * 4 + 64))),
+        };
+      }
+      const order = Array.from({ length: items.length }, (_, idx) => idx);
+      order.sort((a, b) => rawItems[a].suffixIds.length - rawItems[b].suffixIds.length);
+      const sortedItems = order.map(idx => rawItems[idx]);
+      const shortlistIds = wave.targetLangHint
+        ? this.tokenizer.buildShortlist(wave.targetLangHint, unionSourceIds)
+        : null;
+      return {
+        items,
+        order,
+        sharedPrefixIds,
+        shortlistIds,
+        repetitionPenalty: repPenalty,
+        batchRequest: {
+          sharedPrefixIds,
+          items: sortedItems,
+          shortlistIds,
+          eosTokenId: this.tokenizer.eosTokenId,
+          stopTokenIds: this.tokenizer.stopTokenIds,
+          repetitionPenalty: repPenalty,
+          ngramSpeculative: true,
+          specDraftLen: 8,
+        },
+      };
+    }
+
+    const repPenalty = defaultRepPenalty;
+    const promptOpts = (glossary || context) ? { glossary, context } : undefined;
     const firstPrompt = this.tokenizer.encodeTranslationPrompt(
       fromLang,
       toLang,
       items[0].content,
-      items[0].sourceIds
+      items[0].sourceIds,
+      promptOpts
     );
     const sharedPrefixIds = firstPrompt.prefixIds;
     const draftTexts = await this.resolveDraftTexts(
@@ -701,7 +810,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const shortlistIds = this.tokenizer.buildShortlist(toLang, item.sourceIds);
       const draftText = draftTexts[0];
       const draftIds = draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
-      const maxNewTokens = Math.min(4096, Math.max(64, item.sourceIds.length * 4 + 64));
+      const maxNewTokens = Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(64, item.sourceIds.length * 4 + 64)));
       return {
         items,
         order: [0],
@@ -738,10 +847,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const prompt =
         i === 0
           ? firstPrompt
-          : this.tokenizer.encodeTranslationPrompt(fromLang, toLang, item.content, item.sourceIds);
+          : this.tokenizer.encodeTranslationPrompt(fromLang, toLang, item.content, item.sourceIds, promptOpts);
       const draftText = draftTexts[i];
       const draftIds = draftText && draftText.trim() ? this.tokenizer.encodePlain(draftText) : null;
-      const maxNewTokens = Math.min(4096, Math.max(64, item.sourceIds.length * 4 + 64));
+      const maxNewTokens = Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(64, item.sourceIds.length * 4 + 64)));
       rawItems[i] = {
         suffixIds: prompt.suffixIds,
         draftIds,
@@ -791,15 +900,18 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           const outTokens = await this.session.translate(wave.singleRequest);
           const item = wave.items[0];
           const decoded = this.tokenizer.decode(outTokens, { skipSpecialTokens: true });
-          item.resolve(item.before + decoded + item.after);
+          if (item.onChatComplete) item.onChatComplete(decoded, outTokens.length);
+          else item.resolve(item.before + decoded + item.after);
         } else {
           const tokenOutputs = await this.session.translateBatch(wave.batchRequest!);
           for (let k = 0; k < wave.order.length; k++) {
             const item = wave.items[wave.order[k]];
-            const decoded = this.tokenizer.decode(tokenOutputs[k] ?? new Int32Array(0), {
+            const outTokens = tokenOutputs[k] ?? new Int32Array(0);
+            const decoded = this.tokenizer.decode(outTokens, {
               skipSpecialTokens: true,
             });
-            item.resolve(item.before + decoded + item.after);
+            if (item.onChatComplete) item.onChatComplete(decoded, outTokens.length);
+            else item.resolve(item.before + decoded + item.after);
           }
         }
       } catch (error) {
@@ -815,6 +927,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   }
 
   private onHardwareIdle(): void {
+    this.lastActiveAt = Date.now();
     if (this.closing) {
       if (this.preppedWave) {
         const leftover = this.preppedWave;
@@ -846,7 +959,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     this.prepRunning = true;
     const prepRun = (async () => {
       try {
-        const wave = await this.buildPreparedWave(next.fromLang, next.toLang, next.items);
+        const wave = await this.buildPreparedWave(next);
         if (this.closing) {
           this.rejectWave(wave.items, new Error('Hy-MT3 engine is closing'));
           return;
@@ -893,29 +1006,92 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   private enqueueCoalescedSegment(
     fromLang: string,
     toLang: string,
-    segment: SegmentInput
+    segment: SegmentInput,
+    options: HyMt3TranslateOptions = {}
   ): Promise<string> {
     if (this.closing) {
       return Promise.reject(new Error('Hy-MT3 engine is closing'));
     }
-    const key = `${fromLang}\0${toLang}`;
+    this.lastActiveAt = Date.now();
+    const extraKey = buildPromptOptionsKey(options.glossary, options.context);
+    const key = extraKey ? `${fromLang}\0${toLang}\0${extraKey}` : `${fromLang}\0${toLang}`;
     return new Promise<string>((resolve, reject) => {
       let group = this.pendingGroups.get(key);
       if (!group) {
         group = {
+          kind: 'translate',
           fromLang,
           toLang,
+          ...(extraKey ? { glossary: options.glossary, context: options.context } : {}),
           items: [],
         };
         this.pendingGroups.set(key, group);
         this.groupQueue.push(key);
       }
-      group.items.push({ ...segment, resolve, reject });
+      group.items.push({
+        ...segment,
+        ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+        resolve,
+        reject,
+      });
       this.maybeSchedulePrep();
     });
   }
 
-  private async translatePlain(fromLang: string, toLang: string, text: string): Promise<string> {
+  generateChatAsync(
+    messages: HyMt3ChatMessage[],
+    options: HyMt3ChatOptions = {}
+  ): Promise<HyMt3ChatResult> {
+    if (this.closing) {
+      return Promise.reject(new Error('Hy-MT3 engine is closing'));
+    }
+    this.lastActiveAt = Date.now();
+    const encoded = this.tokenizer.encodeChatPrompt(messages);
+    const repKey = options.repetitionPenalty ?? '';
+    const langKey = options.targetLangHint ?? '';
+    const key = `chat\0${encoded.prefixKey}\0${langKey}\0${repKey}`;
+    return new Promise<HyMt3ChatResult>((resolve, reject) => {
+      let group = this.pendingGroups.get(key);
+      if (!group) {
+        group = {
+          kind: 'chat',
+          fromLang: 'auto',
+          toLang: langKey || 'auto',
+          chatPrefixIds: encoded.prefixIds,
+          targetLangHint: options.targetLangHint,
+          items: [],
+        };
+        this.pendingGroups.set(key, group);
+        this.groupQueue.push(key);
+      }
+      group.items.push({
+        before: '',
+        content: '',
+        after: '',
+        sourceIds: encoded.userIds,
+        preEncodedSuffixIds: encoded.suffixIds,
+        maxTokens: options.maxTokens,
+        repetitionPenalty: options.repetitionPenalty,
+        resolve: () => {},
+        reject,
+        onChatComplete: (text, completionTokens) => {
+          resolve({
+            text,
+            promptTokens: encoded.promptTokens,
+            completionTokens,
+          });
+        },
+      });
+      this.maybeSchedulePrep();
+    });
+  }
+
+  private async translatePlain(
+    fromLang: string,
+    toLang: string,
+    text: string,
+    options: HyMt3TranslateOptions = {}
+  ): Promise<string> {
     if (!text) return '';
     const split = splitOuterWhitespace(text);
     if (!split) return text;
@@ -929,7 +1105,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         content,
         after,
         sourceIds: probeIds,
-      });
+      }, options);
     }
 
     const sentences = [...sentenceSegmenter.segment(content)].map(s => s.segment);
@@ -941,14 +1117,14 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           content,
           after,
           sourceIds: probeIds,
-        });
+        }, options);
       }
-      const left = await this.translatePlain(fromLang, toLang, content.slice(0, mid));
-      const right = await this.translatePlain(fromLang, toLang, content.slice(mid));
+      const left = await this.translatePlain(fromLang, toLang, content.slice(0, mid), options);
+      const right = await this.translatePlain(fromLang, toLang, content.slice(mid), options);
       return before + left + right + after;
     }
 
-    const parts = await this.translateBatchAsync(fromLang, toLang, sentences, { html: false });
+    const parts = await this.translateBatchAsync(fromLang, toLang, sentences, { ...options, html: false });
     return before + parts.join('') + after;
   }
 
@@ -961,10 +1137,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     if (this.closing) throw new Error('Hy-MT3 engine is closing');
     if (options.html) {
       return translateHtmlPreservingStructure(text, texts =>
-        this.translateBatchAsync(fromLang, toLang, texts, { html: false })
+        this.translateBatchAsync(fromLang, toLang, texts, { ...options, html: false })
       );
     }
-    return this.translatePlain(fromLang, toLang, text);
+    return this.translatePlain(fromLang, toLang, text, options);
   }
 
   async translateBatchAsync(
@@ -979,7 +1155,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       return Promise.all(
         texts.map(t =>
           translateHtmlPreservingStructure(t, sub =>
-            this.translateBatchAsync(fromLang, toLang, sub, { html: false })
+            this.translateBatchAsync(fromLang, toLang, sub, { ...options, html: false })
           )
         )
       );
@@ -1006,9 +1182,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           content: split.content,
           after: split.after,
           sourceIds: probeIds,
-        });
+        }, options);
       } else {
-        tasks[i] = this.translatePlain(fromLang, toLang, text);
+        tasks[i] = this.translatePlain(fromLang, toLang, text, options);
       }
     }
 
@@ -1304,22 +1480,90 @@ export async function createHyMt3Engine(
   );
 }
 
-let sharedEngine: HyMt3EngineImpl | null = null;
-let sharedEngineKey = '';
-let sharedLoading: { key: string; promise: Promise<HyMt3EngineImpl> } | null = null;
+interface SharedHyMt3Entry {
+  key: string;
+  engine: HyMt3EngineImpl;
+  lastUsedAt: number;
+  timer?: NodeJS.Timeout;
+  timerTimeoutMs?: number;
+  touched?: boolean;
+}
+
+const sharedEngines = new Map<string, SharedHyMt3Entry>();
+const sharedLoadings = new Map<string, Promise<HyMt3EngineImpl>>();
+
+function touchSharedIdleTimer(entry: SharedHyMt3Entry, timeoutMs: number): void {
+  if (timeoutMs <= 0) {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+      entry.timerTimeoutMs = undefined;
+    }
+    entry.touched = false;
+    return;
+  }
+  if (entry.timer && entry.timerTimeoutMs === timeoutMs) {
+    entry.touched = true;
+    return;
+  }
+  resetSharedIdleTimer(entry, timeoutMs);
+}
+
+function resetSharedIdleTimer(entry: SharedHyMt3Entry, timeoutMs: number): void {
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+  }
+  entry.timer = undefined;
+  entry.timerTimeoutMs = undefined;
+  entry.touched = false;
+  if (timeoutMs <= 0) return;
+
+  entry.timerTimeoutMs = timeoutMs;
+  entry.timer = setTimeout(() => {
+    if (sharedEngines.get(entry.key) !== entry) return;
+    if (entry.engine.busy || entry.touched) {
+      entry.lastUsedAt = Math.max(entry.lastUsedAt, entry.engine.lastActiveAt, Date.now());
+      resetSharedIdleTimer(entry, timeoutMs);
+      return;
+    }
+    sharedEngines.delete(entry.key);
+    void entry.engine.destroy().catch(() => {});
+  }, timeoutMs);
+  entry.timer.unref?.();
+}
+
+async function evictIdleSharedEngines(maxKeep: number): Promise<boolean> {
+  let evictedAny = false;
+  while (sharedEngines.size > maxKeep) {
+    let victim: SharedHyMt3Entry | null = null;
+    let oldestTs = Infinity;
+    for (const entry of sharedEngines.values()) {
+      if (entry.engine.busy) continue;
+      const activeTs = Math.max(entry.lastUsedAt, entry.engine.lastActiveAt);
+      if (activeTs < oldestTs) {
+        oldestTs = activeTs;
+        victim = entry;
+      }
+    }
+    if (!victim) break;
+    sharedEngines.delete(victim.key);
+    if (victim.timer) clearTimeout(victim.timer);
+    await victim.engine.destroy().catch(() => {});
+    evictedAny = true;
+  }
+  return evictedAny;
+}
 
 async function resolveDefaultOptions(
   options: GetSharedHyMt3EngineOptions = {}
-): Promise<GetSharedHyMt3EngineOptions & { modelDir: string }> {
-  if (options.modelDir !== undefined && options.spec !== undefined) {
-    return options as GetSharedHyMt3EngineOptions & { modelDir: string };
-  }
+): Promise<GetSharedHyMt3EngineOptions & { modelDir: string; idleTimeoutSec: number }> {
   const { getConfig } = await import('../config/index.js');
   const cfg = getConfig() as ReturnType<typeof getConfig> & {
     hyMt3?: string | false;
     hyMt3MemLimit?: number;
     hyMt3Device?: HyMt3DeviceMode;
     hyMt3Url?: string;
+    workerIdleTimeout?: number;
   };
   return {
     ...options,
@@ -1329,69 +1573,98 @@ async function resolveDefaultOptions(
     memLimitMb: options.memLimitMb ?? cfg.hyMt3MemLimit ?? 0,
     device: options.device ?? cfg.hyMt3Device ?? 'auto',
     url: options.url ?? (cfg.hyMt3Url || undefined),
+    idleTimeoutSec: options.idleTimeoutSec ?? cfg.workerIdleTimeout ?? 60,
   };
+}
+
+function applyDraftProviders(engine: HyMt3EngineImpl, resolved: GetSharedHyMt3EngineOptions): void {
+  if (resolved.draftProvider !== undefined) {
+    engine.setDraftProvider(resolved.draftProvider);
+  }
+  if (resolved.draftBatchProvider !== undefined) {
+    engine.setDraftBatchProvider(resolved.draftBatchProvider);
+  }
 }
 
 export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions = {}): Promise<HyMt3ServiceEngine> {
   const resolved = await resolveDefaultOptions(options);
-  const spec = resolveHyMt3Variant(resolved.spec);
+  const spec = resolveHyMt3Variant(resolved.spec, resolved.modelDir);
   const effectiveDevice = process.env.MT_CPU_ONLY === 'true' ? 'cpu' : (resolved.device ?? 'auto');
   const key = `${spec.localDir ?? spec.packageDirName}|${path.resolve(resolved.modelDir)}|mem=${resolved.memLimitMb ?? 0}|dev=${effectiveDevice}|url=${resolved.url ?? ''}`;
+  const idleTimeoutMs = Math.max(0, Number(resolved.idleTimeoutSec) || 0) * 1000;
 
-  if (sharedEngine && sharedEngineKey === key) {
-    if (resolved.draftProvider !== undefined) {
-      sharedEngine.setDraftProvider(resolved.draftProvider);
-    }
-    if (resolved.draftBatchProvider !== undefined) {
-      sharedEngine.setDraftBatchProvider(resolved.draftBatchProvider);
-    }
-    return sharedEngine;
+  const existing = sharedEngines.get(key);
+  if (existing) {
+    applyDraftProviders(existing.engine, resolved);
+    existing.lastUsedAt = Date.now();
+    touchSharedIdleTimer(existing, idleTimeoutMs);
+    return existing.engine;
   }
 
-  if (sharedLoading && sharedLoading.key === key) {
-    const engine = await sharedLoading.promise;
-    if (resolved.draftProvider !== undefined) {
-      engine.setDraftProvider(resolved.draftProvider);
-    }
-    if (resolved.draftBatchProvider !== undefined) {
-      engine.setDraftBatchProvider(resolved.draftBatchProvider);
+  const loading = sharedLoadings.get(key);
+  if (loading) {
+    const engine = await loading;
+    applyDraftProviders(engine, resolved);
+    const loadedEntry = sharedEngines.get(key);
+    if (loadedEntry) {
+      loadedEntry.lastUsedAt = Date.now();
+      touchSharedIdleTimer(loadedEntry, idleTimeoutMs);
     }
     return engine;
   }
 
-  if (sharedEngine && sharedEngineKey !== key) {
-    const old = sharedEngine;
-    sharedEngine = null;
-    sharedEngineKey = '';
-    await old.destroy().catch(() => {});
-  }
+  const maxLoaded = Math.max(1, Number(process.env.MT_HY_MT3_MAX_LOADED) || 2);
+  const promise = (async (): Promise<HyMt3EngineImpl> => {
+    if (sharedEngines.size >= maxLoaded) {
+      await evictIdleSharedEngines(maxLoaded - 1);
+    }
 
-  const promise = createHyMt3Engine(resolved)
-    .then(engine => {
-      sharedEngine = engine;
-      sharedEngineKey = key;
-      return engine;
-    })
-    .finally(() => {
-      if (sharedLoading?.key === key) sharedLoading = null;
-    });
+    let engine: HyMt3EngineImpl;
+    try {
+      engine = await createHyMt3Engine(resolved);
+    } catch (firstError) {
+      const freed = await evictIdleSharedEngines(0);
+      if (!freed) throw firstError;
+      engine = await createHyMt3Engine(resolved);
+    }
 
-  sharedLoading = { key, promise };
+    const entry: SharedHyMt3Entry = {
+      key,
+      engine,
+      lastUsedAt: Date.now(),
+    };
+    resetSharedIdleTimer(entry, idleTimeoutMs);
+    sharedEngines.set(key, entry);
+    return engine;
+  })().finally(() => {
+    if (sharedLoadings.get(key) === promise) {
+      sharedLoadings.delete(key);
+    }
+  });
+
+  sharedLoadings.set(key, promise);
   return promise;
 }
 
 export async function cleanupSharedHyMt3Engine(): Promise<void> {
-  if (sharedLoading) {
-    await sharedLoading.promise.catch(() => {});
+  if (sharedLoadings.size > 0) {
+    await Promise.allSettled([...sharedLoadings.values()]);
   }
-  if (sharedEngine) {
-    const engine = sharedEngine;
-    sharedEngine = null;
-    sharedEngineKey = '';
-    await engine.destroy();
+  const entries = [...sharedEngines.values()];
+  sharedEngines.clear();
+  for (const entry of entries) {
+    if (entry.timer) clearTimeout(entry.timer);
   }
+  await Promise.all(entries.map(entry => entry.engine.destroy().catch(() => {})));
+}
+
+export function getSharedHyMt3RuntimeInfos(): HyMt3RuntimeInfo[] {
+  const entries = [...sharedEngines.values()].sort(
+    (a, b) => Math.max(b.lastUsedAt, b.engine.lastActiveAt) - Math.max(a.lastUsedAt, a.engine.lastActiveAt)
+  );
+  return entries.map(e => e.engine.backend);
 }
 
 export function getSharedHyMt3RuntimeInfo(): HyMt3RuntimeInfo | null {
-  return sharedEngine ? sharedEngine.backend : null;
+  return getSharedHyMt3RuntimeInfos()[0] ?? null;
 }

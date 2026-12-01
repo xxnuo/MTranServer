@@ -1,4 +1,4 @@
-import type { HyMt3LanguageEntry, HyMt3ScriptFamily } from './types.js';
+import type { HyMt3GlossaryInput, HyMt3LanguageEntry, HyMt3ScriptFamily } from './types.js';
 
 export const HY_MT3_LANGUAGES: readonly HyMt3LanguageEntry[] = [
   // 33 core languages (supported since Hy-MT2)
@@ -179,7 +179,31 @@ export function shouldUseChinesePrompt(fromLang: string, toLang: string): boolea
   return CHINESE_PROMPT_CODES.has(from) || CHINESE_PROMPT_CODES.has(to);
 }
 
-export function buildHyMt3PromptParts(fromLang: string, toLang: string): {
+export function normalizeGlossaryPairs(glossary?: HyMt3GlossaryInput): Array<[string, string]> {
+  if (!glossary) return [];
+  const pairs: Array<[string, string]> = [];
+  if (Array.isArray(glossary)) {
+    for (const entry of glossary) {
+      if (!entry || typeof entry !== 'object') continue;
+      const src = typeof entry.source === 'string' ? entry.source.trim() : '';
+      const dst = typeof entry.target === 'string' ? entry.target.trim() : '';
+      if (src && dst) pairs.push([src, dst]);
+    }
+    return pairs;
+  }
+  for (const [rawSrc, rawDst] of Object.entries(glossary)) {
+    const src = rawSrc.trim();
+    const dst = typeof rawDst === 'string' ? rawDst.trim() : '';
+    if (src && dst) pairs.push([src, dst]);
+  }
+  return pairs;
+}
+
+export function buildHyMt3PromptParts(
+  fromLang: string,
+  toLang: string,
+  options?: { glossary?: HyMt3GlossaryInput; context?: string }
+): {
   instruction: string;
   useChinesePrompt: boolean;
   targetEntry: HyMt3LanguageEntry;
@@ -189,6 +213,24 @@ export function buildHyMt3PromptParts(fromLang: string, toLang: string): {
     throw new Error(`Unsupported Hy-MT3 target language: ${toLang}`);
   }
   const useChinesePrompt = shouldUseChinesePrompt(fromLang, toLang);
+  const pairs = normalizeGlossaryPairs(options?.glossary);
+  const contextText = typeof options?.context === 'string' ? options.context.trim() : '';
+
+  if (pairs.length > 0) {
+    const ctxPrefix = contextText ? `${contextText}\n` : '';
+    const instruction = useChinesePrompt
+      ? `${ctxPrefix}参考下面的翻译：\n${pairs.map(([s, t]) => `${s} 翻译成 ${t}`).join('\n')}\n将以下文本翻译为${targetEntry.zhName}，注意只需要输出翻译后的结果，不要额外解释：\n\n`
+      : `${ctxPrefix}Reference the following translations:\n${pairs.map(([s, t]) => `${s} translates to ${t}`).join('\n')}\nTranslate the following text into ${targetEntry.enName}. Note that you should only output the translated result without any additional explanation:\n\n`;
+    return { instruction, useChinesePrompt, targetEntry };
+  }
+
+  if (contextText) {
+    const instruction = useChinesePrompt
+      ? `${contextText}\n参考上面的信息，把下面的文本翻译成${targetEntry.zhName}，注意不需要翻译上文，也不要额外解释：\n\n`
+      : `${contextText}\nReferring to the above information, translate the following text into ${targetEntry.enName}. Do not translate the context, and output only the translated result without any additional explanation:\n\n`;
+    return { instruction, useChinesePrompt, targetEntry };
+  }
+
   const instruction = useChinesePrompt
     ? `将以下文本翻译为${targetEntry.zhName}，注意只需要输出翻译后的结果，不要额外解释：\n\n`
     : `Translate the following text into ${targetEntry.enName}. Note that you should only output the translated result without any additional explanation:\n\n`;

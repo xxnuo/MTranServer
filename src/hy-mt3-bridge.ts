@@ -30,21 +30,57 @@ export type HyMt3DraftBatchProvider = (
   texts: string[]
 ) => Promise<(string | undefined)[]>;
 
+export interface HyMt3GlossaryEntry {
+  source: string;
+  target: string;
+}
+
+export type HyMt3GlossaryInput = Record<string, string> | HyMt3GlossaryEntry[];
+
+export interface HyMt3ChatMessage {
+  role: 'system' | 'developer' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface HyMt3ChatOptions {
+  maxTokens?: number;
+  repetitionPenalty?: number;
+  targetLangHint?: string;
+}
+
+export interface HyMt3ChatResult {
+  text: string;
+  promptTokens: number;
+  completionTokens: number;
+}
+
+export interface HyMt3TranslateOptions {
+  html?: boolean;
+  glossary?: HyMt3GlossaryInput;
+  context?: string;
+  maxTokens?: number;
+}
+
 export interface HyMt3ServiceEngine {
   readonly identity: string;
   readonly backend: HyMt3RuntimeInfo;
+  readonly busy?: boolean;
   translateAsync(
     fromLang: string,
     toLang: string,
     text: string,
-    options?: { html?: boolean }
+    options?: HyMt3TranslateOptions
   ): Promise<string>;
   translateBatchAsync?(
     fromLang: string,
     toLang: string,
     texts: string[],
-    options?: { html?: boolean }
+    options?: HyMt3TranslateOptions
   ): Promise<string[]>;
+  generateChatAsync?(
+    messages: HyMt3ChatMessage[],
+    options?: HyMt3ChatOptions
+  ): Promise<HyMt3ChatResult>;
   destroy(): Promise<void>;
 }
 
@@ -78,6 +114,7 @@ export interface HyMt3SharedEngineOptions {
   customOps?: boolean;
   device?: HyMt3Device;
   url?: string;
+  idleTimeoutSec?: number;
   draftProvider?: HyMt3DraftProvider;
   draftBatchProvider?: HyMt3DraftBatchProvider;
 }
@@ -87,6 +124,7 @@ export interface HyMt3Adapter {
   getSharedHyMt3Engine(opts?: HyMt3SharedEngineOptions): Promise<HyMt3ServiceEngine>;
   cleanupSharedHyMt3Engine(): Promise<void>;
   getSharedHyMt3RuntimeInfo(): HyMt3RuntimeInfo | null;
+  getSharedHyMt3RuntimeInfos?(): HyMt3RuntimeInfo[];
   isHyMt3LanguageSupported?(code: string): boolean;
   getHyMt3SupportedLanguages?(): string[];
   getHyMt3LanguagePairs?(): string[];
@@ -205,4 +243,14 @@ export function getSharedHyMt3RuntimeInfo(): HyMt3RuntimeInfo | null {
   const adapter = getActiveAdapterSync();
   if (!adapter) return null;
   return adapter.getSharedHyMt3RuntimeInfo();
+}
+
+export function getSharedHyMt3RuntimeInfos(): HyMt3RuntimeInfo[] {
+  const adapter = getActiveAdapterSync();
+  if (!adapter) return [];
+  if (typeof adapter.getSharedHyMt3RuntimeInfos === 'function') {
+    return adapter.getSharedHyMt3RuntimeInfos();
+  }
+  const single = adapter.getSharedHyMt3RuntimeInfo();
+  return single ? [single] : [];
 }

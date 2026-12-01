@@ -6,6 +6,7 @@ export {
   getHyMt3LanguagePairs,
   resolveHyMt3Language,
   shouldUseChinesePrompt,
+  normalizeGlossaryPairs,
   buildHyMt3PromptParts,
   buildVocabShortlistIndex,
   buildTargetShortlist,
@@ -22,6 +23,7 @@ export {
   getSharedHyMt3Engine,
   cleanupSharedHyMt3Engine,
   getSharedHyMt3RuntimeInfo,
+  getSharedHyMt3RuntimeInfos,
 } from './engine.js';
 
 export type {
@@ -40,6 +42,11 @@ export type {
   HyMt3RuntimeInfo,
   HyMt3DraftProvider,
   HyMt3DraftBatchProvider,
+  HyMt3GlossaryEntry,
+  HyMt3GlossaryInput,
+  HyMt3ChatMessage,
+  HyMt3ChatOptions,
+  HyMt3ChatResult,
   HyMt3TranslateOptions,
   PrepareHyMt3ModelOptions,
   PreparedHyMt3Model,

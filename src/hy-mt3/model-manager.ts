@@ -29,6 +29,12 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
   },
+  '1.8b-q4': {
+    variant: '1.8b',
+    packageDirName: 'hy-mt3-1.8b',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+  },
   '7b': {
     variant: '7b',
     packageDirName: 'hy-mt3-7b',
@@ -36,6 +42,12 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     defaultExpertBits: 4,
   },
   '7b-q8': {
+    variant: '7b',
+    packageDirName: 'hy-mt3-7b',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+  },
+  '7b-q4': {
     variant: '7b',
     packageDirName: 'hy-mt3-7b',
     recommendedRepetitionPenalty: 1.05,
@@ -67,7 +79,30 @@ function expandHome(p: string): string {
   return p;
 }
 
-export function resolveHyMt3Variant(spec?: string | false): HyMt3ModelSpec {
+function tryResolveLocalPackageDir(candidatePath: string, stripped: string): HyMt3ModelSpec | null {
+  try {
+    if (
+      existsSync(candidatePath) &&
+      statSync(candidatePath).isDirectory() &&
+      existsSync(path.join(candidatePath, 'manifest.json'))
+    ) {
+      const base = path.basename(candidatePath);
+      const is30b = base.toLowerCase().includes('30b');
+      return {
+        variant: stripped || base,
+        packageDirName: base,
+        localDir: candidatePath,
+        recommendedRepetitionPenalty: is30b ? 1.0 : 1.05,
+        defaultExpertBits: 4,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function resolveHyMt3Variant(spec?: string | false, modelDir?: string): HyMt3ModelSpec {
   const raw = typeof spec === 'string' ? spec.trim() : '';
   const lower = raw.toLowerCase();
 
@@ -84,6 +119,17 @@ export function resolveHyMt3Variant(spec?: string | false): HyMt3ModelSpec {
   const stripped = lower.startsWith('hy-mt3-') ? lower.slice('hy-mt3-'.length) : lower;
   if (VARIANT_MAP[stripped]) {
     return { ...VARIANT_MAP[stripped] };
+  }
+
+  if (modelDir && !path.isAbsolute(raw) && !raw.includes('..') && !raw.includes('\\')) {
+    const cleanRel = raw.replace(/^\/+|\/+$/g, '');
+    const cleanStripped = cleanRel.toLowerCase().startsWith('hy-mt3-')
+      ? cleanRel.slice('hy-mt3-'.length)
+      : cleanRel;
+    for (const relName of [cleanRel, `hy-mt3-${cleanStripped}`]) {
+      const localSpec = tryResolveLocalPackageDir(path.join(modelDir, relName), cleanStripped);
+      if (localSpec) return localSpec;
+    }
   }
 
   const resolvedPath = path.resolve(expandHome(raw));
@@ -360,7 +406,7 @@ function buildPreparedResult(dir: string, manifest: HyMt3PackageManifest): Prepa
 }
 
 export async function prepareHyMt3Model(options: PrepareHyMt3ModelOptions): Promise<PreparedHyMt3Model> {
-  const spec = resolveHyMt3Variant(options.spec);
+  const spec = resolveHyMt3Variant(options.spec, options.modelDir);
   const targetDir = spec.localDir ?? path.join(options.modelDir, spec.packageDirName);
   const dedupKey = `${path.resolve(targetDir)}|force=${Boolean(options.force)}|url=${options.url ?? ''}`;
 

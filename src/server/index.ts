@@ -27,6 +27,7 @@ import {
 } from '@/middleware/index.js';
 import { RegisterRoutes } from '@/generated/routes.js';
 import { handleDeeplxTranslate } from '@/controllers/plugins/deeplx.controller.js';
+import { registerLlmRoutes, resolveLlmModelSpec } from '@/controllers/plugins/llm.controller.js';
 import swaggerDocument from '@/generated/swagger.json';
 import { uiStatic } from '@/middleware/ui.js';
 import { swaggerStatic } from '@/middleware/swagger.js';
@@ -271,8 +272,39 @@ function registerHotTranslateRoutes(app: Express) {
     return cachedHotDeps = { utils, services };
   };
 
-  const singleAllowedKeys = new Set(['from', 'to', 'text', 'html']);
-  const batchAllowedKeys = new Set(['from', 'to', 'texts', 'html']);
+  const singleAllowedKeys = new Set(['from', 'to', 'text', 'html', 'glossary', 'context', 'model']);
+  const batchAllowedKeys = new Set(['from', 'to', 'texts', 'html', 'glossary', 'context', 'model']);
+
+  const extractTranslateRequestOptions = (record: Record<string, unknown>, from: string, to: string) => {
+    const rawGlossary = record.glossary;
+    const rawContext = record.context;
+    const rawModel = record.model;
+    if (rawContext !== undefined && typeof rawContext !== 'string') {
+      throw validationError('Invalid context parameter');
+    }
+    if (rawGlossary !== undefined && (!rawGlossary || typeof rawGlossary !== 'object')) {
+      throw validationError('Invalid glossary parameter');
+    }
+    if (rawModel !== undefined && typeof rawModel !== 'string') {
+      throw validationError('Invalid model parameter');
+    }
+    const modelStr = typeof rawModel === 'string' ? rawModel.trim() : '';
+    const modelSpec = modelStr ? resolveLlmModelSpec(modelStr, getConfig()) : undefined;
+    const effectiveFrom = from === 'auto' && modelSpec?.modelFrom ? modelSpec.modelFrom : from;
+    const effectiveTo = modelSpec?.modelTo ?? to;
+    if (!modelSpec && rawGlossary === undefined && rawContext === undefined) {
+      return { from: effectiveFrom, to: effectiveTo, serviceOptions: undefined };
+    }
+    return {
+      from: effectiveFrom,
+      to: effectiveTo,
+      serviceOptions: {
+        ...(modelSpec ? { backend: modelSpec.backend, ...(modelSpec.variantSpec ? { variantSpec: modelSpec.variantSpec } : {}) } : {}),
+        ...(rawGlossary !== undefined ? { glossary: rawGlossary as Record<string, string> } : {}),
+        ...(rawContext !== undefined ? { context: rawContext } : {}),
+      },
+    };
+  };
 
   const verifyHotAuth = (req: Request) => {
     const token = extractRequestToken(req, { allowRawAuth: true });
@@ -289,13 +321,13 @@ function registerHotTranslateRoutes(app: Express) {
       if (typeof record.text !== 'string') {
         throw validationError('Invalid request parameters');
       }
+      const { from: rawFrom, to: rawTo, serviceOptions } = extractTranslateRequestOptions(record, from, to);
       const { utils, services } = cachedHotDeps ?? await loadHotDeps();
-      const result = await services.translateWithPivot(
-        utils.NormalizeLanguageCode(from),
-        utils.NormalizeLanguageCode(to),
-        record.text,
-        html
-      );
+      const fromNorm = utils.NormalizeLanguageCode(rawFrom);
+      const toNorm = utils.NormalizeLanguageCode(rawTo);
+      const result = serviceOptions
+        ? await services.translateWithPivot(fromNorm, toNorm, record.text, html, serviceOptions)
+        : await services.translateWithPivot(fromNorm, toNorm, record.text, html);
       res.json({ result });
     } catch (error) {
       next(error);
@@ -313,13 +345,13 @@ function registerHotTranslateRoutes(app: Express) {
       for (let i = 0; i < texts.length; i++) {
         if (typeof texts[i] !== 'string') throw validationError('Invalid texts item');
       }
+      const { from: rawFrom, to: rawTo, serviceOptions } = extractTranslateRequestOptions(record, from, to);
       const { utils, services } = cachedHotDeps ?? await loadHotDeps();
-      const results = await services.translateBatchWithPivot(
-        utils.NormalizeLanguageCode(from),
-        utils.NormalizeLanguageCode(to),
-        texts as string[],
-        html
-      );
+      const fromNorm = utils.NormalizeLanguageCode(rawFrom);
+      const toNorm = utils.NormalizeLanguageCode(rawTo);
+      const results = serviceOptions
+        ? await services.translateBatchWithPivot(fromNorm, toNorm, texts as string[], html, serviceOptions)
+        : await services.translateBatchWithPivot(fromNorm, toNorm, texts as string[], html);
       res.json({ results });
     } catch (error) {
       next(error);
@@ -340,6 +372,7 @@ export function createApp(): Express {
 
   registerSettingsRoutes(app);
   registerHotTranslateRoutes(app);
+  registerLlmRoutes(app);
   RegisterRoutes(app);
 
   const handleDeeplxRoute = (withPathToken: boolean) => async (req: Request, res: Response, next: NextFunction) => {
@@ -381,7 +414,7 @@ export function createApp(): Express {
   return app;
 }
 
-export async function startServer({ handleSignals = true, signal }: { handleSignals?: boolean; signal?: AbortSignal } = {}) {
+export async function startServer({ handleSignals = true, signal, warmup = false }: { handleSignals?: boolean; signal?: AbortSignal; warmup?: boolean } = {}) {
   const config = getConfig();
   const app = createApp();
   const server = createServer(app);
@@ -439,8 +472,10 @@ export async function startServer({ handleSignals = true, signal }: { handleSign
     logger.info('Initializing model records...');
     await initRecords();
     listening.signal.throwIfAborted();
-    await warmupEngines();
-    listening.signal.throwIfAborted();
+    if (warmup) {
+      await warmupEngines();
+      listening.signal.throwIfAborted();
+    }
     await new Promise<void>((resolve, reject) => {
       const clear = () => { server.off('error', failed); server.off('close', closed); };
       const failed = (error: Error) => { clear(); reject(error); };

@@ -46,15 +46,19 @@ export interface RecordsData {
 
 export let globalRecords: RecordsData | null = null;
 
+export function hasBergamotLanguagePair(fromLang: string, toLang: string): boolean {
+  if (!globalRecords) return false;
+  return globalRecords.data.some(
+    r => r.sourceLanguage === fromLang && r.targetLanguage === toLang
+  );
+}
+
 export function hasLanguagePair(fromLang: string, toLang: string): boolean {
   if (getConfig().hyMt3 && fromLang !== toLang
     && isHyMt3LanguageSupported(fromLang) && isHyMt3LanguageSupported(toLang)) {
     return true;
   }
-  if (!globalRecords) return false;
-  return globalRecords.data.some(
-    r => r.sourceLanguage === fromLang && r.targetLanguage === toLang
-  );
+  return hasBergamotLanguagePair(fromLang, toLang);
 }
 
 export function getLanguagePairs(): string[] {
@@ -88,6 +92,27 @@ export function getSupportedLanguages(): string[] {
   return Array.from(langs);
 }
 
+async function hasAnyLocalHyMt3Manifest(modelDir: string): Promise<boolean> {
+  try {
+    const entries = await fs.readdir(modelDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const raw = await fs.readFile(path.join(modelDir, entry.name, 'manifest.json'), 'utf8');
+        const parsed = JSON.parse(raw) as { schema?: unknown; config?: { modelType?: unknown } };
+        if (parsed?.schema === 1 && typeof parsed?.config?.modelType === 'string') {
+          return true;
+        }
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 async function loadCachedRecords(recordsPath: string): Promise<RecordsData> {
   const data = await fs.readFile(recordsPath, 'utf-8');
   const records = JSON.parse(data);
@@ -111,8 +136,8 @@ async function loadRecords(): Promise<void> {
       globalRecords = await loadCachedRecords(recordsPath);
       logger.debug(`Loaded ${globalRecords.data.length} model records`);
     } catch (err) {
-      if (config.hyMt3) {
-        logger.warn(`No cached records.json available in offline Hy-MT3 mode, continuing with empty Bergamot registry: ${err}`);
+      if (config.hyMt3 || await hasAnyLocalHyMt3Manifest(config.modelDir)) {
+        logger.warn(`No cached records.json available in offline mode, continuing with empty Bergamot registry: ${err}`);
         globalRecords = { data: [] };
         return;
       }
@@ -146,8 +171,8 @@ async function loadRecords(): Promise<void> {
     } catch (cacheErr) {
       logger.debug(`No usable cached records.json available: ${cacheErr}`);
     }
-    if (config.hyMt3) {
-      logger.warn('Continuing in Hy-MT3 mode with empty Bergamot registry because records.json is unavailable.');
+    if (config.hyMt3 || await hasAnyLocalHyMt3Manifest(config.modelDir)) {
+      logger.warn('Continuing with empty Bergamot registry because records.json is unavailable.');
       globalRecords = { data: [] };
       return;
     }

@@ -166,8 +166,48 @@ test.each(['idle', 'concurrent', 'failure', 'manifest-failure', 'shutdown', 'shu
   `), 10000,
 );
 
+test('default HTTP startup is lazy and loads 0 models until first translation', async () => isolated(`
+  import { mock } from 'bun:test';
+  import assert from 'node:assert/strict';
+  import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
+  import { createServer } from 'node:net';
+  import { once } from 'node:events';
+  import path from 'node:path';
+  import { setConfig } from './src/config/index.ts';
+  await mkdir('.tmp', { recursive: true });
+  const root = await mkdtemp(path.resolve('.tmp/http-lazy-startup-'));
+  await mkdir(path.join(root, 'en_de'), { recursive: true });
+  await writeFile(path.join(root, 'en_de', 'manifest.json'), JSON.stringify({ identity: 'fast' }));
+  const probe = createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  setConfig({ homeDir: root, configDir: root, modelDir: root, host: '127.0.0.1', port: String(port), checkUpdate: false, fast: false, logConsole: false });
+  let warmups = 0;
+  mock.module('./src/logger/index.ts', () => ({ info: () => {}, debug: () => {}, warn: () => {}, important: () => {}, error: () => {} }));
+  mock.module('./src/models/index.ts', () => ({ initRecords: async () => {} }));
+  mock.module('./src/services/index.ts', () => ({
+    warmupEngines: async () => { warmups++; throw new Error('default startServer must not call warmupEngines'); },
+    cleanupAllEngines: async () => {},
+    getEngineRuntimes: () => [],
+  }));
+  mock.module('./src/generated/routes.ts', () => ({ RegisterRoutes: app => app.get('/health', (_, res) => res.json({ status: 'ok' })) }));
+  mock.module('./src/middleware/ui.ts', () => ({ uiStatic: (_req, _res, next) => next() }));
+  mock.module('./src/middleware/swagger.ts', () => ({ swaggerStatic: (_req, _res, next) => next() }));
+  const { startServer } = await import('./src/server/index.ts');
+  const running = await startServer({ handleSignals: false });
+  try {
+    assert.equal(warmups, 0);
+    const base = 'http://127.0.0.1:' + port;
+    assert.deepEqual(await (await fetch(base + '/health')).json(), { status: 'ok' });
+    assert.deepEqual((await (await fetch(base + '/ui/api/settings')).json()).engines, []);
+  } finally {
+    await running.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+`));
+
 test.each(['ready', 'scan-failure', 'listen-failure', 'signal', 'signal-records', 'abort', 'abort-records', 'pre-abort', 'records-failure', 'cleanup-failure', 'running-abort'])(
-  'HTTP startup reports readiness only after warmup and releases failures: %s', async scenario => isolated(`
+  'HTTP startup with opt-in warmup reports readiness only after warmup and releases failures: %s', async scenario => isolated(`
     import { mock } from 'bun:test';
     import assert from 'node:assert/strict';
     import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -210,7 +250,7 @@ test.each(['ready', 'scan-failure', 'listen-failure', 'signal', 'signal-records'
     const reason = new Error('cancel startup');
     if (scenario === 'pre-abort') controller.abort(reason);
     let running;
-    const starting = startServer({handleSignals:handlesSignals, signal:controller.signal}).then(value=>{running=value;return null;},error=>error);
+    const starting = startServer({handleSignals:handlesSignals, signal:controller.signal, warmup:true}).then(value=>{running=value;return null;},error=>error);
     try {
       if (scenario !== 'pre-abort') await entered;
       assert.equal(running, undefined);
