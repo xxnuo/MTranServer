@@ -1,15 +1,13 @@
-## v5.5.0
+## v5.6.0
 
-- 全栈优化 ONNX 普通模式（`--no-fast`）与 Fast 模式（`--fast`）：引入紧凑 INT8 `SsruTranslate` 融合图（`-ssru-v3.onnx`）、ragged C++ 原生编码器与连续批解码器，同时保持标准 ONNX（含 WASM）与跨平台兼容。
-- 新增 `N x K4` AVX-VNNI / AVX-512 VNNI 微内核、`PcorePool` + `TeamBarrier` 持久化团队并行与混合连续批调度，消除双重模型加载并显著降低内存占用（热态约 `442–506 MiB`）与热启动耗时（约 `0.78–0.98 s`）。
-- 新增 Linux cgroup v2 `cpu.max` 与 cgroup v1 CPU 配额感知，防止受限容器内过度建线程与单核绑核竞争。
-- 更新全部语言 README、i5-14400 ABBA 实测报告与 Ryzen 9 9950X（4 CPU 配额）同口径对比 LinguaSpark 报告。
+- 新增 Hy-MT3（`1.8B` Dense 与 `30B-A3B` MoE）全硬件加速推理后端，完整覆盖 x86 CPU（AVX-VNNI）、NVIDIA CUDA（`sm_75/87/89/110/120`）、Apple Silicon（Metal 4 GPU + `IOSurface` 零拷贝 16 核 ANE NPU）与 Vulkan 1.4 核显（Intel UHD / AMD Radeon）。
+- 引入 Bergamot 1-Shot 熵自适应投机草稿验证（`specJudgeMargin` / `specJudgeStrictMargin` / `specJudgeUncertainMargin` / `specFullPassAccept`）、长度分桶批调度、FP8/INT8 KV Cache 与 MoE 动态 Top-K / Q2-Q4 导出支持，实测在 Thor 上 `30B-A3B` 吞吐提升超过 `20x`。
+- 优化 Docker 多阶段构建，支持 `cpu`、`webgpu` 与多架构 `cuda` 目标，并将 Hy-MT3 默认预导出模型（`1.8b` 与 `30b-a3b`）托管至 ModelScope（`Area4343/mtran-hy-mt3`）与 HuggingFace（`xxnuo/mtran-hy-mt3`），按 **ModelScope -> `hf-mirror.com` -> HuggingFace** 顺序自动拉取并校验 SHA-256。
 
 ### English
 
-- Full-stack performance optimization for both ONNX Normal (`--no-fast`) and Fast (`--fast`) modes: introduces the compact INT8 `SsruTranslate` fused graph (`-ssru-v3.onnx`), a ragged C++ native encoder, and continuous batch decoding while preserving standard ONNX (including WASM) and cross-platform compatibility.
-- Adds `N x K4` AVX-VNNI / AVX-512 VNNI microkernels, persistent `PcorePool` + `TeamBarrier` team parallelism, and hybrid continuous batch scheduling; eliminates duplicate model loading and substantially reduces memory footprint (~`442–506 MiB` warm RSS) and warm startup latency (~`0.78–0.98 s`).
-- Adds Linux cgroup v2 `cpu.max` and cgroup v1 CPU quota awareness to prevent thread oversubscription and per-core pinning contention in CPU-limited containers.
-- Updates all localized README benchmark tables, the i5-14400 ABBA optimization report, and the Ryzen 9 9950X (4 CPU quota) comparison against LinguaSpark.
+- Introduces full-stack accelerated Hy-MT3 (`1.8B` Dense and `30B-A3B` MoE) inference backends across x86 CPU (AVX-VNNI), NVIDIA CUDA (`sm_75/87/89/110/120`), Apple Silicon (Metal 4 GPU + zero-copy `IOSurface` 16-core ANE NPU), and Vulkan 1.4 iGPUs (Intel UHD / AMD Radeon).
+- Adds 1-shot entropy-adaptive Bergamot speculative verification (`specJudgeMargin` / `specJudgeStrictMargin` / `specJudgeUncertainMargin` / `specFullPassAccept`), length-bucketed batching, FP8/INT8 KV caching, and dynamic Top-K / Q2-Q4 MoE export, achieving `20x+` speedup on NVIDIA Thor for `30B-A3B`.
+- Enhances multi-stage Docker builds (`cpu`, `webgpu`, and multi-arch `cuda` targets) and defaults pre-exported Hy-MT3 (`1.8b`, `30b-a3b`) auto-download with SHA-256 verification to **ModelScope (`Area4343/mtran-hy-mt3`) -> `hf-mirror.com` -> HuggingFace (`xxnuo/mtran-hy-mt3`)**.
 
 更早的更新见 [HISTORY.md](HISTORY.md)。
