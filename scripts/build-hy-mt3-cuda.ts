@@ -26,13 +26,30 @@ function findNvcc(): string | null {
 function detectCudaArchFlags(): string[] {
   const override = process.env.HY_MT3_CUDA_ARCH?.trim();
   if (override) {
-    return override
+    const items = override
       .split(',')
       .map(s => s.trim())
-      .filter(Boolean)
-      .map(arch => (arch.startsWith('-arch') || arch.startsWith('--generate-code') || arch.startsWith('-gencode')
-        ? arch
-        : `-arch=${arch}`));
+      .filter(Boolean);
+    if (items.length === 1) {
+      const arch = items[0];
+      return [
+        arch.startsWith('-arch') || arch.startsWith('--generate-code') || arch.startsWith('-gencode')
+          ? arch
+          : `-arch=${arch}`,
+      ];
+    }
+    const flags: string[] = [];
+    for (const arch of items) {
+      if (arch.startsWith('-arch') || arch.startsWith('--generate-code') || arch.startsWith('-gencode')) {
+        flags.push(arch);
+      } else if (/^sm_\d+[a-z]*$/.test(arch)) {
+        const cap = arch.slice(3);
+        flags.push(`-gencode=arch=compute_${cap},code=${arch}`);
+      } else {
+        flags.push(`-arch=${arch}`);
+      }
+    }
+    return flags;
   }
   const smi = spawnSync('nvidia-smi', ['--query-gpu=compute_cap', '--format=csv,noheader'], {
     encoding: 'utf8',
