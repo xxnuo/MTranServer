@@ -7,10 +7,11 @@
 
 layout(local_size_x = 128) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BufU64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
 
 layout(push_constant) uniform PC {
@@ -26,6 +27,7 @@ layout(push_constant) uniform PC {
     uint64_t split_m_addr;
     uint64_t split_l_addr;
     uint64_t split_o_addr;
+    uint64_t ctrl_addr;
     uint layer_idx;
     uint num_layers;
     uint M;
@@ -41,10 +43,11 @@ shared float sl[4];
 shared float so[4][128];
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
     uint kvh = gl_WorkGroupID.x;
     uint m = gl_WorkGroupID.y;
     uint sp = gl_WorkGroupID.z;
-    uint d = gl_LocalInvocationID.x;
     if (m >= pc.M || kvh >= pc.num_kv_heads || sp >= pc.num_splits) return;
 
     uint group_size = pc.num_q_heads / pc.num_kv_heads;
@@ -81,15 +84,15 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
 
-    BufF32 q_buf = BufF32(pc.q_in_addr);
+    BufF16 q_buf = BufF16(pc.q_in_addr);
     float q0[8], q1[8], q2[8], q3[8];
     float mx[8], l[8], o0[8], o1[8], o2[8], o3[8];
     for (uint g = 0u; g < group_size; ++g) {
         uint64_t qb = uint64_t(m) * uint64_t(q_dim) + uint64_t(qh_base + g) * 128ul;
-        q0[g] = q_buf.v[uint(qb + d0)];
-        q1[g] = q_buf.v[uint(qb + d1)];
-        q2[g] = q_buf.v[uint(qb + d2)];
-        q3[g] = q_buf.v[uint(qb + d3)];
+        q0[g] = float(q_buf.v[uint(qb + d0)]);
+        q1[g] = float(q_buf.v[uint(qb + d1)]);
+        q2[g] = float(q_buf.v[uint(qb + d2)]);
+        q3[g] = float(q_buf.v[uint(qb + d3)]);
         mx[g] = -1e30;
         l[g] = 0.0;
         o0[g] = 0.0; o1[g] = 0.0; o2[g] = 0.0; o3[g] = 0.0;
@@ -139,11 +142,11 @@ void main() {
             if (pc.num_splits == 1u) {
                 float inv_l = (gl > 0.0) ? (1.0 / gl) : 0.0;
                 uint64_t dst = uint64_t(m) * uint64_t(q_dim) + uint64_t(qh) * 128ul;
-                BufOutF32 out_buf = BufOutF32(pc.attn_out_addr);
-                out_buf.v[uint(dst + d0)] = (so[0][d0] * ws0 + so[1][d0] * ws1 + so[2][d0] * ws2 + so[3][d0] * ws3) * inv_l;
-                out_buf.v[uint(dst + d1)] = (so[0][d1] * ws0 + so[1][d1] * ws1 + so[2][d1] * ws2 + so[3][d1] * ws3) * inv_l;
-                out_buf.v[uint(dst + d2)] = (so[0][d2] * ws0 + so[1][d2] * ws1 + so[2][d2] * ws2 + so[3][d2] * ws3) * inv_l;
-                out_buf.v[uint(dst + d3)] = (so[0][d3] * ws0 + so[1][d3] * ws1 + so[2][d3] * ws2 + so[3][d3] * ws3) * inv_l;
+                BufOutF16 out_buf = BufOutF16(pc.attn_out_addr);
+                out_buf.v[uint(dst + d0)] = float16_t((so[0][d0] * ws0 + so[1][d0] * ws1 + so[2][d0] * ws2 + so[3][d0] * ws3) * inv_l);
+                out_buf.v[uint(dst + d1)] = float16_t((so[0][d1] * ws0 + so[1][d1] * ws1 + so[2][d1] * ws2 + so[3][d1] * ws3) * inv_l);
+                out_buf.v[uint(dst + d2)] = float16_t((so[0][d2] * ws0 + so[1][d2] * ws1 + so[2][d2] * ws2 + so[3][d2] * ws3) * inv_l);
+                out_buf.v[uint(dst + d3)] = float16_t((so[0][d3] * ws0 + so[1][d3] * ws1 + so[2][d3] * ws2 + so[3][d3] * ws3) * inv_l);
             } else {
                 uint64_t sp_idx = (uint64_t(m) * uint64_t(pc.num_q_heads) + uint64_t(qh)) * uint64_t(pc.num_splits) + uint64_t(sp);
                 if (lane == 0u) {

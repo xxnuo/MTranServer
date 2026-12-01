@@ -1,23 +1,25 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
+layout(constant_id = 0) const uint USE_U16_BITS = 0u;
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF16x2 { f16vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufU4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
 
 layout(push_constant) uniform PC {
-    uint64_t xq_words_addr;
-    uint64_t x_scales_addr;
-    uint64_t x_sums8_addr;
+    uint64_t x_addr;
     uint64_t lm_q4_addr;
     uint64_t lm_scales_addr;
     uint64_t shortlist_addr;
@@ -26,6 +28,8 @@ layout(push_constant) uniform PC {
     uint64_t draft_logit_out_addr;
     uint64_t stage_vals_addr;
     uint64_t stage_keys_addr;
+    uint64_t stage_exps_addr;
+    uint64_t ctrl_addr;
     uint ex_cnt;
     float rep_penalty;
     uint count;
@@ -33,12 +37,20 @@ layout(push_constant) uniform PC {
     int draft_check_tok;
 } pc;
 
-shared int sx_even[32 * 8];
-shared int sx_odd[32 * 8];
-shared float sx_scale[32];
-shared int sx_sum8[32];
-shared float s_vals[16];
-shared int s_keys[16];
+shared f16vec2 sx2[1024];
+shared float s_vals[128];
+shared float s_sg_v[16];
+shared int s_sg_k[16];
+shared float s_sg_e[16];
+
+f16vec2 deqPair(uint packed_nib) {
+    uint masked = (packed_nib & 0x000F000Fu) | 0x64006400u;
+    if (USE_U16_BITS != 0u) {
+        return uint16BitsToHalf(u16vec2(uint16_t(masked), uint16_t(masked >> 16u))) - f16vec2(float16_t(1032.0));
+    } else {
+        return f16vec2(unpackHalf2x16(masked)) - f16vec2(float16_t(1032.0));
+    }
+}
 
 float applyRepPenalty(float val, int v) {
     if (pc.rep_penalty == 1.0) return val;
@@ -57,138 +69,216 @@ float applyRepPenalty(float val, int v) {
 }
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
     uint tid = gl_LocalInvocationID.x;
-    uint sg_id = gl_SubgroupID;
-    uint lane = gl_SubgroupInvocationID;
-    uint k0_row = gl_WorkGroupID.x * 16u + sg_id * 2u;
-    uint k1_row = k0_row + 1u;
-
-    int v0 = -1, v1 = -1;
-    if (k0_row < pc.count) {
-        v0 = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[k0_row] : int(k0_row);
-    }
-    if (k1_row < pc.count) {
-        v1 = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[k1_row] : int(k1_row);
-    }
-
+    uint chunk_id = tid >> 5;
+    uint lane32 = tid & 31u;
+    uint k_half = (lane32 & 1u) << 4;
     uint nb = pc.H >> 6;
-    BufI32 xq_buf = BufI32(pc.xq_words_addr);
-    BufF32 xs_buf = BufF32(pc.x_scales_addr);
-    BufI32 xm_buf = BufI32(pc.x_sums8_addr);
-    BufU4 lm_buf = BufU4(pc.lm_q4_addr);
-    BufF32 ls_buf = BufF32(pc.lm_scales_addr);
+    uint total_tiles = (pc.count + 15u) >> 4;
+    if (gl_WorkGroupID.x * 8u >= total_tiles) return;
 
-    uint r0_u4_base = (v0 >= 0) ? (uint(v0) * nb * 2u) : 0u;
-    uint r1_u4_base = (v1 >= 0) ? (uint(v1) * nb * 2u) : 0u;
-
-    float acc0 = 0.0;
-    float acc1 = 0.0;
-    for (uint blk_base = 0u; blk_base < nb; blk_base += 32u) {
-        uint chunk_blocks = min(32u, nb - blk_base);
-        uint total_words = chunk_blocks * 8u;
-        for (uint idx = tid; idx < total_words; idx += 256u) {
-            uint b = idx >> 3;
-            uint w = idx & 7u;
-            uint wb = (blk_base + b) * 16u;
-            sx_even[idx] = xq_buf.v[wb + w];
-            sx_odd[idx] = xq_buf.v[wb + 8u + w];
-        }
-        if (tid < chunk_blocks) {
-            sx_scale[tid] = xs_buf.v[blk_base + tid];
-            sx_sum8[tid] = xm_buf.v[blk_base + tid];
-        }
-        barrier();
-
-        for (uint b = lane; b < chunk_blocks; b += 32u) {
-            float xs = sx_scale[b];
-            int xsum = sx_sum8[b];
-            uint gb = blk_base + b;
-            uint sb = b * 8u;
-            if (v0 >= 0) {
-                uvec4 u0 = lm_buf.v[r0_u4_base + gb * 2u];
-                int dot = dotPacked4x8EXT(int(u0.x & 0x0F0F0F0Fu), sx_even[sb + 0u])
-                        + dotPacked4x8EXT(int((u0.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 0u])
-                        + dotPacked4x8EXT(int(u0.y & 0x0F0F0F0Fu), sx_even[sb + 1u])
-                        + dotPacked4x8EXT(int((u0.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 1u])
-                        + dotPacked4x8EXT(int(u0.z & 0x0F0F0F0Fu), sx_even[sb + 2u])
-                        + dotPacked4x8EXT(int((u0.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 2u])
-                        + dotPacked4x8EXT(int(u0.w & 0x0F0F0F0Fu), sx_even[sb + 3u])
-                        + dotPacked4x8EXT(int((u0.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 3u]);
-                uvec4 u1 = lm_buf.v[r0_u4_base + gb * 2u + 1u];
-                dot += dotPacked4x8EXT(int(u1.x & 0x0F0F0F0Fu), sx_even[sb + 4u])
-                     + dotPacked4x8EXT(int((u1.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 4u])
-                     + dotPacked4x8EXT(int(u1.y & 0x0F0F0F0Fu), sx_even[sb + 5u])
-                     + dotPacked4x8EXT(int((u1.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 5u])
-                     + dotPacked4x8EXT(int(u1.z & 0x0F0F0F0Fu), sx_even[sb + 6u])
-                     + dotPacked4x8EXT(int((u1.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 6u])
-                     + dotPacked4x8EXT(int(u1.w & 0x0F0F0F0Fu), sx_even[sb + 7u])
-                     + dotPacked4x8EXT(int((u1.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 7u]);
-                acc0 += float(dot - xsum) * (xs * ls_buf.v[uint(v0) * nb + gb]);
-            }
-            if (v1 >= 0) {
-                uvec4 u0 = lm_buf.v[r1_u4_base + gb * 2u];
-                int dot = dotPacked4x8EXT(int(u0.x & 0x0F0F0F0Fu), sx_even[sb + 0u])
-                        + dotPacked4x8EXT(int((u0.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 0u])
-                        + dotPacked4x8EXT(int(u0.y & 0x0F0F0F0Fu), sx_even[sb + 1u])
-                        + dotPacked4x8EXT(int((u0.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 1u])
-                        + dotPacked4x8EXT(int(u0.z & 0x0F0F0F0Fu), sx_even[sb + 2u])
-                        + dotPacked4x8EXT(int((u0.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 2u])
-                        + dotPacked4x8EXT(int(u0.w & 0x0F0F0F0Fu), sx_even[sb + 3u])
-                        + dotPacked4x8EXT(int((u0.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 3u]);
-                uvec4 u1 = lm_buf.v[r1_u4_base + gb * 2u + 1u];
-                dot += dotPacked4x8EXT(int(u1.x & 0x0F0F0F0Fu), sx_even[sb + 4u])
-                     + dotPacked4x8EXT(int((u1.x >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 4u])
-                     + dotPacked4x8EXT(int(u1.y & 0x0F0F0F0Fu), sx_even[sb + 5u])
-                     + dotPacked4x8EXT(int((u1.y >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 5u])
-                     + dotPacked4x8EXT(int(u1.z & 0x0F0F0F0Fu), sx_even[sb + 6u])
-                     + dotPacked4x8EXT(int((u1.z >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 6u])
-                     + dotPacked4x8EXT(int(u1.w & 0x0F0F0F0Fu), sx_even[sb + 7u])
-                     + dotPacked4x8EXT(int((u1.w >> 4u) & 0x0F0F0F0Fu), sx_odd[sb + 7u]);
-                acc1 += float(dot - xsum) * (xs * ls_buf.v[uint(v1) * nb + gb]);
-            }
-        }
-        barrier();
-    }
-
-    acc0 = subgroupAdd(acc0);
-    acc1 = subgroupAdd(acc1);
-
-    if (lane == 0u) {
-        if (v0 >= 0) {
-            float val0 = applyRepPenalty(acc0, v0);
-            if (pc.draft_logit_out_addr != 0ul && v0 == pc.draft_check_tok) {
-                BufOutF32(pc.draft_logit_out_addr).v[0] = val0;
-            }
-            s_vals[sg_id * 2u] = val0;
-            s_keys[sg_id * 2u] = int(k0_row);
-        } else {
-            s_vals[sg_id * 2u] = -3.4028234e38;
-            s_keys[sg_id * 2u] = 0x7FFFFFFF;
-        }
-        if (v1 >= 0) {
-            float val1 = applyRepPenalty(acc1, v1);
-            if (pc.draft_logit_out_addr != 0ul && v1 == pc.draft_check_tok) {
-                BufOutF32(pc.draft_logit_out_addr).v[0] = val1;
-            }
-            s_vals[sg_id * 2u + 1u] = val1;
-            s_keys[sg_id * 2u + 1u] = int(k1_row);
-        } else {
-            s_vals[sg_id * 2u + 1u] = -3.4028234e38;
-            s_keys[sg_id * 2u + 1u] = 0x7FFFFFFF;
-        }
+    BufF16x2 xb = BufF16x2(pc.x_addr);
+    uint kh_cnt = pc.H >> 1;
+    for (uint i = tid; i < kh_cnt; i += 256u) {
+        sx2[i] = xb.v[i];
     }
     barrier();
 
-    if (tid == 0u) {
-        float bv = s_vals[0];
-        int bk = s_keys[0];
-        for (uint i = 1u; i < 16u; ++i) {
-            if (s_vals[i] > bv || (s_vals[i] == bv && s_keys[i] < bk)) {
-                bv = s_vals[i];
-                bk = s_keys[i];
+    BufU4 lm_buf = BufU4(pc.lm_q4_addr);
+    BufF16 ls_buf = BufF16(pc.lm_scales_addr);
+    bool need_tok_id = (pc.rep_penalty != 1.0) || (pc.draft_logit_out_addr != 0ul);
+    bool need_exp = (pc.stage_exps_addr != 0ul);
+
+    float wg_bv = -3.4028234e38;
+    int wg_bk = 0x7FFFFFFF;
+    float wg_sum_exp = 0.0;
+
+    const f16vec2 c1032 = f16vec2(float16_t(1032.0));
+    if (!need_exp) {
+        float my_bv = -3.4028234e38;
+        int my_bk = 0x7FFFFFFF;
+        for (uint tile_n = gl_WorkGroupID.x * 8u + chunk_id; tile_n < total_tiles; tile_n += gl_NumWorkGroups.x * 8u) {
+            uint k_row = tile_n * 16u + (lane32 >> 1);
+            float acc = 0.0;
+            uint base_u4 = (tile_n * nb) * 32u + lane32;
+            uint base_sc = (tile_n * nb) * 16u + (lane32 >> 1);
+            for (uint b = 0u; b < nb; ++b) {
+                uvec4 u = lm_buf.v[base_u4 + b * 32u];
+                float ws = float(ls_buf.v[base_sc + b * 16u]);
+                uint k0 = (b << 5) + k_half;
+                f16vec2 a0 = f16vec2(float16_t(0.0));
+                uint words[4] = uint[4](u.x, u.y, u.z, u.w);
+                for (uint wi = 0u; wi < 4u; ++wi) {
+                    uint w = words[wi];
+                    uint kb = k0 + wi * 4u;
+                    a0 += deqPair(w) * sx2[kb + 0u];
+                    a0 += deqPair(w >> 4u) * sx2[kb + 1u];
+                    a0 += deqPair(w >> 8u) * sx2[kb + 2u];
+                    a0 += deqPair(w >> 12u) * sx2[kb + 3u];
+                }
+                acc += (float(a0.x) + float(a0.y)) * ws;
+            }
+            acc += subgroupShuffleXor(acc, 1u);
+            if ((lane32 & 1u) == 0u && k_row < pc.count) {
+                float val = acc;
+                if (need_tok_id) {
+                    int v = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[k_row] : int(k_row);
+                    val = applyRepPenalty(val, v);
+                    if (pc.draft_logit_out_addr != 0ul && v == pc.draft_check_tok) {
+                        BufOutF32(pc.draft_logit_out_addr).v[0] = val;
+                    }
+                }
+                int kr = int(k_row);
+                if (val > my_bv || (val == my_bv && kr < my_bk)) {
+                    my_bv = val;
+                    my_bk = kr;
+                }
             }
         }
-        BufOutF32(pc.stage_vals_addr).v[gl_WorkGroupID.x] = bv;
-        BufOutI32(pc.stage_keys_addr).v[gl_WorkGroupID.x] = bk;
+        float bv = my_bv;
+        int bk = my_bk;
+        for (uint off = (gl_SubgroupSize >> 1); off > 0u; off >>= 1) {
+            float ov = subgroupShuffleXor(bv, off);
+            int ok = subgroupShuffleXor(bk, off);
+            if (ov > bv || (ov == bv && ok < bk)) { bv = ov; bk = ok; }
+        }
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sg_v[gl_SubgroupID] = bv;
+            s_sg_k[gl_SubgroupID] = bk;
+        }
+        barrier();
+        if (tid == 0u) {
+            float fv = s_sg_v[0];
+            int fk = s_sg_k[0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+                if (s_sg_v[s] > fv || (s_sg_v[s] == fv && s_sg_k[s] < fk)) {
+                    fv = s_sg_v[s];
+                    fk = s_sg_k[s];
+                }
+            }
+            BufOutF32(pc.stage_vals_addr).v[gl_WorkGroupID.x] = fv;
+            BufOutI32(pc.stage_keys_addr).v[gl_WorkGroupID.x] = fk;
+        }
+        return;
+    }
+
+    for (uint tile_base = gl_WorkGroupID.x * 8u; tile_base < total_tiles; tile_base += gl_NumWorkGroups.x * 8u) {
+        uint tile_n = tile_base + chunk_id;
+        uint k_row = tile_n * 16u + (lane32 >> 1);
+        float acc = 0.0;
+
+        if (tile_n < total_tiles) {
+            uint base_u4 = (tile_n * nb) * 32u + lane32;
+            uint base_sc = (tile_n * nb) * 16u + (lane32 >> 1);
+            for (uint b = 0u; b < nb; ++b) {
+                uvec4 u = lm_buf.v[base_u4 + b * 32u];
+                float ws = float(ls_buf.v[base_sc + b * 16u]);
+                uint k0 = (b << 5) + k_half;
+                f16vec2 a0 = f16vec2(float16_t(0.0));
+                uint words[4] = uint[4](u.x, u.y, u.z, u.w);
+                for (uint wi = 0u; wi < 4u; ++wi) {
+                    uint w = words[wi];
+                    uint kb = k0 + wi * 4u;
+                    a0 += deqPair(w) * sx2[kb + 0u];
+                    a0 += deqPair(w >> 4u) * sx2[kb + 1u];
+                    a0 += deqPair(w >> 8u) * sx2[kb + 2u];
+                    a0 += deqPair(w >> 12u) * sx2[kb + 3u];
+                }
+                acc += (float(a0.x) + float(a0.y)) * ws;
+            }
+        }
+        acc += subgroupShuffleXor(acc, 1u);
+
+        if ((lane32 & 1u) == 0u) {
+            uint slot_in_wg = chunk_id * 16u + (lane32 >> 1);
+            if (k_row < pc.count) {
+                float val = acc;
+                if (need_tok_id) {
+                    int v = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[k_row] : int(k_row);
+                    val = applyRepPenalty(val, v);
+                    if (pc.draft_logit_out_addr != 0ul && v == pc.draft_check_tok) {
+                        BufOutF32(pc.draft_logit_out_addr).v[0] = val;
+                    }
+                }
+                s_vals[slot_in_wg] = val;
+            } else {
+                s_vals[slot_in_wg] = -3.4028234e38;
+            }
+        }
+        barrier();
+
+        float my_v = -3.4028234e38;
+        int my_k = 0x7FFFFFFF;
+        bool valid_row = false;
+        if (tid < 128u) {
+            uint kr = tile_base * 16u + tid;
+            if (kr < pc.count) {
+                my_v = s_vals[tid];
+                my_k = int(kr);
+                valid_row = true;
+            }
+        }
+
+        float bv = my_v;
+        int bk = my_k;
+        for (uint off = (gl_SubgroupSize >> 1); off > 0u; off >>= 1) {
+            float ov = subgroupShuffleXor(bv, off);
+            int ok = subgroupShuffleXor(bk, off);
+            if (ov > bv || (ov == bv && ok < bk)) { bv = ov; bk = ok; }
+        }
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sg_v[gl_SubgroupID] = bv;
+            s_sg_k[gl_SubgroupID] = bk;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float fv = s_sg_v[0];
+            int fk = s_sg_k[0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+                if (s_sg_v[s] > fv || (s_sg_v[s] == fv && s_sg_k[s] < fk)) {
+                    fv = s_sg_v[s];
+                    fk = s_sg_k[s];
+                }
+            }
+            s_sg_v[0] = fv;
+            s_sg_k[0] = fk;
+        }
+        barrier();
+
+        float tile_m = s_sg_v[0];
+        int tile_k = s_sg_k[0];
+        if (need_exp) {
+            float e = valid_row ? exp(my_v - tile_m) : 0.0;
+            e = subgroupAdd(e);
+            if (gl_SubgroupInvocationID == 0u) s_sg_e[gl_SubgroupID] = e;
+            barrier();
+            if (tid == 0u) {
+                float te = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) te += s_sg_e[s];
+                float new_m = max(wg_bv, tile_m);
+                wg_sum_exp = wg_sum_exp * exp(wg_bv - new_m) + te * exp(tile_m - new_m);
+                if (tile_m > wg_bv || (tile_m == wg_bv && tile_k < wg_bk)) wg_bk = tile_k;
+                wg_bv = new_m;
+            }
+        } else {
+            if (tid == 0u) {
+                if (tile_m > wg_bv || (tile_m == wg_bv && tile_k < wg_bk)) {
+                    wg_bv = tile_m;
+                    wg_bk = tile_k;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        BufOutF32(pc.stage_vals_addr).v[gl_WorkGroupID.x] = wg_bv;
+        BufOutI32(pc.stage_keys_addr).v[gl_WorkGroupID.x] = wg_bk;
+        if (need_exp) {
+            BufOutF32(pc.stage_exps_addr).v[gl_WorkGroupID.x] = wg_sum_exp;
+        }
     }
 }

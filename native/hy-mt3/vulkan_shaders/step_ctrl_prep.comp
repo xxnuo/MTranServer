@@ -1,0 +1,53 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufU32 { uint v[]; };
+
+// GpuBatchState layout (std430 uint/int array):
+// [0] B, [1] step_count, [2] any_active, [3] stop_count, [4] max_steps,
+// [5] rep_enable, [6] eos_token_id, [7] V, [8] pen_words_per_slot,
+// [9..24] stop_ids[16],
+// [25..280] active_slots[256],
+// [281..536] slot_past_len[256],
+// [537..792] slot_cur_tok[256],
+// [793..1048] slot_rem_tokens[256],
+// [1049..1304] slot_stopped[256],
+// [1305..] out_tokens[max_steps * B]
+
+layout(push_constant) uniform PC {
+    uint64_t state_addr;
+    uint64_t in_ids_addr;
+    uint64_t pos_ids_addr;
+    uint64_t slot_ids_addr;
+    uint64_t kv_wpos_addr;
+    uint64_t lm_slots_addr;
+    uint64_t ctrl_addr;
+    uint kv_seq_cap;
+} pc;
+
+void main() {
+    BufI32 st = BufI32(pc.state_addr);
+    uint tid = gl_LocalInvocationID.x;
+    int any_act = st.v[2];
+    if (tid == 0u) {
+        BufU32(pc.ctrl_addr).v[0] = uint(any_act);
+    }
+    if (any_act == 0) return;
+
+    uint B = uint(st.v[0]);
+    if (tid < B) {
+        int stopped = st.v[1049u + tid];
+        int slot = st.v[25u + tid];
+        int plen = st.v[281u + tid];
+        int cur = st.v[537u + tid];
+        BufI32(pc.in_ids_addr).v[tid] = (stopped == 0) ? cur : 0;
+        BufI32(pc.pos_ids_addr).v[tid] = (stopped == 0) ? plen : 0;
+        BufI32(pc.slot_ids_addr).v[tid] = slot;
+        BufI32(pc.kv_wpos_addr).v[tid] = (stopped == 0) ? plen : int(pc.kv_seq_cap - 1u);
+        BufI32(pc.lm_slots_addr).v[tid] = slot;
+    }
+}

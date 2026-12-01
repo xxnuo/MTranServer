@@ -1,0 +1,118 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(constant_id = 0) const uint USE_U16_BITS = 0u;
+#ifndef SPLIT_K
+#define SPLIT_K 4
+#endif
+#ifndef TILES_PER_WG
+#define TILES_PER_WG 2
+#endif
+#define WG_SZ (SPLIT_K * TILES_PER_WG * 32)
+layout(local_size_x = WG_SZ) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF16x2 { f16vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t w_q4_addr;
+    uint64_t w_scales_addr;
+    uint64_t bias_addr;
+    uint64_t out_addr;
+    uint64_t ctrl_addr;
+    uint N;
+    uint K;
+} pc;
+
+shared f16vec2 sx2[1024];
+shared float s_red[TILES_PER_WG][SPLIT_K][16];
+
+f16vec2 deqPair(uint packed_nib, f16vec2 c1032) {
+    uint masked = (packed_nib & 0x000F000Fu) | 0x64006400u;
+    if (USE_U16_BITS != 0u) {
+        return uint16BitsToHalf(u16vec2(uint16_t(masked), uint16_t(masked >> 16u))) - c1032;
+    } else {
+        return f16vec2(unpackHalf2x16(masked)) - c1032;
+    }
+}
+
+void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint chunk_id = tid >> 5;
+    uint local_tile = chunk_id / uint(SPLIT_K);
+    uint k_split = chunk_id % uint(SPLIT_K);
+    uint lane32 = tid & 31u;
+    uint k_half = (lane32 & 1u) << 4;
+    uint nb = pc.K >> 6;
+    uint total_tiles = (pc.N + 15u) >> 4;
+
+    BufF16x2 xb = BufF16x2(pc.x_addr);
+    BufU4 wb = BufU4(pc.w_q4_addr);
+    BufF16 sb = BufF16(pc.w_scales_addr);
+    BufOutF16 ob = BufOutF16(pc.out_addr);
+    const f16vec2 c1032 = f16vec2(float16_t(1032.0));
+
+    for (uint tile_base = gl_WorkGroupID.x * uint(TILES_PER_WG); tile_base < total_tiles; tile_base += gl_NumWorkGroups.x * uint(TILES_PER_WG)) {
+        uint tile_n = tile_base + local_tile;
+        bool valid_tile = tile_n < total_tiles;
+        uint row = tile_n * 16u + (lane32 >> 1);
+        uint base_u4 = (tile_n * nb) * 32u + lane32;
+        uint base_sc = (tile_n * nb) * 16u + (lane32 >> 1);
+        float acc = 0.0;
+
+        for (uint b0 = 0u; b0 < nb; b0 += 32u) {
+            uint cb = min(32u, nb - b0);
+            uint total_f16x2 = cb * 32u;
+            for (uint i = tid; i < total_f16x2; i += uint(WG_SZ)) {
+                sx2[i] = xb.v[b0 * 32u + i];
+            }
+            barrier();
+
+            if (valid_tile) {
+                for (uint bs = k_split; bs < cb; bs += uint(SPLIT_K)) {
+                    uint gb = b0 + bs;
+                    uvec4 u = wb.v[base_u4 + gb * 32u];
+                    float ws = float(sb.v[base_sc + gb * 16u]);
+                    uint k0 = (bs << 5) + k_half;
+                    f16vec2 a0 = f16vec2(float16_t(0.0));
+                    uint words[4] = uint[4](u.x, u.y, u.z, u.w);
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        uint w = words[wi];
+                        uint kb = k0 + wi * 4u;
+                        a0 += deqPair(w, c1032) * sx2[kb + 0u];
+                        a0 += deqPair(w >> 4u, c1032) * sx2[kb + 1u];
+                        a0 += deqPair(w >> 8u, c1032) * sx2[kb + 2u];
+                        a0 += deqPair(w >> 12u, c1032) * sx2[kb + 3u];
+                    }
+                    acc += (float(a0.x) + float(a0.y)) * ws;
+                }
+            }
+            barrier();
+        }
+
+        acc += subgroupShuffleXor(acc, 1u);
+        if ((lane32 & 1u) == 0u) {
+            s_red[local_tile][k_split][lane32 >> 1] = acc;
+        }
+        barrier();
+        if (valid_tile && k_split == 0u && (lane32 & 1u) == 0u && row < pc.N) {
+            uint r = lane32 >> 1;
+            float sum = 0.0;
+            for (uint s = 0u; s < uint(SPLIT_K); ++s) sum += s_red[local_tile][s][r];
+            float bv = (pc.bias_addr != 0ul) ? float(BufF16(pc.bias_addr).v[row]) : 0.0;
+            ob.v[row] = float16_t(sum + bv);
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,147 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(constant_id = 0) const uint USE_U16_BITS = 0u;
+#ifndef TM
+#define TM 8
+#endif
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF16x2 { f16vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t w_q4_addr;
+    uint64_t w_scales_addr;
+    uint64_t bias_addr;
+    uint64_t out_addr;
+    uint64_t ctrl_addr;
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+shared f16vec2 sx2[TM][128];
+
+f16vec2 deqPair(uint packed_nib, f16vec2 c1032) {
+    uint masked = (packed_nib & 0x000F000Fu) | 0x64006400u;
+    if (USE_U16_BITS != 0u) {
+        return uint16BitsToHalf(u16vec2(uint16_t(masked), uint16_t(masked >> 16u))) - c1032;
+    } else {
+        return f16vec2(unpackHalf2x16(masked)) - c1032;
+    }
+}
+
+void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.y * uint(TM);
+    if (m0 >= pc.M) return;
+    uint tile_m = min(uint(TM), pc.M - m0);
+
+    uint nb = pc.K >> 6;
+    uint total_tiles = (pc.N + 15u) >> 4;
+    uint chunk_id = tid >> 5;
+    uint lane32 = tid & 31u;
+    uint tile_n = gl_WorkGroupID.x * 4u + chunk_id;
+    bool valid_tile = tile_n < total_tiles;
+    uint row = tile_n * 16u + (lane32 >> 1);
+    bool valid_row = valid_tile && (row < pc.N);
+    uint k_half = (lane32 & 1u) << 4;
+
+    BufF16x2 xb = BufF16x2(pc.x_addr);
+    BufU4 wb = BufU4(pc.w_q4_addr);
+    BufF16 sb = BufF16(pc.w_scales_addr);
+
+    float acc[TM];
+    for (uint ts = 0u; ts < uint(TM); ++ts) acc[ts] = 0.0;
+
+    uint base_u4 = (tile_n * nb) * 32u + lane32;
+    uint base_sc = (tile_n * nb) * 16u + (lane32 >> 1);
+    const f16vec2 c1032 = f16vec2(float16_t(1032.0));
+
+    for (uint b0 = 0u; b0 < nb; b0 += 4u) {
+        uint cb = min(4u, nb - b0);
+        uint total_f16x2 = tile_m * cb * 32u;
+        for (uint idx = tid; idx < total_f16x2; idx += 128u) {
+            uint ts = idx / (cb * 32u);
+            uint rem = idx % (cb * 32u);
+            sx2[ts][rem] = xb.v[((m0 + ts) * (pc.K >> 1)) + (b0 * 32u) + rem];
+        }
+        barrier();
+
+        if (valid_tile) {
+            if (tile_m == uint(TM)) {
+                for (uint bs = 0u; bs < cb; ++bs) {
+                    uint gb = b0 + bs;
+                    uvec4 u = wb.v[base_u4 + gb * 32u];
+                    float ws = float(sb.v[base_sc + gb * 16u]);
+                    f16vec2 ba[TM];
+                    for (uint ts = 0u; ts < uint(TM); ++ts) ba[ts] = f16vec2(float16_t(0.0));
+                    uint kb = bs * 32u + k_half;
+                    uint words[4] = uint[4](u.x, u.y, u.z, u.w);
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        uint w = words[wi];
+                        f16vec2 w0 = deqPair(w, c1032);
+                        f16vec2 w1 = deqPair(w >> 4u, c1032);
+                        f16vec2 w2 = deqPair(w >> 8u, c1032);
+                        f16vec2 w3 = deqPair(w >> 12u, c1032);
+                        uint kbase = kb + wi * 4u;
+                        for (uint ts = 0u; ts < uint(TM); ++ts) {
+                            ba[ts] += w0 * sx2[ts][kbase + 0u];
+                            ba[ts] += w1 * sx2[ts][kbase + 1u];
+                            ba[ts] += w2 * sx2[ts][kbase + 2u];
+                            ba[ts] += w3 * sx2[ts][kbase + 3u];
+                        }
+                    }
+                    for (uint ts = 0u; ts < uint(TM); ++ts) acc[ts] += (float(ba[ts].x) + float(ba[ts].y)) * ws;
+                }
+            } else {
+                for (uint bs = 0u; bs < cb; ++bs) {
+                    uint gb = b0 + bs;
+                    uvec4 u = wb.v[base_u4 + gb * 32u];
+                    float ws = float(sb.v[base_sc + gb * 16u]);
+                    f16vec2 ba[TM];
+                    for (uint ts = 0u; ts < uint(TM); ++ts) ba[ts] = f16vec2(float16_t(0.0));
+                    uint kb = bs * 32u + k_half;
+                    uint words[4] = uint[4](u.x, u.y, u.z, u.w);
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        uint w = words[wi];
+                        f16vec2 w0 = deqPair(w, c1032);
+                        f16vec2 w1 = deqPair(w >> 4u, c1032);
+                        f16vec2 w2 = deqPair(w >> 8u, c1032);
+                        f16vec2 w3 = deqPair(w >> 12u, c1032);
+                        uint kbase = kb + wi * 4u;
+                        for (uint ts = 0u; ts < tile_m; ++ts) {
+                            ba[ts] += w0 * sx2[ts][kbase + 0u];
+                            ba[ts] += w1 * sx2[ts][kbase + 1u];
+                            ba[ts] += w2 * sx2[ts][kbase + 2u];
+                            ba[ts] += w3 * sx2[ts][kbase + 3u];
+                        }
+                    }
+                    for (uint ts = 0u; ts < tile_m; ++ts) acc[ts] += (float(ba[ts].x) + float(ba[ts].y)) * ws;
+                }
+            }
+        }
+        barrier();
+    }
+
+    float bv = (valid_row && pc.bias_addr != 0ul) ? float(BufF16(pc.bias_addr).v[row]) : 0.0;
+    BufOutF16 ob = BufOutF16(pc.out_addr);
+    for (uint ts = 0u; ts < tile_m; ++ts) {
+        float v = acc[ts] + subgroupShuffleXor(acc[ts], 1u);
+        if (valid_row && (lane32 & 1u) == 0u) {
+            ob.v[(m0 + ts) * pc.N + row] = float16_t(v + bv);
+        }
+    }
+}

@@ -1,0 +1,82 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t xq_addr;
+    uint64_t xs_addr;
+    uint64_t xm_addr;
+    uint64_t ctrl_addr;
+    uint M;
+    uint K;
+} pc;
+
+shared float s_max[8];
+shared int s_sum[8];
+shared int s_q[64];
+
+void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
+    uint b = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint nb = pc.K >> 6;
+    if (m >= pc.M || b >= nb) return;
+
+    uint blk = m * nb + b;
+    float xv = float(BufF16(pc.x_addr).v[blk * 64u + tid]);
+
+    float mx = subgroupMax(abs(xv));
+    if (gl_SubgroupInvocationID == 0u) s_max[gl_SubgroupID] = mx;
+    barrier();
+
+    if (tid == 0u) {
+        float gmax = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) gmax = max(gmax, s_max[s]);
+        s_max[0] = (gmax > 0.0) ? (gmax / 127.0) : 0.0;
+    }
+    barrier();
+
+    float sc = s_max[0];
+    float inv_sc = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    int q = clamp(int(roundEven(xv * inv_sc)), -127, 127);
+    s_q[tid] = q;
+
+    int ps = subgroupAdd(q);
+    if (gl_SubgroupInvocationID == 0u) s_sum[gl_SubgroupID] = ps;
+    barrier();
+
+    if (tid == 0u) {
+        int tot = 0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += s_sum[s];
+        BufOutF16(pc.xs_addr).v[blk] = float16_t(sc);
+        BufOutI32(pc.xm_addr).v[blk] = tot * 8;
+    }
+
+    if (tid < 8u) {
+        uint k0 = tid * 8u;
+        uint p0 = (uint(s_q[k0 + 0u]) & 0xFFu)
+                | ((uint(s_q[k0 + 4u]) & 0xFFu) << 8u)
+                | ((uint(s_q[k0 + 1u]) & 0xFFu) << 16u)
+                | ((uint(s_q[k0 + 5u]) & 0xFFu) << 24u);
+        uint p1 = (uint(s_q[k0 + 2u]) & 0xFFu)
+                | ((uint(s_q[k0 + 6u]) & 0xFFu) << 8u)
+                | ((uint(s_q[k0 + 3u]) & 0xFFu) << 16u)
+                | ((uint(s_q[k0 + 7u]) & 0xFFu) << 24u);
+        BufOutI32 xq = BufOutI32(pc.xq_addr);
+        xq.v[blk * 16u + tid * 2u + 0u] = int(p0);
+        xq.v[blk * 16u + tid * 2u + 1u] = int(p1);
+    }
+}

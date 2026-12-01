@@ -2,19 +2,19 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(constant_id = 0) const uint BITS = 4u;
-layout(constant_id = 1) const uint FP16_SCALES = 1u;
-layout(constant_id = 2) const uint FUSED_GU = 1u;
-layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint USE_U16_BITS = 0u;
+layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufF4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF16x2 { f16vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufU4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
 
 layout(push_constant) uniform PC {
@@ -30,114 +30,142 @@ layout(push_constant) uniform PC {
     uint64_t num_tiles_addr;
     uint64_t sorted_tok_addr;
     uint64_t moe_act_h_addr;
+    uint64_t ctrl_addr;
     uint H;
     uint moe_i;
 } pc;
 
-shared float sx[3][264];
+shared f16vec2 sx2[8][64];
 
-float readScale(uint64_t base_addr, uint idx) {
-    if (FP16_SCALES != 0u) {
-        return float(BufF16(base_addr).v[idx]);
+f16vec2 deqPairQ4(uint packed_nib) {
+    uint masked = (packed_nib & 0x000F000Fu) | 0x64006400u;
+    if (USE_U16_BITS != 0u) {
+        return uint16BitsToHalf(u16vec2(uint16_t(masked), uint16_t(masked >> 16u))) - f16vec2(float16_t(1032.0));
     } else {
-        return BufF32(base_addr).v[idx];
+        return f16vec2(unpackHalf2x16(masked)) - f16vec2(float16_t(1032.0));
+    }
+}
+
+f16vec2 deqPairQ2(uint packed_2b) {
+    uint masked = (packed_2b & 0x00030003u) | 0x64006400u;
+    if (USE_U16_BITS != 0u) {
+        return uint16BitsToHalf(u16vec2(uint16_t(masked), uint16_t(masked >> 16u))) - f16vec2(float16_t(1026.0));
+    } else {
+        return f16vec2(unpackHalf2x16(masked)) - f16vec2(float16_t(1026.0));
     }
 }
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
     uint t = gl_WorkGroupID.y;
     if (int(t) >= BufI32(pc.num_tiles_addr).v[0]) return;
-    uint r0 = gl_WorkGroupID.x * 32u;
-    if (r0 >= pc.moe_i) return;
 
     uint tid = gl_LocalInvocationID.x;
-    uint sg_id = gl_SubgroupID;
-    uint lane = gl_SubgroupInvocationID;
-    uint row_sub = lane >> 2;
-    uint b_sub = lane & 3u;
-    uint local_r = r0 + sg_id * 8u + row_sub;
-    bool valid = local_r < pc.moe_i;
-    uint u_row = (FUSED_GU != 0u) ? (pc.moe_i + local_r) : local_r;
+    uint chunk_id = tid >> 5;
+    uint lane32 = tid & 31u;
+    uint nb = pc.H >> 6;
 
     int e = BufI32(pc.tile_exp_addr).v[t];
     int m0 = BufI32(pc.tile_m0_addr).v[t];
     int cnt = BufI32(pc.tile_cnt_addr).v[t];
-    uint nb = pc.H >> 6;
-    uint64_t bpb = (BITS == 4u) ? 32ul : 16ul;
 
     uint64_t e_base = pc.layer_base_addr + uint64_t(e) * pc.expert_stride;
     uint64_t g_q_addr = e_base;
     uint64_t g_s_addr = e_base + pc.gate_q_bytes;
-    uint64_t u_q_addr = (FUSED_GU != 0u) ? e_base : (e_base + pc.gate_bytes);
-    uint64_t u_s_addr = (FUSED_GU != 0u) ? (e_base + pc.gate_q_bytes) : (e_base + pc.gate_bytes + pc.up_q_bytes);
+    uint64_t u_q_addr = e_base + pc.gate_bytes;
+    uint64_t u_s_addr = u_q_addr + pc.up_q_bytes;
 
-    BufF4 h_f4 = BufF4(pc.hidden_addr);
+    BufF16x2 h_buf = BufF16x2(pc.hidden_addr);
     BufI32 stok = BufI32(pc.sorted_tok_addr);
-    BufU32 gq_buf = BufU32(g_q_addr);
-    BufU32 uq_buf = BufU32(u_q_addr);
+    BufU4 gq_buf = BufU4(g_q_addr);
+    BufU4 uq_buf = BufU4(u_q_addr);
+    BufF16 gs_buf = BufF16(g_s_addr);
+    BufF16 us_buf = BufF16(u_s_addr);
     BufOutF16 act_out = BufOutF16(pc.moe_act_h_addr);
 
-    for (int sub0 = 0; sub0 < cnt; sub0 += 3) {
-        int small_cnt = min(3, cnt - sub0);
-        float ag[3] = float[3](0.0, 0.0, 0.0);
-        float au[3] = float[3](0.0, 0.0, 0.0);
+    uint tile_n = gl_WorkGroupID.x * 8u + chunk_id;
+    uint rows_per_tile = (BITS == 4u) ? 16u : 32u;
+    uint local_r = (BITS == 4u) ? (tile_n * 16u + (lane32 >> 1)) : (tile_n * 32u + lane32);
+    bool valid = local_r < pc.moe_i;
 
-        for (uint b0 = 0u; b0 < nb; b0 += 4u) {
-            uint chunk_b = min(4u, nb - b0);
-            uint chunk_f4 = chunk_b * 16u;
-            uint total_f4 = uint(small_cnt) * chunk_f4;
-            for (uint idx = tid; idx < total_f4; idx += 128u) {
-                uint ts = idx / chunk_f4;
-                uint kf4 = idx % chunk_f4;
+    uint base_u4 = (tile_n * nb) * 32u + lane32;
+    uint base_sc = (BITS == 4u) ? ((tile_n * nb) * 16u + (lane32 >> 1)) : ((tile_n * nb) * 32u + lane32);
+    uint k_half = (lane32 & 1u) << 4;
+
+    for (int sub0 = 0; sub0 < cnt; sub0 += 8) {
+        int small_cnt = min(8, cnt - sub0);
+        float ag[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        float au[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        for (uint b0 = 0u; b0 < nb; b0 += 2u) {
+            uint cb = min(2u, nb - b0);
+            uint total_f16x2 = uint(small_cnt) * cb * 32u;
+            for (uint idx = tid; idx < total_f16x2; idx += 256u) {
+                uint ts = idx / (cb * 32u);
+                uint rem = idx % (cb * 32u);
                 int tok = stok.v[m0 + sub0 + int(ts)];
-                uint64_t f4_off = (uint64_t(tok) * uint64_t(pc.H) + uint64_t(b0 << 6) + uint64_t(kf4 << 2)) >> 2;
-                vec4 fv = h_f4.v[uint(f4_off)];
-                uint kk = kf4 << 2;
-                sx[ts][kk + 0u] = fv.x;
-                sx[ts][kk + 1u] = fv.y;
-                sx[ts][kk + 2u] = fv.z;
-                sx[ts][kk + 3u] = fv.w;
+                sx2[ts][rem] = h_buf.v[(uint(tok) * (pc.H >> 1)) + (b0 * 32u) + rem];
             }
             barrier();
 
-            if (valid && b_sub < chunk_b) {
-                uint gb = b0 + b_sub;
-                float gs = readScale(g_s_addr, uint(uint64_t(local_r) * uint64_t(nb) + uint64_t(gb)));
-                float us = readScale(u_s_addr, uint(uint64_t(u_row) * uint64_t(nb) + uint64_t(gb)));
-                uint k_base = b_sub << 6;
-                if (BITS == 4u) {
-                    uint64_t gq_off = (uint64_t(local_r) * uint64_t(nb) * bpb) / 4ul + uint64_t(gb) * 8ul;
-                    uint64_t uq_off = (uint64_t(u_row) * uint64_t(nb) * bpb) / 4ul + uint64_t(gb) * 8ul;
-                    for (uint w = 0u; w < 8u; ++w) {
-                        uint pg = gq_buf.v[uint(gq_off + w)];
-                        uint pu = uq_buf.v[uint(uq_off + w)];
-                        for (uint j = 0u; j < 8u; ++j) {
-                            float wg = float(int((pg >> (4u * j)) & 0x0Fu) - 8) * gs;
-                            float wu = float(int((pu >> (4u * j)) & 0x0Fu) - 8) * us;
-                            uint kk = k_base + w * 8u + j;
+            if (valid) {
+                for (uint bs = 0u; bs < cb; ++bs) {
+                    uint gb = b0 + bs;
+                    uvec4 ug = gq_buf.v[base_u4 + gb * 32u];
+                    uvec4 uu = uq_buf.v[base_u4 + gb * 32u];
+                    float gs = float(gs_buf.v[base_sc + gb * rows_per_tile]);
+                    float us = float(us_buf.v[base_sc + gb * rows_per_tile]);
+                    uint words_g[4] = uint[4](ug.x, ug.y, ug.z, ug.w);
+                    uint words_u[4] = uint[4](uu.x, uu.y, uu.z, uu.w);
+
+                    f16vec2 bag[8], bau[8];
+                    for (int ts = 0; ts < small_cnt; ++ts) {
+                        bag[ts] = f16vec2(float16_t(0.0));
+                        bau[ts] = f16vec2(float16_t(0.0));
+                    }
+
+                    if (BITS == 4u) {
+                        uint kb = bs * 32u + k_half;
+                        for (uint wi = 0u; wi < 4u; ++wi) {
+                            uint wg = words_g[wi];
+                            uint wu = words_u[wi];
+                            f16vec2 wg0 = deqPairQ4(wg), wg1 = deqPairQ4(wg >> 4u), wg2 = deqPairQ4(wg >> 8u), wg3 = deqPairQ4(wg >> 12u);
+                            f16vec2 wu0 = deqPairQ4(wu), wu1 = deqPairQ4(wu >> 4u), wu2 = deqPairQ4(wu >> 8u), wu3 = deqPairQ4(wu >> 12u);
+                            uint kbase = kb + wi * 4u;
                             for (int ts = 0; ts < small_cnt; ++ts) {
-                                float xv = sx[ts][kk];
-                                ag[ts] += wg * xv;
-                                au[ts] += wu * xv;
+                                f16vec2 x0 = sx2[ts][kbase + 0u];
+                                f16vec2 x1 = sx2[ts][kbase + 1u];
+                                f16vec2 x2 = sx2[ts][kbase + 2u];
+                                f16vec2 x3 = sx2[ts][kbase + 3u];
+                                bag[ts] += wg0 * x0 + wg1 * x1 + wg2 * x2 + wg3 * x3;
+                                bau[ts] += wu0 * x0 + wu1 * x1 + wu2 * x2 + wu3 * x3;
+                            }
+                        }
+                    } else {
+                        uint kb = bs * 32u;
+                        for (uint wi = 0u; wi < 4u; ++wi) {
+                            uint wg = words_g[wi];
+                            uint wu = words_u[wi];
+                            uint kbase = kb + wi * 8u;
+                            for (uint s = 0u; s < 8u; s += 2u) {
+                                f16vec2 wg0 = deqPairQ2(wg >> (2u * s));
+                                f16vec2 wg1 = deqPairQ2(wg >> (2u * (s + 1u)));
+                                f16vec2 wu0 = deqPairQ2(wu >> (2u * s));
+                                f16vec2 wu1 = deqPairQ2(wu >> (2u * (s + 1u)));
+                                for (int ts = 0; ts < small_cnt; ++ts) {
+                                    f16vec2 x0 = sx2[ts][kbase + s];
+                                    f16vec2 x1 = sx2[ts][kbase + s + 1u];
+                                    bag[ts] += wg0 * x0 + wg1 * x1;
+                                    bau[ts] += wu0 * x0 + wu1 * x1;
+                                }
                             }
                         }
                     }
-                } else {
-                    uint64_t gq_off = (uint64_t(local_r) * uint64_t(nb) * bpb) / 4ul + uint64_t(gb) * 4ul;
-                    uint64_t uq_off = (uint64_t(u_row) * uint64_t(nb) * bpb) / 4ul + uint64_t(gb) * 4ul;
-                    for (uint w = 0u; w < 4u; ++w) {
-                        uint pg = gq_buf.v[uint(gq_off + w)];
-                        uint pu = uq_buf.v[uint(uq_off + w)];
-                        for (uint j = 0u; j < 16u; ++j) {
-                            float wg = float(int((pg >> (2u * j)) & 0x03u) - 2) * gs;
-                            float wu = float(int((pu >> (2u * j)) & 0x03u) - 2) * us;
-                            uint kk = k_base + w * 16u + j;
-                            for (int ts = 0; ts < small_cnt; ++ts) {
-                                float xv = sx[ts][kk];
-                                ag[ts] += wg * xv;
-                                au[ts] += wu * xv;
-                            }
-                        }
+
+                    for (int ts = 0; ts < small_cnt; ++ts) {
+                        ag[ts] += (float(bag[ts].x) + float(bag[ts].y)) * gs;
+                        au[ts] += (float(bau[ts].x) + float(bau[ts].y)) * us;
                     }
                 }
             }
@@ -147,11 +175,11 @@ void main() {
         for (int ts = 0; ts < small_cnt; ++ts) {
             float g = ag[ts];
             float u = au[ts];
-            g += subgroupShuffleXor(g, 2u);
-            g += subgroupShuffleXor(g, 1u);
-            u += subgroupShuffleXor(u, 2u);
-            u += subgroupShuffleXor(u, 1u);
-            if (valid && b_sub == 0u) {
+            if (BITS == 4u) {
+                g += subgroupShuffleXor(g, 1u);
+                u += subgroupShuffleXor(u, 1u);
+            }
+            if (valid && (BITS == 2u || (lane32 & 1u) == 0u)) {
                 float act = (g / (1.0 + exp(-g))) * u;
                 act_out.v[uint(uint64_t(m0 + sub0 + ts) * uint64_t(pc.moe_i) + uint64_t(local_r))] = float16_t(act);
             }

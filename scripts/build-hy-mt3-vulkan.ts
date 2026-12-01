@@ -81,13 +81,42 @@ function compileShadersToHeader(compiler: ShaderCompiler, shaderDir: string, out
   for (const file of files) {
     const name = file.replace(/\.comp$/, '').replace(/[^a-zA-Z0-9_]/g, '_');
     const srcPath = path.join(shaderDir, file);
-    if (name === 'q4_gemm_dp4a') {
-      for (const tm of [4, 8, 16]) {
+    if (name === 'q4_gemv_fp16') {
+      for (const wg of [64, 128, 256]) {
+        const vName = `${name}_wg${wg}`;
+        const spvPath = path.join(tmpSpvDir, `${vName}.spv`);
+        compileOne(srcPath, spvPath, [`-DWG_SZ=${wg}`]);
+        emitSpv(vName, spvPath);
+      }
+      continue;
+    }
+    if (name === 'q4_gemv_fp16_splitk') {
+      const cfgs: Array<[string, string[]]> = [
+        ['sk2', ['-DSPLIT_K=2', '-DTILES_PER_WG=4']],
+        ['sk4', ['-DSPLIT_K=4', '-DTILES_PER_WG=2']],
+      ];
+      for (const [suffix, defs] of cfgs) {
+        const vName = `q4_gemv_fp16_${suffix}`;
+        const spvPath = path.join(tmpSpvDir, `${vName}.spv`);
+        compileOne(srcPath, spvPath, defs);
+        emitSpv(vName, spvPath);
+      }
+      continue;
+    }
+    if (name === 'q4_gemm_fp16' || name === 'q4_gemm_dp4a' || name === 'lmhead_gemm_argmax') {
+      for (const tm of [4, 8]) {
         const vName = `${name}_tm${tm}`;
         const spvPath = path.join(tmpSpvDir, `${vName}.spv`);
         compileOne(srcPath, spvPath, [`-DTM=${tm}`]);
         emitSpv(vName, spvPath);
       }
+      continue;
+    }
+    if (name === 'lmhead_gemm_dp4a') {
+      const vName = `${name}_tm8`;
+      const spvPath = path.join(tmpSpvDir, `${vName}.spv`);
+      compileOne(srcPath, spvPath, [`-DTM=8`]);
+      emitSpv(vName, spvPath);
       continue;
     }
     const spvPath = path.join(tmpSpvDir, `${name}.spv`);

@@ -1,0 +1,71 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(constant_id = 0) const uint FP16_SCALES = 0u;
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer BufOutU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t src_q4;
+    uint64_t src_s;
+    uint64_t dst_q4;
+    uint64_t dst_s;
+    uint N;
+    uint K;
+    float sc_mult;
+} pc;
+
+uint packEvenOddQ4(uint raw) {
+    uint e = (raw & 0x0000000Fu)
+           | ((raw >> 4u) & 0x000000F0u)
+           | ((raw >> 8u) & 0x00000F00u)
+           | ((raw >> 12u) & 0x0000F000u);
+    uint o = ((raw << 12u) & 0x000F0000u)
+           | ((raw << 8u) & 0x00F00000u)
+           | ((raw << 4u) & 0x0F000000u)
+           | (raw & 0xF0000000u);
+    return e | o;
+}
+
+void main() {
+    uint tile_n = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = pc.K >> 6;
+    if (b >= nb) return;
+
+    uint r_local = lane >> 1;
+    uint half_k = lane & 1u;
+    uint r = tile_n * 16u + r_local;
+
+    uvec4 out_u = uvec4(0u);
+    if (r < pc.N) {
+        BufU32 sq = BufU32(pc.src_q4);
+        uint64_t row_w = uint64_t(r) * uint64_t(nb * 8u) + uint64_t(b * 8u + half_k * 4u);
+        out_u.x = packEvenOddQ4(sq.v[uint(row_w + 0ul)]);
+        out_u.y = packEvenOddQ4(sq.v[uint(row_w + 1ul)]);
+        out_u.z = packEvenOddQ4(sq.v[uint(row_w + 2ul)]);
+        out_u.w = packEvenOddQ4(sq.v[uint(row_w + 3ul)]);
+    }
+    uint64_t dst_q_idx = (uint64_t(tile_n) * uint64_t(nb) + uint64_t(b)) * 32ul + uint64_t(lane);
+    BufOutU4(pc.dst_q4).v[uint(dst_q_idx)] = out_u;
+
+    if (half_k == 0u) {
+        float sc = 0.0;
+        if (r < pc.N) {
+            uint64_t s_idx = uint64_t(r) * uint64_t(nb) + uint64_t(b);
+            float raw_s = (FP16_SCALES != 0u) ? float(BufF16(pc.src_s).v[uint(s_idx)])
+                                              : BufF32(pc.src_s).v[uint(s_idx)];
+            sc = raw_s * pc.sc_mult;
+        }
+        uint64_t dst_s_idx = (uint64_t(tile_n) * uint64_t(nb) + uint64_t(b)) * 16ul + uint64_t(r_local);
+        BufOutF16(pc.dst_s).v[uint(dst_s_idx)] = float16_t(sc);
+    }
+}

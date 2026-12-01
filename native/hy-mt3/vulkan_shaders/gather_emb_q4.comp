@@ -1,25 +1,29 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOut { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
 
 layout(push_constant) uniform PC {
     uint64_t emb_q4;
     uint64_t emb_scales;
     uint64_t input_ids;
     uint64_t out_addr;
+    uint64_t ctrl_addr;
     uint H;
     uint V;
     uint M;
+    float residual_scale;
 } pc;
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
     uint d = gl_GlobalInvocationID.x;
     uint m = gl_GlobalInvocationID.y;
     if (m >= pc.M || d >= pc.H) return;
@@ -27,7 +31,7 @@ void main() {
     int tok = BufI32(pc.input_ids).v[m];
     uint64_t out_idx = uint64_t(m) * uint64_t(pc.H) + uint64_t(d);
     if (tok < 0 || uint(tok) >= pc.V) {
-        BufOut(pc.out_addr).v[uint(out_idx)] = 0.0;
+        BufOutF16(pc.out_addr).v[uint(out_idx)] = float16_t(0.0);
         return;
     }
 
@@ -40,6 +44,6 @@ void main() {
     uint64_t w_off = (uint64_t(tok) * uint64_t(nb) + uint64_t(blk)) * 8ul + uint64_t(word_in_blk);
     uint pk = BufU32(pc.emb_q4).v[uint(w_off)];
     int nib = int((pk >> (4u * nib_idx)) & 0x0Fu);
-    float sc = BufF32(pc.emb_scales).v[uint(uint64_t(tok) * uint64_t(nb) + uint64_t(blk))];
-    BufOut(pc.out_addr).v[uint(out_idx)] = float(nib - 8) * sc;
+    float sc = float(BufF16(pc.emb_scales).v[uint(uint64_t(tok) * uint64_t(nb) + uint64_t(blk))]);
+    BufOutF16(pc.out_addr).v[uint(out_idx)] = float16_t(float(nib - 8) * sc * pc.residual_scale);
 }

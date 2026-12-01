@@ -1,27 +1,31 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
 
 layout(push_constant) uniform PC {
     uint64_t gu_addr;
     uint64_t out_addr;
+    uint64_t ctrl_addr;
     uint inter;
     uint M;
 } pc;
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
     uint idx = gl_GlobalInvocationID.x;
     uint total = pc.M * pc.inter;
     if (idx >= total) return;
     uint m = idx / pc.inter;
     uint c = idx % pc.inter;
-    BufF32 gu = BufF32(pc.gu_addr);
-    float g = gu.v[uint(uint64_t(m) * uint64_t(2u * pc.inter) + uint64_t(c))];
-    float u = gu.v[uint(uint64_t(m) * uint64_t(2u * pc.inter) + uint64_t(pc.inter + c))];
-    BufOutF32(pc.out_addr).v[idx] = (g / (1.0 + exp(-g))) * u;
+    BufF16 gu = BufF16(pc.gu_addr);
+    float g = float(gu.v[uint(uint64_t(m) * uint64_t(2u * pc.inter) + uint64_t(c))]);
+    float u = float(gu.v[uint(uint64_t(m) * uint64_t(2u * pc.inter) + uint64_t(pc.inter + c))]);
+    BufOutF16(pc.out_addr).v[idx] = float16_t((g / (1.0 + exp(-g))) * u);
 }

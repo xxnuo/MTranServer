@@ -1,13 +1,15 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
 
@@ -17,6 +19,7 @@ layout(push_constant) uniform PC {
     uint64_t router_bias_addr;
     uint64_t out_experts_addr;
     uint64_t out_weights_addr;
+    uint64_t ctrl_addr;
     uint M;
     uint H;
     uint E;
@@ -30,28 +33,29 @@ shared float s_probs[512];
 shared float s_scores[512];
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
     uint m = gl_WorkGroupID.x;
-    uint tid = gl_LocalInvocationID.x;
     if (m >= pc.M) return;
 
     uint sg_id = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
     uint64_t x_base = uint64_t(m) * uint64_t(pc.H);
 
-    BufF32 h_buf = BufF32(pc.hidden_addr);
-    BufF32 rw_buf = BufF32(pc.router_w_addr);
+    BufF16 h_buf = BufF16(pc.hidden_addr);
+    BufF16 rw_buf = BufF16(pc.router_w_addr);
 
-    for (uint e = sg_id; e < pc.E; e += 8u) {
+    for (uint e = sg_id; e < pc.E; e += gl_NumSubgroups) {
         uint64_t rw_base = uint64_t(e) * uint64_t(pc.H);
         float d = 0.0;
-        for (uint i = lane; i < pc.H; i += 32u) {
-            d += rw_buf.v[uint(rw_base + i)] * h_buf.v[uint(x_base + i)];
+        for (uint i = lane; i < pc.H; i += gl_SubgroupSize) {
+            d += float(rw_buf.v[uint(rw_base + i)]) * float(h_buf.v[uint(x_base + i)]);
         }
         d = subgroupAdd(d);
         if (lane == 0u) {
             float p = 1.0 / (1.0 + exp(-d));
             s_probs[e] = p;
-            float b = (pc.router_bias_addr != 0ul) ? BufF32(pc.router_bias_addr).v[e] : 0.0;
+            float b = (pc.router_bias_addr != 0ul) ? float(BufF16(pc.router_bias_addr).v[e]) : 0.0;
             s_scores[e] = p + b;
         }
     }
@@ -64,14 +68,14 @@ void main() {
         for (uint k = 0u; k < pc.top_k; ++k) {
             float local_best = -3.4028234e38;
             int local_idx = 0;
-            for (uint e = lane; e < pc.E; e += 32u) {
+            for (uint e = lane; e < pc.E; e += gl_SubgroupSize) {
                 float sc = s_scores[e];
                 if (sc > local_best || (sc == local_best && int(e) < local_idx)) {
                     local_best = sc;
                     local_idx = int(e);
                 }
             }
-            for (uint off = 16u; off > 0u; off >>= 1) {
+            for (uint off = (gl_SubgroupSize >> 1); off > 0u; off >>= 1) {
                 float ov = subgroupShuffleXor(local_best, off);
                 int oi = subgroupShuffleXor(local_idx, off);
                 if (ov > local_best || (ov == local_best && oi < local_idx)) {

@@ -1,27 +1,31 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
 
 layout(push_constant) uniform PC {
     uint64_t src_addr;
     uint64_t indices_addr;
     uint64_t dst_addr;
+    uint64_t ctrl_addr;
     uint num_lm;
     uint H;
 } pc;
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
     uint idx = gl_GlobalInvocationID.x;
     uint total = pc.num_lm * pc.H;
     if (idx >= total) return;
     uint r = idx / pc.H;
     uint d = idx % pc.H;
     int src_row = BufI32(pc.indices_addr).v[r];
-    BufOutF32(pc.dst_addr).v[idx] = BufF32(pc.src_addr).v[uint(uint64_t(src_row) * uint64_t(pc.H) + uint64_t(d))];
+    BufOutF16(pc.dst_addr).v[idx] = BufF16(pc.src_addr).v[uint(uint64_t(src_row) * uint64_t(pc.H) + uint64_t(d))];
 }

@@ -1,0 +1,246 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+
+#ifndef TM
+#define TM 8
+#endif
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BufU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutI32 { int v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t xq_addr;
+    uint64_t xs_addr;
+    uint64_t xm_addr;
+    uint64_t lm_q4_addr;
+    uint64_t lm_scales_addr;
+    uint64_t shortlist_addr;
+    uint64_t pen_bits_addr;
+    uint64_t lm_slots_addr;
+    uint64_t extra_pen_ids_addr;
+    uint64_t extra_pen_offs_addr;
+    uint64_t extra_pen_cnts_addr;
+    uint64_t draft_check_toks_addr;
+    uint64_t draft_logits_out_addr;
+    uint64_t stage_vals_addr;
+    uint64_t stage_keys_addr;
+    uint64_t stage_exps_addr;
+    uint64_t ctrl_addr;
+    float rep_penalty;
+    uint M_lm;
+    uint count;
+    uint H;
+    uint pen_words_per_slot;
+} pc;
+
+shared int sx_q8[TM][64];
+shared float sx_sc[TM][4];
+shared int sx_sm[TM][4];
+shared float s_tile[TM][128];
+shared float s_sg_v[16];
+shared int s_sg_k[16];
+shared float s_sg_e[16];
+
+float applyRepPenalty(float val, int v, uint m) {
+    if (pc.rep_penalty == 1.0) return val;
+    int slot = (pc.lm_slots_addr != 0ul) ? BufI32(pc.lm_slots_addr).v[m] : 0;
+    uint pf_off = uint(slot) * pc.pen_words_per_slot + (uint(v) >> 5);
+    bool pen = ((BufU32(pc.pen_bits_addr).v[pf_off] >> (uint(v) & 31u)) & 1u) != 0u;
+    if (!pen && pc.extra_pen_cnts_addr != 0ul && pc.extra_pen_ids_addr != 0ul) {
+        int exc = BufI32(pc.extra_pen_cnts_addr).v[m];
+        int exo = BufI32(pc.extra_pen_offs_addr).v[m];
+        BufI32 ex_buf = BufI32(pc.extra_pen_ids_addr);
+        for (int j = 0; j < exc; ++j) {
+            if (ex_buf.v[exo + j] == v) { pen = true; break; }
+        }
+    }
+    return pen ? ((val > 0.0) ? (val / pc.rep_penalty) : (val * pc.rep_penalty)) : val;
+}
+
+void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.y * uint(TM);
+    uint n0 = gl_WorkGroupID.x * 128u;
+    if (m0 >= pc.M_lm || n0 >= pc.count) return;
+    uint tile_m = min(uint(TM), pc.M_lm - m0);
+
+    uint nb = pc.H >> 6;
+    uint total_tiles = (pc.count + 15u) >> 4;
+    uint chunk_id = tid >> 5;
+    uint lane32 = tid & 31u;
+    uint tile_n = gl_WorkGroupID.x * 8u + chunk_id;
+    bool valid_tile = tile_n < total_tiles;
+    uint k_row = tile_n * 16u + (lane32 >> 1);
+    bool valid_row = valid_tile && (k_row < pc.count);
+    uint half_off = (lane32 & 1u) * 8u;
+
+    BufI32 xq = BufI32(pc.xq_addr);
+    BufF16 xs = BufF16(pc.xs_addr);
+    BufI32 xm = BufI32(pc.xm_addr);
+    BufU4 lm_buf = BufU4(pc.lm_q4_addr);
+    BufF16 ls_buf = BufF16(pc.lm_scales_addr);
+
+    float acc[TM];
+    for (uint ts = 0u; ts < uint(TM); ++ts) acc[ts] = 0.0;
+
+    uint base_u4 = (tile_n * nb) * 32u + lane32;
+    uint base_sc = (tile_n * nb) * 16u + (lane32 >> 1);
+
+    for (uint b0 = 0u; b0 < nb; b0 += 4u) {
+        uint cb = min(4u, nb - b0);
+        uint tot_q = tile_m * cb * 16u;
+        for (uint idx = tid; idx < tot_q; idx += 256u) {
+            uint ts = idx / (cb * 16u);
+            uint rem = idx % (cb * 16u);
+            uint bs = rem >> 4;
+            uint wi = rem & 15u;
+            sx_q8[ts][rem] = xq.v[((m0 + ts) * nb + b0 + bs) * 16u + wi];
+        }
+        uint tot_m = tile_m * cb;
+        for (uint idx = tid; idx < tot_m; idx += 256u) {
+            uint ts = idx / cb;
+            uint bs = idx % cb;
+            uint mb = (m0 + ts) * nb + (b0 + bs);
+            sx_sc[ts][bs] = float(xs.v[mb]);
+            sx_sm[ts][bs] = xm.v[mb];
+        }
+        barrier();
+
+        if (valid_tile) {
+            for (uint bs = 0u; bs < cb; ++bs) {
+                uint gb = b0 + bs;
+                uvec4 u = lm_buf.v[base_u4 + gb * 32u];
+                float ws = float(ls_buf.v[base_sc + gb * 16u]);
+                int w0 = int(u.x & 0x0F0F0F0Fu), w1 = int((u.x >> 4u) & 0x0F0F0F0Fu);
+                int w2 = int(u.y & 0x0F0F0F0Fu), w3 = int((u.y >> 4u) & 0x0F0F0F0Fu);
+                int w4 = int(u.z & 0x0F0F0F0Fu), w5 = int((u.z >> 4u) & 0x0F0F0F0Fu);
+                int w6 = int(u.w & 0x0F0F0F0Fu), w7 = int((u.w >> 4u) & 0x0F0F0F0Fu);
+                uint qoff = bs * 16u + half_off;
+                if (tile_m == uint(TM)) {
+                    for (uint ts = 0u; ts < uint(TM); ++ts) {
+                        int d = 0;
+                        d += dotPacked4x8EXT(w0, sx_q8[ts][qoff + 0u]);
+                        d += dotPacked4x8EXT(w1, sx_q8[ts][qoff + 1u]);
+                        d += dotPacked4x8EXT(w2, sx_q8[ts][qoff + 2u]);
+                        d += dotPacked4x8EXT(w3, sx_q8[ts][qoff + 3u]);
+                        d += dotPacked4x8EXT(w4, sx_q8[ts][qoff + 4u]);
+                        d += dotPacked4x8EXT(w5, sx_q8[ts][qoff + 5u]);
+                        d += dotPacked4x8EXT(w6, sx_q8[ts][qoff + 6u]);
+                        d += dotPacked4x8EXT(w7, sx_q8[ts][qoff + 7u]);
+                        d = d + subgroupShuffleXor(d, 1u);
+                        acc[ts] += float(d - sx_sm[ts][bs]) * (sx_sc[ts][bs] * ws);
+                    }
+                } else {
+                    for (uint ts = 0u; ts < tile_m; ++ts) {
+                        int d = 0;
+                        d += dotPacked4x8EXT(w0, sx_q8[ts][qoff + 0u]);
+                        d += dotPacked4x8EXT(w1, sx_q8[ts][qoff + 1u]);
+                        d += dotPacked4x8EXT(w2, sx_q8[ts][qoff + 2u]);
+                        d += dotPacked4x8EXT(w3, sx_q8[ts][qoff + 3u]);
+                        d += dotPacked4x8EXT(w4, sx_q8[ts][qoff + 4u]);
+                        d += dotPacked4x8EXT(w5, sx_q8[ts][qoff + 5u]);
+                        d += dotPacked4x8EXT(w6, sx_q8[ts][qoff + 6u]);
+                        d += dotPacked4x8EXT(w7, sx_q8[ts][qoff + 7u]);
+                        d = d + subgroupShuffleXor(d, 1u);
+                        acc[ts] += float(d - sx_sm[ts][bs]) * (sx_sc[ts][bs] * ws);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    bool need_tok_id = (pc.rep_penalty != 1.0) || (pc.draft_check_toks_addr != 0ul && pc.draft_logits_out_addr != 0ul);
+    int v = -1;
+    if (valid_row && (lane32 & 1u) == 0u && need_tok_id) {
+        v = (pc.shortlist_addr != 0ul) ? BufI32(pc.shortlist_addr).v[k_row] : int(k_row);
+    }
+
+    uint slot_in_wg = chunk_id * 16u + (lane32 >> 1);
+    for (uint ts = 0u; ts < tile_m; ++ts) {
+        float val = acc[ts];
+        if ((lane32 & 1u) == 0u) {
+            if (valid_row) {
+                uint m = m0 + ts;
+                if (need_tok_id) {
+                    val = applyRepPenalty(val, v, m);
+                    if (pc.draft_check_toks_addr != 0ul && pc.draft_logits_out_addr != 0ul) {
+                        if (v == BufI32(pc.draft_check_toks_addr).v[m]) {
+                            BufOutF32(pc.draft_logits_out_addr).v[m] = val;
+                        }
+                    }
+                }
+                s_tile[ts][slot_in_wg] = val;
+            } else {
+                s_tile[ts][slot_in_wg] = -3.4028234e38;
+            }
+        }
+    }
+    barrier();
+
+    bool need_exp = (pc.stage_exps_addr != 0ul);
+    for (uint ts = 0u; ts < tile_m; ++ts) {
+        float my_v = -3.4028234e38;
+        int my_k = 0x7FFFFFFF;
+        bool vrow = false;
+        if (tid < 128u && (n0 + tid) < pc.count) {
+            my_v = s_tile[ts][tid];
+            my_k = int(n0 + tid);
+            vrow = true;
+        }
+        float bv = my_v;
+        int bk = my_k;
+        for (uint off = (gl_SubgroupSize >> 1); off > 0u; off >>= 1) {
+            float ov = subgroupShuffleXor(bv, off);
+            int ok = subgroupShuffleXor(bk, off);
+            if (ov > bv || (ov == bv && ok < bk)) { bv = ov; bk = ok; }
+        }
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sg_v[gl_SubgroupID] = bv;
+            s_sg_k[gl_SubgroupID] = bk;
+        }
+        barrier();
+        if (tid == 0u) {
+            float fv = s_sg_v[0];
+            int fk = s_sg_k[0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+                if (s_sg_v[s] > fv || (s_sg_v[s] == fv && s_sg_k[s] < fk)) {
+                    fv = s_sg_v[s];
+                    fk = s_sg_k[s];
+                }
+            }
+            uint out_off = (m0 + ts) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+            BufOutF32(pc.stage_vals_addr).v[out_off] = fv;
+            BufOutI32(pc.stage_keys_addr).v[out_off] = fk;
+            s_sg_v[0] = fv;
+        }
+        if (need_exp) {
+            barrier();
+            float tile_m_val = s_sg_v[0];
+            float e = vrow ? exp(my_v - tile_m_val) : 0.0;
+            e = subgroupAdd(e);
+            if (gl_SubgroupInvocationID == 0u) s_sg_e[gl_SubgroupID] = e;
+            barrier();
+            if (tid == 0u) {
+                float te = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) te += s_sg_e[s];
+                uint out_off = (m0 + ts) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+                BufOutF32(pc.stage_exps_addr).v[out_off] = te;
+            }
+        }
+        barrier();
+    }
+}

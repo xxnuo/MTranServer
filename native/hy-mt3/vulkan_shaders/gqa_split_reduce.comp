@@ -1,17 +1,20 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout(local_size_x = 128) in;
 
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer BufOutF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer BufOutF16 { float16_t v[]; };
 
 layout(push_constant) uniform PC {
     uint64_t split_m_addr;
     uint64_t split_l_addr;
     uint64_t split_o_addr;
     uint64_t attn_out_addr;
+    uint64_t ctrl_addr;
     uint M;
     uint num_q_heads;
     uint head_dim;
@@ -19,6 +22,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
     uint qh = gl_WorkGroupID.x;
     uint m = gl_WorkGroupID.y;
     uint d = gl_LocalInvocationID.x;
@@ -44,5 +49,5 @@ void main() {
         }
     }
     float inv = (gl > 0.0) ? (1.0 / gl) : 0.0;
-    BufOutF32(pc.attn_out_addr).v[uint((uint64_t(m) * uint64_t(pc.num_q_heads) + uint64_t(qh)) * uint64_t(pc.head_dim) + uint64_t(d))] = acc * inv;
+    BufOutF16(pc.attn_out_addr).v[uint((uint64_t(m) * uint64_t(pc.num_q_heads) + uint64_t(qh)) * uint64_t(pc.head_dim) + uint64_t(d))] = float16_t(acc * inv);
 }

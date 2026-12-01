@@ -4,6 +4,7 @@
 
 layout(local_size_x = 256) in;
 
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufU32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufI32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BufF32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufRWI32 { int v[]; };
@@ -21,6 +22,7 @@ layout(push_constant) uniform PC {
     uint64_t sorted_w_addr;
     uint64_t tok_assign_cnt_addr;
     uint64_t tok_assign_pos_addr;
+    uint64_t ctrl_addr;
     uint num_assign;
     uint E;
     uint top_k;
@@ -31,6 +33,8 @@ shared int s_cnt[512];
 shared int s_wr[512];
 
 void main() {
+    if (pc.ctrl_addr != 0ul && BufU32(pc.ctrl_addr).v[0] == 0u) return;
+
     uint tid = gl_LocalInvocationID.x;
     for (uint e = tid; e < pc.E; e += 256u) s_cnt[e] = 0;
     BufRWI32 tcnt = BufRWI32(pc.tok_assign_cnt_addr);
