@@ -24,6 +24,7 @@ export function buildHyMt3Metal(required = false): string | null {
     mkdirSync(stagingDir, { recursive: true });
     const stagedBin = path.join(stagingDir, 'hy-mt3-metal-worker');
     const source = path.join(root, 'native/hy-mt3/metal_llm.mm');
+    const aneSource = path.join(root, 'native/hy-mt3/ane_accel.mm');
 
     const compile = spawnSync(
       compiler,
@@ -39,7 +40,10 @@ export function buildHyMt3Metal(required = false): string | null {
         'Metal',
         '-framework',
         'Foundation',
+        '-framework',
+        'CoreML',
         source,
+        aneSource,
         '-o',
         stagedBin,
       ],
