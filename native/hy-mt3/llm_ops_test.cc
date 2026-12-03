@@ -1,4 +1,5 @@
 #include "llm_ops.h"
+#include "llm_ops_internal.h"
 #include "gpu_protocol.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -1730,9 +1732,365 @@ void maybeRunMicrobench() {
   std::cout << "  Fused: SkipRmsMod4(2560)=" << us_srms << "us SwiGLUMod4(6912)=" << us_swig << "us\n";
 }
 
+void testHwHelpersAndQ3AndInt8Kv() {
+  assert(detectPcoreCount() >= 1);
+  applyPcoreQos();
+  (void)hasAvxVnni();
+  (void)hasAvx512Vnni();
+  (void)hasAvx512Vbmi();
+  (void)hasFastInt8Matmul();
+  (void)hasFastN16Matmul();
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64)
+  assert(hasFastInt8Matmul());
+#endif
+
+  std::mt19937 rng(3030);
+  std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+  std::uniform_int_distribution<int> q3dist(0, 7);
+
+  constexpr std::size_t K = 256;
+  constexpr std::size_t N = 19;
+  constexpr std::size_t nb = K / 64;
+
+  std::vector<std::uint8_t> w_q3(N * nb * 24, 0);
+  std::vector<int> w_q3_vals(N * K, 0);
+  std::vector<float> w_s32(N * nb);
+  std::vector<std::uint16_t> w_s16(N * nb);
+  std::vector<float> bias(N);
+  for (std::size_t n = 0; n < N; ++n) {
+    bias[n] = 0.05f * static_cast<float>(static_cast<int>(n) - 9);
+    for (std::size_t b = 0; b < nb; ++b) {
+      w_s32[n * nb + b] = 0.03125f * static_cast<float>(1 + ((n + b * 5) % 7));
+      w_s16[n * nb + b] = mtran::hy_mt3::gpu::fp32ToFp16(w_s32[n * nb + b]);
+      std::uint8_t* blk = w_q3.data() + (n * nb + b) * 24;
+      std::uint16_t hi[4] = {};
+      for (std::size_t j = 0; j < 16; ++j) {
+        std::uint8_t lo_byte = 0;
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+          const int q = q3dist(rng);
+          w_q3_vals[n * K + b * 64 + 4 * j + lane] = q;
+          lo_byte |= static_cast<std::uint8_t>((q & 3) << (2 * lane));
+          if (q & 4) hi[lane] |= static_cast<std::uint16_t>(1u << j);
+        }
+        blk[j] = lo_byte;
+      }
+      std::memcpy(blk + 16, hi, sizeof(hi));
+    }
+  }
+
+  std::vector<std::uint8_t> w_q3_n8k16;
+  std::vector<std::uint16_t> w_q3_n8k16_scales;
+  packQ3Block64ToN8K16(w_q3.data(), w_s16.data(), true, N, K, w_q3_n8k16, w_q3_n8k16_scales);
+
+  for (std::size_t M : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{5}, std::size_t{17}}) {
+    std::vector<float> x(M * K);
+    for (float& v : x) v = fdist(rng);
+    std::vector<std::int8_t> x_q_m4(M * K);
+    std::vector<float> x_s(M * nb);
+    std::vector<std::int32_t> x_sum2(M * nb);
+    for (std::size_t m = 0; m < M; ++m) {
+      quantizeRowBlock64Mod4(x.data() + m * K, K, x_q_m4.data() + m * K, x_s.data() + m * nb, x_sum2.data() + m * nb);
+    }
+
+    std::vector<float> out_ref(M * N, 0.0f);
+    for (std::size_t m = 0; m < M; ++m) {
+      for (std::size_t n = 0; n < N; ++n) {
+        double acc = bias[n];
+        for (std::size_t b = 0; b < nb; ++b) {
+          std::int32_t dot = 0;
+          for (std::size_t j = 0; j < 16; ++j) {
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+              const int q = w_q3_vals[n * K + b * 64 + 4 * j + lane];
+              const std::int8_t xq = x_q_m4[m * K + b * 64 + lane * 16 + j];
+              dot += (q - 4) * static_cast<std::int32_t>(xq);
+            }
+          }
+          acc += static_cast<double>(dot) * static_cast<double>(x_s[m * nb + b] * w_s32[n * nb + b]);
+        }
+        out_ref[m * N + n] = static_cast<float>(acc);
+      }
+    }
+
+    std::vector<float> out_b64(M * N, 0.0f), out_n8(M * N, 0.0f);
+    matmulQ3Block64Range(x_q_m4.data(), x_s.data(), x_sum2.data(), M, K, w_q3.data(), w_s16.data(), true, bias.data(), 0, N, out_b64.data(), N, 1.0f, false);
+    matmulQ3N8K16Range(x_q_m4.data(), x_s.data(), x_sum2.data(), M, K, w_q3_n8k16.data(), w_q3_n8k16_scales.data(), bias.data(), 0, N, out_n8.data(), N, 1.0f, false);
+    for (std::size_t i = 0; i < M * N; ++i) {
+      assert(std::fabs(out_ref[i] - out_b64[i]) < 1e-4f);
+      assert(std::fabs(out_ref[i] - out_n8[i]) < 1e-4f);
+    }
+
+    matmulQ3Block64Range(x_q_m4.data(), x_s.data(), x_sum2.data(), M, K, w_q3.data(), w_s32.data(), false, nullptr, 3, N, out_b64.data(), N, 0.5f, true);
+    matmulQ3N8K16Range(x_q_m4.data(), x_s.data(), x_sum2.data(), M, K, w_q3_n8k16.data(), w_q3_n8k16_scales.data(), nullptr, 3, N, out_n8.data(), N, 0.5f, true);
+    for (std::size_t i = 0; i < M * N; ++i) {
+      assert(std::fabs(out_b64[i] - out_n8[i]) < 1e-4f);
+    }
+  }
+
+  // Test INT8 KV write + GQA Attention (Group, BatchGroup, SplitK + Merge)
+  constexpr std::size_t B = 2, S = 3, nqh = 8, nkvh = 2, hd = 128, max_pos = 16, kv_stride = 8;
+  const std::size_t q_dim = nqh * hd, kv_dim = nkvh * hd, qkv_dim = q_dim + 2 * kv_dim;
+  std::vector<float> qkv(B * S * qkv_dim);
+  for (float& v : qkv) v = fdist(rng);
+  std::vector<std::int64_t> pos_ids = {0, 2, 5, 1, 4, 7};
+  std::vector<float> cos_cache(max_pos * (hd / 2)), sin_cache(max_pos * (hd / 2));
+  for (std::size_t p = 0; p < max_pos; ++p) {
+    for (std::size_t i = 0; i < hd / 2; ++i) {
+      const float angle = static_cast<float>(p) * std::pow(10000.0f, -2.0f * static_cast<float>(i) / hd);
+      cos_cache[p * (hd / 2) + i] = std::cos(angle);
+      sin_cache[p * (hd / 2) + i] = std::sin(angle);
+    }
+  }
+  std::vector<float> qw(hd), kw(hd);
+  for (std::size_t i = 0; i < hd; ++i) {
+    qw[i] = 0.6f + 0.005f * static_cast<float>(i);
+    kw[i] = 1.1f - 0.004f * static_cast<float>(i);
+  }
+  std::vector<float> q_ref(B * S * q_dim), k_ref(B * S * kv_dim), v_ref(B * S * kv_dim);
+  hunyuanRopeQkNorm(qkv.data(), pos_ids.data(), cos_cache.data(), sin_cache.data(), max_pos,
+                    qw.data(), kw.data(), B, S, nqh, nkvh, hd, 1e-5f,
+                    q_ref.data(), k_ref.data(), v_ref.data(), {}, true);
+
+  std::vector<float> q_i8_out(B * S * q_dim, 0.0f);
+  std::vector<std::vector<std::int8_t>> k_cache(B, std::vector<std::int8_t>(nkvh * kv_stride * hd, 0));
+  std::vector<std::vector<std::uint16_t>> k_sc(B, std::vector<std::uint16_t>(nkvh * kv_stride, 0));
+  std::vector<std::vector<std::int8_t>> v_cache(B, std::vector<std::int8_t>(nkvh * kv_stride * hd, 0));
+  std::vector<std::vector<std::uint16_t>> v_sc(B, std::vector<std::uint16_t>(nkvh * kv_stride, 0));
+  std::vector<std::int8_t*> kc_ptrs(B * S), vc_ptrs(B * S);
+  std::vector<std::uint16_t*> ks_ptrs(B * S), vs_ptrs(B * S);
+  std::vector<std::size_t> wpos(B * S);
+  for (std::size_t b = 0; b < B; ++b) {
+    for (std::size_t s = 0; s < S; ++s) {
+      const std::size_t t = b * S + s;
+      kc_ptrs[t] = k_cache[b].data();
+      ks_ptrs[t] = k_sc[b].data();
+      vc_ptrs[t] = v_cache[b].data();
+      vs_ptrs[t] = v_sc[b].data();
+      wpos[t] = s;
+    }
+  }
+  ropeQkNormWriteKvI8(
+      qkv.data(), pos_ids.data(), cos_cache.data(), sin_cache.data(), max_pos,
+      qw.data(), kw.data(), B * S, nqh, nkvh, hd, 1e-5f, q_i8_out.data(),
+      kc_ptrs.data(), ks_ptrs.data(), vc_ptrs.data(), vs_ptrs.data(),
+      kv_stride, wpos.data(), {}, true);
+  for (std::size_t i = 0; i < B * S * q_dim; ++i) {
+    assert(std::fabs(q_ref[i] - q_i8_out[i]) < 1e-5f);
+  }
+  for (std::size_t b = 0; b < B; ++b) {
+    for (std::size_t s = 0; s < S; ++s) {
+      for (std::size_t h = 0; h < nkvh; ++h) {
+        const std::size_t sc_off = h * kv_stride + s;
+        const float ks = mtran::hy_mt3::gpu::fp16ToFp32(k_sc[b][sc_off]);
+        const float vs = mtran::hy_mt3::gpu::fp16ToFp32(v_sc[b][sc_off]);
+        for (std::size_t d = 0; d < hd; ++d) {
+          const float kd = static_cast<float>(k_cache[b][sc_off * hd + d]) * ks;
+          const float vd = static_cast<float>(v_cache[b][sc_off * hd + d]) * vs;
+          assert(std::fabs(kd - k_ref[(b * S + s) * kv_dim + h * hd + d]) <= ks * 0.55f);
+          assert(std::fabs(vd - v_ref[(b * S + s) * kv_dim + h * hd + d]) <= vs * 0.55f);
+        }
+      }
+    }
+  }
+
+  constexpr std::size_t prefix_len = 11, suffix_len = 7, num_q = 4;
+  const float gqa_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+  std::vector<std::int8_t> pk(prefix_len * hd), pv(prefix_len * hd), sk(suffix_len * hd), sv(suffix_len * hd);
+  std::vector<std::uint16_t> pks(prefix_len), pvs(prefix_len), sks(suffix_len), svs(suffix_len);
+  std::uniform_int_distribution<int> i8dist(-127, 127);
+  for (std::size_t t = 0; t < prefix_len; ++t) {
+    pks[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.01f * (1 + (t % 5)));
+    pvs[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.015f * (1 + (t % 4)));
+    for (std::size_t d = 0; d < hd; ++d) {
+      pk[t * hd + d] = static_cast<std::int8_t>(i8dist(rng));
+      pv[t * hd + d] = static_cast<std::int8_t>(i8dist(rng));
+    }
+  }
+  for (std::size_t t = 0; t < suffix_len; ++t) {
+    sks[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.012f * (1 + (t % 3)));
+    svs[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.011f * (1 + (t % 6)));
+    for (std::size_t d = 0; d < hd; ++d) {
+      sk[t * hd + d] = static_cast<std::int8_t>(i8dist(rng));
+      sv[t * hd + d] = static_cast<std::int8_t>(i8dist(rng));
+    }
+  }
+  std::vector<std::vector<float>> q_tok(3, std::vector<float>(num_q * hd));
+  std::vector<std::vector<float>> o_got(3, std::vector<float>(num_q * hd, 0.0f));
+  std::vector<std::vector<float>> o_batch(3, std::vector<float>(num_q * hd, 0.0f));
+  std::vector<const float*> q_ptrs(3);
+  std::vector<float*> o_ptrs(3);
+  std::vector<std::size_t> suf_lens = {3, 5, suffix_len};
+  for (std::size_t m = 0; m < 3; ++m) {
+    for (float& v : q_tok[m]) v = fdist(rng);
+    q_ptrs[m] = q_tok[m].data();
+    o_ptrs[m] = o_batch[m].data();
+    gqaAttentionGroupI8Prefix(
+        q_tok[m].data(), pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+        sk.data(), sks.data(), sv.data(), svs.data(), suf_lens[m],
+        num_q, 0, hd, gqa_scale, o_got[m].data());
+  }
+  gqaAttentionBatchGroupI8Prefix(
+      q_ptrs.data(), suf_lens.data(), 3,
+      pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+      sk.data(), sks.data(), sv.data(), svs.data(), suffix_len,
+      num_q, 0, hd, gqa_scale, o_ptrs.data());
+
+  for (std::size_t m = 0; m < 3; ++m) {
+    const std::size_t tlen = prefix_len + suf_lens[m];
+    for (std::size_t g = 0; g < num_q; ++g) {
+      std::vector<float> scores(tlen);
+      float mx = -1e30f;
+      for (std::size_t t = 0; t < tlen; ++t) {
+        const bool is_pre = t < prefix_len;
+        const std::size_t idx = is_pre ? t : (t - prefix_len);
+        const std::int8_t* kt = (is_pre ? pk.data() : sk.data()) + idx * hd;
+        const float ksc = mtran::hy_mt3::gpu::fp16ToFp32((is_pre ? pks.data() : sks.data())[idx]);
+        float s = 0.0f;
+        for (std::size_t d = 0; d < hd; ++d) s += q_tok[m][g * hd + d] * (static_cast<float>(kt[d]) * ksc);
+        scores[t] = s * gqa_scale;
+        mx = std::max(mx, scores[t]);
+      }
+      float sum_e = 0.0f;
+      for (std::size_t t = 0; t < tlen; ++t) { scores[t] = std::exp(scores[t] - mx); sum_e += scores[t]; }
+      for (std::size_t d = 0; d < hd; ++d) {
+        float ref = 0.0f;
+        for (std::size_t t = 0; t < tlen; ++t) {
+          const bool is_pre = t < prefix_len;
+          const std::size_t idx = is_pre ? t : (t - prefix_len);
+          const std::int8_t* vt = (is_pre ? pv.data() : sv.data()) + idx * hd;
+          const float vsc = mtran::hy_mt3::gpu::fp16ToFp32((is_pre ? pvs.data() : svs.data())[idx]);
+          ref += (scores[t] / sum_e) * (static_cast<float>(vt[d]) * vsc);
+        }
+        assert(std::fabs(o_got[m][g * hd + d] - ref) < 1e-4f);
+        assert(std::fabs(o_batch[m][g * hd + d] - ref) < 1e-4f);
+      }
+    }
+  }
+
+  std::vector<float> po(2 * num_q * hd, 0.0f), pm(2 * num_q, -1e30f), pl(2 * num_q, 0.0f), o_split(num_q * hd, 0.0f);
+  gqaAttentionSplitKI8Prefix(
+      q_tok[2].data(), pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+      sk.data(), sks.data(), sv.data(), svs.data(), suffix_len,
+      0, 9, num_q, 0, hd, gqa_scale, po.data(), pm.data(), pl.data());
+  gqaAttentionSplitKI8Prefix(
+      q_tok[2].data(), pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+      sk.data(), sks.data(), sv.data(), svs.data(), suffix_len,
+      9, prefix_len + suffix_len, num_q, 0, hd, gqa_scale,
+      po.data() + num_q * hd, pm.data() + num_q, pl.data() + num_q);
+  gqaAttentionMergeSplitsF16(po.data(), pm.data(), pl.data(), 2, num_q, 0, hd, o_split.data());
+  for (std::size_t i = 0; i < num_q * hd; ++i) {
+    assert(std::fabs(o_got[2][i] - o_split[i]) < 1e-4f);
+  }
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64)
+  // Explicitly verify baseline ARMv8.0 NEON tier parity even when DotProd/I8MM are active.
+  std::vector<float> x_b(4 * K);
+  for (float& v : x_b) v = fdist(rng);
+  std::vector<std::int8_t> x_q_eo(4 * K), x_q_m4(4 * K);
+  std::vector<float> x_s_eo(4 * nb), x_s_m4(4 * nb);
+  std::vector<std::int32_t> x_sum8(4 * nb), x_sum2(4 * nb);
+  for (std::size_t m = 0; m < 4; ++m) {
+    quantizeRowBlock64EvenOdd(x_b.data() + m * K, K, x_q_eo.data() + m * K, x_s_eo.data() + m * nb, x_sum8.data() + m * nb);
+    quantizeRowBlock64Mod4(x_b.data() + m * K, K, x_q_m4.data() + m * K, x_s_m4.data() + m * nb, x_sum2.data() + m * nb);
+  }
+  std::vector<float> out_q3_ref(4 * N, 0.0f), out_q3_neon(4 * N, 0.0f);
+  matmulQ3N8K16Range(x_q_m4.data(), x_s_m4.data(), x_sum2.data(), 4, K, w_q3_n8k16.data(), w_q3_n8k16_scales.data(), bias.data(), 0, N, out_q3_ref.data(), N);
+  mtran::hy_mt3::ops::detail::matmulQ3N8K16RangeArm64(x_q_m4.data(), x_s_m4.data(), x_sum2.data(), 4, K, w_q3_n8k16.data(), w_q3_n8k16_scales.data(), bias.data(), 0, N, out_q3_neon.data(), N, 1.0f, false);
+  for (std::size_t i = 0; i < 4 * N; ++i) assert(std::fabs(out_q3_ref[i] - out_q3_neon[i]) < 1e-4f);
+
+  std::vector<float> gqa_neon(num_q * hd, 0.0f);
+  mtran::hy_mt3::ops::detail::gqaAttentionGroupI8PrefixArm64(
+      q_tok[2].data(), pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+      sk.data(), sks.data(), sv.data(), svs.data(), suffix_len,
+      num_q, 0, hd, gqa_scale, gqa_neon.data());
+  for (std::size_t i = 0; i < num_q * hd; ++i) assert(std::fabs(o_got[2][i] - gqa_neon[i]) < 1e-4f);
+#endif
+  std::cout << "[PASS] testHwHelpersAndQ3AndInt8Kv\n";
+}
+
+void runArm64Benchmarks() {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64)
+  constexpr std::size_t K = 2048;
+  constexpr std::size_t N = 2048;
+  constexpr std::size_t nb = K / 64;
+  std::mt19937 rng(77);
+  std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+  std::uniform_int_distribution<int> bdist(0, 255);
+
+  std::vector<std::uint8_t> w_q4(N * nb * 32), w_q3(N * nb * 24), w_q2(N * nb * 16);
+  for (auto& b : w_q4) b = static_cast<std::uint8_t>(bdist(rng));
+  for (auto& b : w_q3) b = static_cast<std::uint8_t>(bdist(rng));
+  for (auto& b : w_q2) b = static_cast<std::uint8_t>(bdist(rng));
+  std::vector<std::uint16_t> w_s16(N * nb);
+  for (auto& s : w_s16) s = mtran::hy_mt3::gpu::fp32ToFp16(0.05f);
+
+  std::vector<std::uint8_t> w_q4_n8, w_q3_n8, w_q2_n8;
+  std::vector<std::uint16_t> ws_q4_n8, ws_q3_n8, ws_q2_n8;
+  packQ4Block64ToN8K8Eo(w_q4.data(), w_s16.data(), true, N, K, w_q4_n8, ws_q4_n8);
+  packQ3Block64ToN8K16(w_q3.data(), w_s16.data(), true, N, K, w_q3_n8, ws_q3_n8);
+  packQ2Block64ToN8K16(w_q2.data(), w_s16.data(), true, N, K, w_q2_n8, ws_q2_n8);
+
+  auto bench = [](const char* label, int iters, auto&& fn) {
+    fn();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) fn();
+    auto t1 = std::chrono::steady_clock::now();
+    const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+    std::cout << std::left << std::setw(38) << label << std::fixed << std::setprecision(1) << us << " us\n";
+  };
+
+  for (std::size_t M : {std::size_t{1}, std::size_t{4}, std::size_t{16}}) {
+    std::vector<float> x(M * K), out(M * N, 0.0f);
+    for (float& v : x) v = fdist(rng);
+    std::vector<std::int8_t> x_eo(M * K), x_m4(M * K);
+    std::vector<float> xs(M * nb);
+    std::vector<std::int32_t> xsum8(M * nb), xsum2(M * nb);
+    for (std::size_t m = 0; m < M; ++m) {
+      quantizeRowBlock64EvenOdd(x.data() + m * K, K, x_eo.data() + m * K, xs.data() + m * nb, xsum8.data() + m * nb);
+      quantizeRowBlock64Mod4(x.data() + m * K, K, x_m4.data() + m * K, xs.data() + m * nb, xsum2.data() + m * nb);
+    }
+    const int iters = (M == 1) ? 40 : 15;
+    std::cout << "\n--- Benchmark 2048x2048 M=" << M << " (pcores=" << detectPcoreCount() << ") ---\n";
+    bench("Q4 N8K8 ARMv8.0 NEON", iters, [&] {
+      mtran::hy_mt3::ops::detail::matmulQ4N8K8RangeArm64(x_eo.data(), xs.data(), xsum8.data(), M, K, w_q4_n8.data(), ws_q4_n8.data(), nullptr, 0, N, out.data(), N, 1.0f, false);
+    });
+    bench("Q4 N8K8 Dispatch (DotProd/I8MM)", iters, [&] {
+      matmulQ4N8K8Range(x_eo.data(), xs.data(), xsum8.data(), M, K, w_q4_n8.data(), ws_q4_n8.data(), nullptr, 0, N, out.data(), N);
+    });
+    bench("Q3 N8K16 ARMv8.0 NEON", iters, [&] {
+      mtran::hy_mt3::ops::detail::matmulQ3N8K16RangeArm64(x_m4.data(), xs.data(), xsum2.data(), M, K, w_q3_n8.data(), ws_q3_n8.data(), nullptr, 0, N, out.data(), N, 1.0f, false);
+    });
+    bench("Q3 N8K16 Dispatch (DotProd/I8MM)", iters, [&] {
+      matmulQ3N8K16Range(x_m4.data(), xs.data(), xsum2.data(), M, K, w_q3_n8.data(), ws_q3_n8.data(), nullptr, 0, N, out.data(), N);
+    });
+    bench("Q2 N8K16 ARMv8.0 NEON", iters, [&] {
+      mtran::hy_mt3::ops::detail::matmulQ2N8K16RangeArm64(x_m4.data(), xs.data(), xsum2.data(), M, K, w_q2_n8.data(), ws_q2_n8.data(), nullptr, 0, N, out.data(), N, 1.0f, false);
+    });
+    bench("Q2 N8K16 Dispatch (DotProd/I8MM)", iters, [&] {
+      matmulQ2N8K16Range(x_m4.data(), xs.data(), xsum2.data(), M, K, w_q2_n8.data(), ws_q2_n8.data(), nullptr, 0, N, out.data(), N);
+    });
+  }
+
+  constexpr std::size_t kv_len = 512, num_q = 4, hd = 128;
+  std::vector<float> q(num_q * hd, 0.2f), attn(num_q * hd, 0.0f);
+  std::vector<std::uint16_t> kf16(kv_len * hd, 0x3C00), vf16(kv_len * hd, 0x3C00);
+  std::vector<std::int8_t> ki8(kv_len * hd, 32), vi8(kv_len * hd, 32);
+  std::vector<std::uint16_t> ksc(kv_len, 0x3C00), vsc(kv_len, 0x3C00);
+  std::cout << "\n--- Benchmark GQA kv_len=512 num_q=4 hd=128 ---\n";
+  bench("GQA F16 ARMv8.0 NEON", 200, [&] {
+    mtran::hy_mt3::ops::detail::gqaAttentionGroupF16PrefixArm64(q.data(), kf16.data(), vf16.data(), kv_len, nullptr, nullptr, 0, num_q, 0, hd, 0.088f, attn.data());
+  });
+  bench("GQA F16 Dispatch (FP16)", 200, [&] {
+    gqaAttentionGroupF16Prefix(q.data(), kf16.data(), vf16.data(), kv_len, nullptr, nullptr, 0, num_q, 0, hd, 0.088f, attn.data());
+  });
+  bench("GQA I8 Dispatch", 200, [&] {
+    gqaAttentionGroupI8Prefix(q.data(), ki8.data(), ksc.data(), vi8.data(), vsc.data(), kv_len, nullptr, nullptr, nullptr, nullptr, 0, num_q, 0, hd, 0.088f, attn.data());
+  });
+#endif
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   std::cout << "llmBackend = " << llmBackend() << "\n";
   testRopeQkNorm();
   testSwiGLU();
@@ -1749,7 +2107,11 @@ int main() {
   testGqaPrefixAndFusedOps();
   testQ3AndN16Kernels();
   testSkipRmsMod4AndInt8Kv();
+  testHwHelpersAndQ3AndInt8Kv();
   std::cout << "ALL LLM OPS TESTS PASSED\n";
   maybeRunMicrobench();
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--bench") == 0) runArm64Benchmarks();
+  }
   return 0;
 }

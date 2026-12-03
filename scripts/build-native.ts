@@ -117,6 +117,9 @@ export function buildNative(): string | null {
       const llmAvx2: string[] = [];
       const llmVnni: string[] = [];
       const llmAvx512: string[] = [];
+      const llmArm64: string[] = [];
+      const llmArm64Dotprod: string[] = [];
+      const llmArm64I8mm: string[] = [];
       const hyMt3Dir = path.join(root, 'native/hy-mt3');
       if (arch === 'x64') {
         {
@@ -169,12 +172,62 @@ export function buildNative(): string | null {
           if (result.status === 0) llmAvx512.push(object);
           else console.warn(`[native] LLM AVX-512 compilation unavailable; retaining VNNI/AVX2/scalar: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
         }
+      } else if (arch === 'arm64') {
+        {
+          const object = path.join(buildDirectory, windows ? 'llm-ops-arm64.obj' : 'llm-ops-arm64.o');
+          const source = path.join(hyMt3Dir, 'llm_ops_arm64.cc');
+          // Keep baseline ARMv8.0 NEON in its own TU so baseline Android/Linux devices never SIGILL.
+          const result = spawnSync(compiler, windows ? [
+            '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
+            '/DMTRAN_LLM_HAVE_ARM64', ...target, '/c', source, `/Fo${object}`,
+          ] : [
+            '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
+            '-DMTRAN_LLM_HAVE_ARM64', ...target,
+            ...(process.platform === 'linux' ? ['-march=armv8-a'] : []),
+            '-c', source, '-o', object,
+          ], { encoding: 'utf8', env });
+          if (result.status === 0) llmArm64.push(object);
+          else console.warn(`[native] LLM ARM64 NEON compilation unavailable; retaining scalar: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
+        }
+        if (llmArm64.length && (!windows || /clang-cl(?:\.exe)?$/i.test(compiler))) {
+          const object = path.join(buildDirectory, windows ? 'llm-ops-arm64-dotprod.obj' : 'llm-ops-arm64-dotprod.o');
+          const source = path.join(hyMt3Dir, 'llm_ops_arm64_dotprod.cc');
+          const result = spawnSync(compiler, windows ? [
+            '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
+            '/DMTRAN_LLM_HAVE_ARM64_DOTPROD', ...target, '/clang:-march=armv8.2-a+dotprod+fp16',
+            '/c', source, `/Fo${object}`,
+          ] : [
+            '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
+            '-DMTRAN_LLM_HAVE_ARM64_DOTPROD', ...target, '-march=armv8.2-a+dotprod+fp16',
+            '-c', source, '-o', object,
+          ], { encoding: 'utf8', env });
+          if (result.status === 0) llmArm64Dotprod.push(object);
+          else console.warn(`[native] LLM ARM64 DotProd+FP16 compilation unavailable; retaining ARMv8.0 NEON: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
+        }
+        if (llmArm64Dotprod.length && (!windows || /clang-cl(?:\.exe)?$/i.test(compiler))) {
+          const object = path.join(buildDirectory, windows ? 'llm-ops-arm64-i8mm.obj' : 'llm-ops-arm64-i8mm.o');
+          const source = path.join(hyMt3Dir, 'llm_ops_arm64_i8mm.cc');
+          const result = spawnSync(compiler, windows ? [
+            '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
+            '/DMTRAN_LLM_HAVE_ARM64_I8MM', ...target, '/clang:-march=armv8.2-a+dotprod+fp16+i8mm',
+            '/c', source, `/Fo${object}`,
+          ] : [
+            '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
+            '-DMTRAN_LLM_HAVE_ARM64_I8MM', ...target, '-march=armv8.2-a+dotprod+fp16+i8mm',
+            '-c', source, '-o', object,
+          ], { encoding: 'utf8', env });
+          if (result.status === 0) llmArm64I8mm.push(object);
+          else console.warn(`[native] LLM ARM64 I8MM compilation unavailable; retaining DotProd+FP16: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
+        }
       }
       const llmDefines = [
         windows ? '/DMTRAN_NATIVE_LLM' : '-DMTRAN_NATIVE_LLM',
         ...(llmAvx2.length ? [windows ? '/DMTRAN_LLM_HAVE_AVX2' : '-DMTRAN_LLM_HAVE_AVX2'] : []),
         ...(llmVnni.length ? [windows ? '/DMTRAN_LLM_HAVE_VNNI' : '-DMTRAN_LLM_HAVE_VNNI'] : []),
         ...(llmAvx512.length ? [windows ? '/DMTRAN_LLM_HAVE_AVX512' : '-DMTRAN_LLM_HAVE_AVX512'] : []),
+        ...(llmArm64.length ? [windows ? '/DMTRAN_LLM_HAVE_ARM64' : '-DMTRAN_LLM_HAVE_ARM64'] : []),
+        ...(llmArm64Dotprod.length ? [windows ? '/DMTRAN_LLM_HAVE_ARM64_DOTPROD' : '-DMTRAN_LLM_HAVE_ARM64_DOTPROD'] : []),
+        ...(llmArm64I8mm.length ? [windows ? '/DMTRAN_LLM_HAVE_ARM64_I8MM' : '-DMTRAN_LLM_HAVE_ARM64_I8MM'] : []),
       ];
       llm.push(
         ...llmDefines,
@@ -184,6 +237,9 @@ export function buildNative(): string | null {
         ...llmAvx2,
         ...llmVnni,
         ...llmAvx512,
+        ...llmArm64,
+        ...llmArm64Dotprod,
+        ...llmArm64I8mm,
       );
     }
     const sources = [

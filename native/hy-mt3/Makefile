@@ -54,6 +54,39 @@ $(OUTPUT)/llm_ops_avx512-sanitize.o: llm_ops_avx512.cc llm_ops_internal.h | $(OU
 
 $(OUTPUT)/llm-ops-test-sanitize: llm_ops.cc llm_ops_test.cc llm_ops.h llm_ops_internal.h $(OUTPUT)/llm_ops_avx2-sanitize.o $(OUTPUT)/llm_ops_vnni-sanitize.o $(AVX512_SAN_OBJ) | $(OUTPUT)
 	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_AVX2 -DMTRAN_LLM_HAVE_VNNI $(AVX512_DEFS) -fsanitize=address,undefined -fno-omit-frame-pointer llm_ops.cc llm_ops_test.cc $(OUTPUT)/llm_ops_avx2-sanitize.o $(OUTPUT)/llm_ops_vnni-sanitize.o $(AVX512_SAN_OBJ) $(LDFLAGS) -o $@
+else ifneq (,$(filter aarch64 arm64,$(UNAME_M)))
+ARM64_BASE_FLAG := $(if $(filter Linux,$(shell uname -s)),-march=armv8-a,)
+
+test: $(OUTPUT)/llm-ops-test $(OUTPUT)/llm-ops-scalar-test
+	$(OUTPUT)/llm-ops-test
+	$(OUTPUT)/llm-ops-scalar-test
+
+sanitize: $(OUTPUT)/llm-ops-test-sanitize
+	$(OUTPUT)/llm-ops-test-sanitize
+
+$(OUTPUT)/llm_ops_arm64.o: llm_ops_arm64.cc llm_ops_internal.h | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64 $(ARM64_BASE_FLAG) -c $< -o $@
+
+$(OUTPUT)/llm_ops_arm64_dotprod.o: llm_ops_arm64_dotprod.cc llm_ops_internal.h | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64_DOTPROD -march=armv8.2-a+dotprod+fp16 -c $< -o $@
+
+$(OUTPUT)/llm_ops_arm64_i8mm.o: llm_ops_arm64_i8mm.cc llm_ops_internal.h | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64_I8MM -march=armv8.2-a+dotprod+fp16+i8mm -c $< -o $@
+
+$(OUTPUT)/llm-ops-test: llm_ops.cc llm_ops_test.cc llm_ops.h llm_ops_internal.h $(OUTPUT)/llm_ops_arm64.o $(OUTPUT)/llm_ops_arm64_dotprod.o $(OUTPUT)/llm_ops_arm64_i8mm.o | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64 -DMTRAN_LLM_HAVE_ARM64_DOTPROD -DMTRAN_LLM_HAVE_ARM64_I8MM llm_ops.cc llm_ops_test.cc $(OUTPUT)/llm_ops_arm64.o $(OUTPUT)/llm_ops_arm64_dotprod.o $(OUTPUT)/llm_ops_arm64_i8mm.o $(LDFLAGS) -o $@
+
+$(OUTPUT)/llm_ops_arm64-sanitize.o: llm_ops_arm64.cc llm_ops_internal.h | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64 $(ARM64_BASE_FLAG) -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
+
+$(OUTPUT)/llm_ops_arm64_dotprod-sanitize.o: llm_ops_arm64_dotprod.cc llm_ops_internal.h | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64_DOTPROD -march=armv8.2-a+dotprod+fp16 -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
+
+$(OUTPUT)/llm_ops_arm64_i8mm-sanitize.o: llm_ops_arm64_i8mm.cc llm_ops_internal.h | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64_I8MM -march=armv8.2-a+dotprod+fp16+i8mm -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
+
+$(OUTPUT)/llm-ops-test-sanitize: llm_ops.cc llm_ops_test.cc llm_ops.h llm_ops_internal.h $(OUTPUT)/llm_ops_arm64-sanitize.o $(OUTPUT)/llm_ops_arm64_dotprod-sanitize.o $(OUTPUT)/llm_ops_arm64_i8mm-sanitize.o | $(OUTPUT)
+	$(CXX) $(CPPFLAGS) -O1 -g $(TEST_FLAGS) -DMTRAN_LLM_HAVE_ARM64 -DMTRAN_LLM_HAVE_ARM64_DOTPROD -DMTRAN_LLM_HAVE_ARM64_I8MM -fsanitize=address,undefined -fno-omit-frame-pointer llm_ops.cc llm_ops_test.cc $(OUTPUT)/llm_ops_arm64-sanitize.o $(OUTPUT)/llm_ops_arm64_dotprod-sanitize.o $(OUTPUT)/llm_ops_arm64_i8mm-sanitize.o $(LDFLAGS) -o $@
 else
 test: $(OUTPUT)/llm-ops-scalar-test
 	$(OUTPUT)/llm-ops-scalar-test

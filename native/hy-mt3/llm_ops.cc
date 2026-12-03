@@ -12,6 +12,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -29,17 +30,35 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#include <cstdio>
+#include <sched.h>
+#if (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(__has_include)
+#if __has_include(<sys/auxv.h>)
+#include <sys/auxv.h>
+#define MTRAN_HAVE_SYS_AUXV 1
+#endif
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
+#else
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#define MTRAN_HAVE_SYS_AUXV 1
+#endif
+#endif
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#include <sys/sysctl.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #ifdef _MSC_VER
 #include <intrin.h>
 #else
 #include <cpuid.h>
-#endif
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <arm64_neon.h>
-#else
-#include <arm_neon.h>
 #endif
 #endif
 
@@ -189,25 +208,106 @@ bool useAvx512Vbmi() noexcept {
 #endif
 }
 
-// --- Portable Scalar + ARM64 NEON helpers ---
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64)
+struct Arm64Features {
+  bool neon = true;
+  bool dotprod = false;
+  bool fp16 = false;
+  bool i8mm = false;
+};
+
+#if defined(__linux__) && defined(MTRAN_HAVE_SYS_AUXV)
+#ifndef HWCAP_FPHP
+#define HWCAP_FPHP (1UL << 9)
+#endif
+#ifndef HWCAP_ASIMDHP
+#define HWCAP_ASIMDHP (1UL << 10)
+#endif
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
+#endif
+#endif
+
+Arm64Features detectArm64Features() noexcept {
+  Arm64Features f;
+  f.neon = true;
+#if defined(__linux__) && defined(MTRAN_HAVE_SYS_AUXV)
+  const unsigned long hwcap = ::getauxval(AT_HWCAP);
+  const unsigned long hwcap2 = ::getauxval(AT_HWCAP2);
+  f.fp16 = (hwcap & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP);
+  f.dotprod = (hwcap & HWCAP_ASIMDDP) != 0;
+  f.i8mm = (hwcap2 & HWCAP2_I8MM) != 0;
+#elif defined(__APPLE__)
+  auto querySysctl = [](const char* name) noexcept -> bool {
+    int val = 0;
+    std::size_t sz = sizeof(val);
+    return ::sysctlbyname(name, &val, &sz, nullptr, 0) == 0 && val != 0;
+  };
+  f.dotprod = querySysctl("hw.optional.arm.FEAT_DotProd");
+  f.fp16 = querySysctl("hw.optional.arm.FEAT_FP16") || querySysctl("hw.optional.neon_fp16");
+  f.i8mm = querySysctl("hw.optional.arm.FEAT_I8MM");
+#elif defined(_WIN32)
+#ifdef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+  f.dotprod = ::IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+#endif
+#endif
+#if !defined(_WIN32)
+  if (const char* forced = std::getenv("MTRAN_LLM_BACKEND")) {
+    if (std::strcmp(forced, "scalar") == 0) {
+      f = {};
+    } else if (std::strcmp(forced, "neon") == 0) {
+      f.dotprod = false;
+      f.fp16 = false;
+      f.i8mm = false;
+    } else if (std::strcmp(forced, "dotprod") == 0) {
+      f.i8mm = false;
+    }
+  }
+#endif
+  return f;
+}
+
+const Arm64Features& arm64Features() noexcept {
+  static const Arm64Features cached = detectArm64Features();
+  return cached;
+}
+#endif
+
+bool useArm64() noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64)
+  return arm64Features().neon;
+#else
+  return false;
+#endif
+}
+
+bool useArm64Dotprod() noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64) && defined(MTRAN_LLM_HAVE_ARM64_DOTPROD)
+  const auto& f = arm64Features();
+  return f.neon && f.dotprod && f.fp16;
+#else
+  return false;
+#endif
+}
+
+bool useArm64I8mm() noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64) && defined(MTRAN_LLM_HAVE_ARM64_DOTPROD) && defined(MTRAN_LLM_HAVE_ARM64_I8MM)
+  const auto& f = arm64Features();
+  return f.neon && f.dotprod && f.fp16 && f.i8mm;
+#else
+  return false;
+#endif
+}
+
+// --- Portable Scalar helpers ---
 
 inline float dotF32Scalar(const float* a, const float* b, std::size_t n) noexcept {
-#if defined(__aarch64__) || defined(_M_ARM64)
-  float32x4_t acc0 = vdupq_n_f32(0.0f);
-  float32x4_t acc1 = vdupq_n_f32(0.0f);
-  std::size_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
-    acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
-  }
-  float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
-  for (; i < n; ++i) sum += a[i] * b[i];
-  return sum;
-#else
   float sum = 0.0f;
   for (std::size_t i = 0; i < n; ++i) sum += a[i] * b[i];
   return sum;
-#endif
 }
 
 inline void ropeNormHeadScalar(
@@ -224,28 +324,6 @@ inline void ropeNormHeadScalar(
   float stack_rot[256];
   float* r = head_dim <= 256 ? stack_rot : (rot_buf.resize(head_dim), rot_buf.data());
   if (qk_norm_before_rope) {
-#if defined(__aarch64__) || defined(_M_ARM64)
-    if (head_dim == 128) {
-      float32x4_t v_sq = vdupq_n_f32(0.0f);
-      for (std::size_t i = 0; i < 64; i += 4) {
-        const float32x4_t x0 = vld1q_f32(x + i);
-        const float32x4_t x1 = vld1q_f32(x + 64 + i);
-        v_sq = vfmaq_f32(v_sq, x0, x0);
-        v_sq = vfmaq_f32(v_sq, x1, x1);
-      }
-      const float inv_rms = 1.0f / std::sqrt(vaddvq_f32(v_sq) * (1.0f / 128.0f) + eps);
-      const float32x4_t vinv = vdupq_n_f32(inv_rms);
-      for (std::size_t i = 0; i < 64; i += 4) {
-        const float32x4_t n0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(weight + i));
-        const float32x4_t n1 = vmulq_f32(vmulq_f32(vld1q_f32(x + 64 + i), vinv), vld1q_f32(weight + 64 + i));
-        const float32x4_t c = vld1q_f32(cos_row + i);
-        const float32x4_t s = vld1q_f32(sin_row + i);
-        vst1q_f32(out + i, vfmsq_f32(vmulq_f32(n0, c), n1, s));
-        vst1q_f32(out + 64 + i, vfmaq_f32(vmulq_f32(n1, c), n0, s));
-      }
-      return;
-    }
-#endif
     float sum_sq = 0.0f;
     for (std::size_t d = 0; d < head_dim; ++d) sum_sq += x[d] * x[d];
     const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(head_dim) + eps);
@@ -260,29 +338,6 @@ inline void ropeNormHeadScalar(
     return;
   }
   float sum_sq = 0.0f;
-#if defined(__aarch64__) || defined(_M_ARM64)
-  if (head_dim == 128) {
-    float32x4_t v_sq = vdupq_n_f32(0.0f);
-    for (std::size_t i = 0; i < 64; i += 4) {
-      const float32x4_t x0 = vld1q_f32(x + i);
-      const float32x4_t x1 = vld1q_f32(x + 64 + i);
-      const float32x4_t c = vld1q_f32(cos_row + i);
-      const float32x4_t s = vld1q_f32(sin_row + i);
-      const float32x4_t r0 = vfmsq_f32(vmulq_f32(x0, c), x1, s);
-      const float32x4_t r1 = vfmaq_f32(vmulq_f32(x1, c), x0, s);
-      vst1q_f32(r + i, r0);
-      vst1q_f32(r + 64 + i, r1);
-      v_sq = vfmaq_f32(v_sq, r0, r0);
-      v_sq = vfmaq_f32(v_sq, r1, r1);
-    }
-    const float inv_rms = 1.0f / std::sqrt(vaddvq_f32(v_sq) * (1.0f / 128.0f) + eps);
-    const float32x4_t vinv = vdupq_n_f32(inv_rms);
-    for (std::size_t i = 0; i < 128; i += 4) {
-      vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(r + i), vinv), vld1q_f32(weight + i)));
-    }
-    return;
-  }
-#endif
   for (std::size_t i = 0; i < half; ++i) {
     const float x0 = x[i];
     const float x1 = x[half + i];
@@ -345,9 +400,6 @@ void lmHeadQ4ScoreTileScalar(
     std::size_t out_stride) noexcept {
   const std::size_t nb = H / 64;
   const std::size_t row_qbytes = nb * 32;
-#if defined(__aarch64__) || defined(_M_ARM64)
-  const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
-#endif
   for (std::size_t idx = begin; idx < end; ++idx) {
     const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
     const std::uint8_t* wq = lm_q4 + v * row_qbytes;
@@ -362,29 +414,12 @@ void lmHeadQ4ScoreTileScalar(
         const std::int8_t* xe = xq + b * 64;
         const std::int8_t* xo = xe + 32;
         std::int32_t dot = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-        int32x4_t vacc = vdupq_n_s32(0);
-        for (std::size_t j = 0; j < 32; j += 16) {
-          const uint8x16_t p = vld1q_u8(qp + j);
-          const int8x16_t we = vreinterpretq_s8_u8(vandq_u8(p, mask_lo));
-          const int8x16_t wo = vreinterpretq_s8_u8(vshrq_n_u8(p, 4));
-          const int8x16_t ve = vld1q_s8(xe + j);
-          const int8x16_t vo = vld1q_s8(xo + j);
-          int16x8_t m = vmull_s8(vget_low_s8(we), vget_low_s8(ve));
-          m = vmlal_s8(m, vget_high_s8(we), vget_high_s8(ve));
-          m = vmlal_s8(m, vget_low_s8(wo), vget_low_s8(vo));
-          m = vmlal_s8(m, vget_high_s8(wo), vget_high_s8(vo));
-          vacc = vpadalq_s16(vacc, m);
-        }
-        dot = vaddvq_s32(vacc) - xsum[b];
-#else
         for (std::size_t j = 0; j < 32; ++j) {
           const std::uint8_t p = qp[j];
           dot += static_cast<std::int32_t>(p & 0x0Fu) * static_cast<std::int32_t>(xe[j]) +
                  static_cast<std::int32_t>(p >> 4) * static_cast<std::int32_t>(xo[j]);
         }
         dot -= xsum[b];
-#endif
         acc += static_cast<float>(dot) * (xs[b] * ws[b]);
       }
       out_logits[k * out_stride + (idx - begin)] = acc;
@@ -613,9 +648,6 @@ void matmulQ4Block64RangeScalar(
   const std::size_t row_qbytes = nb * 32;
   const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
   const auto* s32 = static_cast<const float*>(w_scales);
-#if defined(__aarch64__) || defined(_M_ARM64)
-  const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
-#endif
   for (std::size_t r = row_begin; r < row_end; ++r) {
     const std::uint8_t* wq = w_q4 + r * row_qbytes;
     const std::size_t sb = r * nb;
@@ -630,34 +662,12 @@ void matmulQ4Block64RangeScalar(
         const std::int8_t* xe = xq + b * 64;
         const std::int8_t* xo = xe + 32;
         std::int32_t dot = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-        int32x4_t vacc = vdupq_n_s32(0);
-        for (std::size_t j = 0; j < 32; j += 16) {
-          const uint8x16_t p = vld1q_u8(qp + j);
-          const int8x16_t we = vreinterpretq_s8_u8(vandq_u8(p, mask_lo));
-          const int8x16_t wo = vreinterpretq_s8_u8(vshrq_n_u8(p, 4));
-          const int8x16_t ve = vld1q_s8(xe + j);
-          const int8x16_t vo = vld1q_s8(xo + j);
-#ifdef __ARM_FEATURE_DOTPROD
-          vacc = vdotq_s32(vacc, we, ve);
-          vacc = vdotq_s32(vacc, wo, vo);
-#else
-          int16x8_t m16 = vmull_s8(vget_low_s8(we), vget_low_s8(ve));
-          m16 = vmlal_s8(m16, vget_high_s8(we), vget_high_s8(ve));
-          m16 = vmlal_s8(m16, vget_low_s8(wo), vget_low_s8(vo));
-          m16 = vmlal_s8(m16, vget_high_s8(wo), vget_high_s8(vo));
-          vacc = vpadalq_s16(vacc, m16);
-#endif
-        }
-        dot = vaddvq_s32(vacc) - xsum[b];
-#else
         for (std::size_t j = 0; j < 32; ++j) {
           const std::uint8_t p = qp[j];
           dot += static_cast<std::int32_t>(p & 0x0Fu) * static_cast<std::int32_t>(xe[j]) +
                  static_cast<std::int32_t>(p >> 4) * static_cast<std::int32_t>(xo[j]);
         }
         dot -= xsum[b];
-#endif
         const float ws = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
         acc += static_cast<float>(dot) * (xs[b] * ws);
       }
@@ -689,9 +699,6 @@ void matmulQ2Block64RangeScalar(
   const std::size_t row_qbytes = nb * 16;
   const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
   const auto* s32 = static_cast<const float*>(w_scales);
-#if defined(__aarch64__) || defined(_M_ARM64)
-  const uint8x16_t mask2 = vdupq_n_u8(0x03);
-#endif
   for (std::size_t r = row_begin; r < row_end; ++r) {
     const std::uint8_t* wq = w_q2 + r * row_qbytes;
     const std::size_t sb = r * nb;
@@ -705,35 +712,6 @@ void matmulQ2Block64RangeScalar(
         const std::uint8_t* qp = wq + b * 16;
         const std::int8_t* xb = xq + b * 64;
         std::int32_t dot = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-        const uint8x16_t p = vld1q_u8(qp);
-        const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(p, mask2));
-        const int8x16_t w1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p, 2), mask2));
-        const int8x16_t w2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p, 4), mask2));
-        const int8x16_t w3 = vreinterpretq_s8_u8(vshrq_n_u8(p, 6));
-        const int8x16_t x0 = vld1q_s8(xb + 0);
-        const int8x16_t x1 = vld1q_s8(xb + 16);
-        const int8x16_t x2 = vld1q_s8(xb + 32);
-        const int8x16_t x3 = vld1q_s8(xb + 48);
-#ifdef __ARM_FEATURE_DOTPROD
-        int32x4_t vacc = vdupq_n_s32(0);
-        vacc = vdotq_s32(vacc, w0, x0);
-        vacc = vdotq_s32(vacc, w1, x1);
-        vacc = vdotq_s32(vacc, w2, x2);
-        vacc = vdotq_s32(vacc, w3, x3);
-        dot = vaddvq_s32(vacc) - xsum[b];
-#else
-        int16x8_t m0 = vmull_s8(vget_low_s8(w0), vget_low_s8(x0));
-        m0 = vmlal_s8(m0, vget_high_s8(w0), vget_high_s8(x0));
-        m0 = vmlal_s8(m0, vget_low_s8(w1), vget_low_s8(x1));
-        m0 = vmlal_s8(m0, vget_high_s8(w1), vget_high_s8(x1));
-        int16x8_t m1 = vmull_s8(vget_low_s8(w2), vget_low_s8(x2));
-        m1 = vmlal_s8(m1, vget_high_s8(w2), vget_high_s8(x2));
-        m1 = vmlal_s8(m1, vget_low_s8(w3), vget_low_s8(x3));
-        m1 = vmlal_s8(m1, vget_high_s8(w3), vget_high_s8(x3));
-        dot = vaddvq_s32(vaddq_s32(vpaddlq_s16(m0), vpaddlq_s16(m1))) - xsum[b];
-#endif
-#else
         for (std::size_t j = 0; j < 16; ++j) {
           const std::uint8_t p = qp[j];
           dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
@@ -742,7 +720,6 @@ void matmulQ2Block64RangeScalar(
                  static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
         }
         dot -= xsum[b];
-#endif
         const float ws = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
         acc += static_cast<float>(dot) * (xs[b] * ws);
       }
@@ -756,56 +733,13 @@ void matmulQ2Block64RangeScalar(
 
 void rmsNormRowScalar(const float* x, const float* w, std::size_t H, float eps, float* out) noexcept {
   float sum_sq = 0.0f;
-#if defined(__aarch64__) || defined(_M_ARM64)
-  float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
-  std::size_t i = 0;
-  for (; i + 8 <= H; i += 8) {
-    const float32x4_t a = vld1q_f32(x + i);
-    const float32x4_t b = vld1q_f32(x + i + 4);
-    v0 = vfmaq_f32(v0, a, a);
-    v1 = vfmaq_f32(v1, b, b);
-  }
-  sum_sq = vaddvq_f32(vaddq_f32(v0, v1));
-  for (; i < H; ++i) sum_sq += x[i] * x[i];
-  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
-  const float32x4_t vinv = vdupq_n_f32(inv);
-  for (i = 0; i + 4 <= H; i += 4) {
-    vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i)));
-  }
-  for (; i < H; ++i) out[i] = x[i] * inv * w[i];
-#else
   for (std::size_t i = 0; i < H; ++i) sum_sq += x[i] * x[i];
   const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
   for (std::size_t i = 0; i < H; ++i) out[i] = x[i] * inv * w[i];
-#endif
 }
 
 void skipRmsNormRowScalar(float* residual, const float* branch_out, const float* w, std::size_t H, float eps, float* normed_out) noexcept {
   float sum_sq = 0.0f;
-#if defined(__aarch64__) || defined(_M_ARM64)
-  float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
-  std::size_t i = 0;
-  for (; i + 8 <= H; i += 8) {
-    const float32x4_t s0 = vaddq_f32(vld1q_f32(residual + i), vld1q_f32(branch_out + i));
-    const float32x4_t s1 = vaddq_f32(vld1q_f32(residual + i + 4), vld1q_f32(branch_out + i + 4));
-    vst1q_f32(residual + i, s0);
-    vst1q_f32(residual + i + 4, s1);
-    v0 = vfmaq_f32(v0, s0, s0);
-    v1 = vfmaq_f32(v1, s1, s1);
-  }
-  sum_sq = vaddvq_f32(vaddq_f32(v0, v1));
-  for (; i < H; ++i) {
-    const float s = residual[i] + branch_out[i];
-    residual[i] = s;
-    sum_sq += s * s;
-  }
-  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
-  const float32x4_t vinv = vdupq_n_f32(inv);
-  for (i = 0; i + 4 <= H; i += 4) {
-    vst1q_f32(normed_out + i, vmulq_f32(vmulq_f32(vld1q_f32(residual + i), vinv), vld1q_f32(w + i)));
-  }
-  for (; i < H; ++i) normed_out[i] = residual[i] * inv * w[i];
-#else
   for (std::size_t i = 0; i < H; ++i) {
     const float s = residual[i] + branch_out[i];
     residual[i] = s;
@@ -813,7 +747,6 @@ void skipRmsNormRowScalar(float* residual, const float* branch_out, const float*
   }
   const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
   for (std::size_t i = 0; i < H; ++i) normed_out[i] = residual[i] * inv * w[i];
-#endif
 }
 
 void gqaAttentionGroupF16Scalar(
@@ -846,17 +779,7 @@ void gqaAttentionGroupF16Scalar(
       l_arr[g] = l_arr[g] * alpha + beta;
       m_arr[g] = m_new;
       float* og = o_buf.data() + g * head_dim;
-#if defined(__aarch64__) || defined(_M_ARM64)
-      const float32x4_t va = vdupq_n_f32(alpha);
-      const float32x4_t vb = vdupq_n_f32(beta);
-      std::size_t d = 0;
-      for (; d + 4 <= head_dim; d += 4) {
-        vst1q_f32(og + d, vfmaq_f32(vmulq_f32(vld1q_f32(og + d), va), vb, vld1q_f32(vf.data() + d)));
-      }
-      for (; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
-#else
       for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
-#endif
     }
   }
   for (std::size_t g = 0; g < num_q_in_group; ++g) {
@@ -1112,6 +1035,14 @@ void hunyuanRopeQkNorm(
       return;
 #endif
     }
+    if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+      detail::ropeQkNormTokenArm64(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, head_dim, eps, qo, ko, vo, qk_norm_before_rope);
+      return;
+#endif
+    }
     for (std::size_t h = 0; h < num_q_heads; ++h) {
       ropeNormHeadScalar(qkv_t + h * head_dim, cos_row, sin_row, q_norm_weight, head_dim, eps, qo + h * head_dim, qk_norm_before_rope);
     }
@@ -1151,6 +1082,12 @@ void swiglu(
     if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::swigluRowAvx2(gate, up, inter, dst);
+      return;
+#endif
+    }
+    if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+      detail::swigluRowArm64(gate, up, inter, dst);
       return;
 #endif
     }
@@ -1223,6 +1160,12 @@ void shortlistLmHeadQ4(
       return;
 #endif
     }
+    if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+      detail::quantizeRowBlock64EvenOddArm64(src, H, dq, ds, dsum);
+      return;
+#endif
+    }
     quantizeRowBlock64EvenOddScalar(src, H, dq, ds, dsum);
   });
 
@@ -1290,6 +1233,18 @@ void shortlistLmHeadQ4(
         } else if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
           detail::lmHeadQ4ScoreTileAvx2(
+              ptr_q, ptr_s, ptr_sum, K_tile, H,
+              lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
+#endif
+        } else if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+          detail::lmHeadQ4ScoreTileArm64Dotprod(
+              ptr_q, ptr_s, ptr_sum, K_tile, H,
+              lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
+#endif
+        } else if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+          detail::lmHeadQ4ScoreTileArm64(
               ptr_q, ptr_s, ptr_sum, K_tile, H,
               lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
 #endif
@@ -1415,6 +1370,12 @@ void quantizeRowBlock64EvenOdd(
     return;
 #endif
   }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::quantizeRowBlock64EvenOddArm64(x, H, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
   quantizeRowBlock64EvenOddScalar(x, H, x_q_eo, x_scales, x_sums8);
 }
 
@@ -1433,6 +1394,12 @@ void quantizeRowBlock64Mod4(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::quantizeRowBlock64Mod4Avx2(x, H, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::quantizeRowBlock64Mod4Arm64(x, H, x_q_m4, x_scales, x_sums2);
     return;
 #endif
   }
@@ -1475,6 +1442,30 @@ void matmulQ4Block64Range(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::matmulQ4Block64RangeAvx2(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+    detail::matmulQ4Block64RangeArm64I8mm(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::matmulQ4Block64RangeArm64Dotprod(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ4Block64RangeArm64(
         x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
         row_begin, row_end, out, out_stride, accum_weight, accum);
     return;
@@ -1526,6 +1517,30 @@ void matmulQ2Block64Range(
     return;
 #endif
   }
+  if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+    detail::matmulQ2Block64RangeArm64I8mm(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::matmulQ2Block64RangeArm64Dotprod(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ2Block64RangeArm64(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
   matmulQ2Block64RangeScalar(
       x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
       row_begin, row_end, out, out_stride, accum_weight, accum);
@@ -1546,6 +1561,12 @@ void rmsNormRow(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::rmsNormRowAvx2(x, w, H, eps, out);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::rmsNormRowArm64(x, w, H, eps, out);
     return;
 #endif
   }
@@ -1571,6 +1592,12 @@ void skipRmsNormRow(
     return;
 #endif
   }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::skipRmsNormRowArm64(residual, branch_out, w, H, eps, normed_out);
+    return;
+#endif
+  }
   skipRmsNormRowScalar(residual, branch_out, w, H, eps, normed_out);
 }
 
@@ -1584,6 +1611,12 @@ void f32ToF16Vec(const float* src, std::uint16_t* dst, std::size_t n) noexcept {
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::f32ToF16VecAvx2(src, dst, n);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::f32ToF16VecArm64(src, dst, n);
     return;
 #endif
   }
@@ -1620,6 +1653,22 @@ void gqaAttentionGroupF16(
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionGroupF16Avx2(
         q_token, k_head_base, v_head_base, valid_len, num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::gqaAttentionGroupF16PrefixArm64Fp16(
+        q_token, nullptr, nullptr, 0, k_head_base, v_head_base, valid_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::gqaAttentionGroupF16PrefixArm64(
+        q_token, nullptr, nullptr, 0, k_head_base, v_head_base, valid_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
     return;
 #endif
   }
@@ -1918,6 +1967,20 @@ void shortlistLmHeadQ4Quantized(
           return;
 #endif
         }
+        if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+          detail::lmHeadQ4ScoreTileArm64Dotprod(
+              xq, xs, xsum, K_tile, H, lm_q4, lm_scales, shortlist_ids, begin, end, logits, out_stride);
+          return;
+#endif
+        }
+        if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+          detail::lmHeadQ4ScoreTileArm64(
+              xq, xs, xsum, K_tile, H, lm_q4, lm_scales, shortlist_ids, begin, end, logits, out_stride);
+          return;
+#endif
+        }
         lmHeadQ4ScoreTileScalar(
             xq, xs, xsum, K_tile, H, lm_q4, lm_scales, shortlist_ids, begin, end, logits, out_stride);
       });
@@ -1936,7 +1999,7 @@ bool hasAvx512Vbmi() noexcept {
 }
 
 bool hasFastInt8Matmul() noexcept {
-  return useAvx512Vnni() || useAvxVnni();
+  return useAvx512Vnni() || useAvxVnni() || useArm64();
 }
 
 bool hasFastN16Matmul() noexcept {
@@ -1944,10 +2007,89 @@ bool hasFastN16Matmul() noexcept {
 }
 
 int detectPcoreCount() noexcept {
-  return 0;
+#if defined(__APPLE__)
+  int val = 0;
+  std::size_t sz = sizeof(val);
+  if (::sysctlbyname("hw.perflevel0.physicalcpu", &val, &sz, nullptr, 0) == 0 && val > 0) {
+    return val;
+  }
+  sz = sizeof(val);
+  if (::sysctlbyname("hw.physicalcpu", &val, &sz, nullptr, 0) == 0 && val > 0) {
+    return val;
+  }
+#elif defined(__linux__)
+  auto readFirstInt = [](const char* path, int& out_val) noexcept -> bool {
+    std::FILE* f = std::fopen(path, "r");
+    if (!f) return false;
+    const bool ok = (std::fscanf(f, "%d", &out_val) == 1);
+    std::fclose(f);
+    return ok;
+  };
+  auto countCpuListFile = [](const char* path) noexcept -> int {
+    std::FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char buf[1024] = {};
+    const bool ok = std::fgets(buf, sizeof(buf), f) != nullptr;
+    std::fclose(f);
+    if (!ok) return 0;
+    int count = 0;
+    const char* p = buf;
+    while (*p) {
+      while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') ++p;
+      if (!*p) break;
+      char* end = nullptr;
+      long a = std::strtol(p, &end, 10);
+      if (end == p) break;
+      p = end;
+      long b = a;
+      if (*p == '-') {
+        ++p;
+        b = std::strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+      }
+      if (b >= a) count += static_cast<int>(b - a + 1);
+    }
+    return count;
+  };
+  const int hybrid_p = countCpuListFile("/sys/devices/cpu_core/cpus");
+  if (hybrid_p > 0) return hybrid_p;
+
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  const bool have_aff = (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  const int limit = std::min<int>(CPU_SETSIZE, std::max(hw * 2, 256));
+  int max_cap = -1;
+  int max_cap_count = 0;
+  int allowed_count = 0;
+  for (int c = 0; c < limit; ++c) {
+    if (have_aff && !CPU_ISSET(c, &allowed)) continue;
+    ++allowed_count;
+    char cap_path[128];
+    std::snprintf(cap_path, sizeof(cap_path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+    int cap = -1;
+    if (readFirstInt(cap_path, cap) && cap > 0) {
+      if (cap > max_cap) {
+        max_cap = cap;
+        max_cap_count = 1;
+      } else if (cap == max_cap) {
+        ++max_cap_count;
+      }
+    }
+  }
+  if (max_cap > 0 && max_cap_count > 0) return max_cap_count;
+  if (allowed_count > 0) return allowed_count;
+#endif
+  const unsigned hc = std::thread::hardware_concurrency();
+  return hc > 0 ? static_cast<int>(hc) : 1;
 }
 
-void applyPcoreQos() noexcept {}
+void applyPcoreQos() noexcept {
+#if defined(__APPLE__)
+  ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
 
 void packQ4Block64ToN8K8Eo(
     const std::uint8_t* w_q4,
@@ -2049,7 +2191,66 @@ void matmulQ4N8K8Range(
 #endif
   }
   const std::size_t nb = K / 64;
-  for (std::size_t r = row_begin; r < row_end; ++r) {
+  std::size_t r = row_begin;
+  if (useArm64()) {
+    const std::size_t aligned = std::min(row_end, (row_begin + 7) & ~std::size_t(7));
+    for (; r < aligned; ++r) {
+      const std::size_t pn = r / 8;
+      const std::size_t r_off = r % 8;
+      const float bval = bias ? bias[r] : 0.0f;
+      for (std::size_t m = 0; m < M; ++m) {
+        const std::int8_t* xq = x_q_eo + m * K;
+        const float* xs = x_scales + m * nb;
+        const std::int32_t* xsum = x_sums8 + m * nb;
+        float acc = 0.0f;
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* blk = w_n8k8 + (pn * nb + b) * 256;
+          const std::int8_t* xe = xq + b * 64;
+          const std::int8_t* xo = xe + 32;
+          std::int32_t dot = 0;
+          for (std::size_t g = 0; g < 8; ++g) {
+            const std::uint8_t* gp = blk + g * 32 + r_off * 4;
+            for (std::size_t t = 0; t < 4; ++t) {
+              const std::uint8_t p = gp[t];
+              dot += static_cast<std::int32_t>(p & 0x0Fu) * static_cast<std::int32_t>(xe[g * 4 + t]) +
+                     static_cast<std::int32_t>(p >> 4) * static_cast<std::int32_t>(xo[g * 4 + t]);
+            }
+          }
+          dot -= xsum[b];
+          const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
+          acc += static_cast<float>(dot) * (xs[b] * ws);
+        }
+        const float val = acc + bval;
+        float& dst = out[m * out_stride + r];
+        if (accum) dst += accum_weight * val;
+        else dst = val;
+      }
+    }
+    if (r >= row_end) return;
+    if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+      detail::matmulQ4N8K8RangeArm64I8mm(
+          x_q_eo, x_scales, x_sums8, M, K, w_n8k8, w_scales_t, bias,
+          r, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+    if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+      detail::matmulQ4N8K8RangeArm64Dotprod(
+          x_q_eo, x_scales, x_sums8, M, K, w_n8k8, w_scales_t, bias,
+          r, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ4N8K8RangeArm64(
+        x_q_eo, x_scales, x_sums8, M, K, w_n8k8, w_scales_t, bias,
+        r, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  for (; r < row_end; ++r) {
     const std::size_t pn = r / 8;
     const std::size_t r_off = r % 8;
     const float bval = bias ? bias[r] : 0.0f;
@@ -2157,6 +2358,30 @@ void matmulQ8N8K8RouterRange(
     return;
 #endif
   }
+  if (useArm64() && (row_begin % 8) == 0) {
+    if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+      detail::matmulQ8N8K8RouterArm64I8mm(
+          x_q_eo, x_scales, M, K, w_n8k8, w_scales_t, w_sum128_t, bias,
+          row_begin, row_end, out, out_stride);
+      return;
+#endif
+    }
+    if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+      detail::matmulQ8N8K8RouterArm64Dotprod(
+          x_q_eo, x_scales, M, K, w_n8k8, w_scales_t, w_sum128_t, bias,
+          row_begin, row_end, out, out_stride);
+      return;
+#endif
+    }
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ8N8K8RouterArm64(
+        x_q_eo, x_scales, M, K, w_n8k8, w_scales_t, w_sum128_t, bias,
+        row_begin, row_end, out, out_stride);
+    return;
+#endif
+  }
   const std::size_t nb = K / 64;
   for (std::size_t r = row_begin; r < row_end; ++r) {
     const std::size_t pn = r / 8;
@@ -2214,7 +2439,8 @@ void shortlistLmHeadN8K8Quantized(
   const std::size_t count = N_short > 0 ? N_short : V;
   const bool avx512 = useAvx512Vnni();
   const bool vnni = useAvxVnni();
-  if (!avx512 && !vnni) {
+  const bool arm64 = useArm64();
+  if (!avx512 && !vnni && !arm64) {
     (void)w_n8k8;
     (void)w_scales_t;
     shortlistLmHeadQ4Quantized(
@@ -2236,8 +2462,29 @@ void shortlistLmHeadN8K8Quantized(
           return;
 #endif
         }
+        if (vnni) {
 #ifdef MTRAN_LLM_HAVE_VNNI
-        detail::lmHeadN8K8ScoreTileVnni(
+          detail::lmHeadN8K8ScoreTileVnni(
+              xq, xs, xsum, K_tile, H, w_n8k8, w_scales_t, begin, end, logits, out_stride);
+          return;
+#endif
+        }
+        if (K_tile >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+          detail::lmHeadN8K8ScoreTileArm64I8mm(
+              xq, xs, xsum, K_tile, H, w_n8k8, w_scales_t, begin, end, logits, out_stride);
+          return;
+#endif
+        }
+        if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+          detail::lmHeadN8K8ScoreTileArm64Dotprod(
+              xq, xs, xsum, K_tile, H, w_n8k8, w_scales_t, begin, end, logits, out_stride);
+          return;
+#endif
+        }
+#ifdef MTRAN_LLM_HAVE_ARM64
+        detail::lmHeadN8K8ScoreTileArm64(
             xq, xs, xsum, K_tile, H, w_n8k8, w_scales_t, begin, end, logits, out_stride);
 #else
         (void)xq; (void)xs; (void)xsum; (void)K_tile; (void)begin; (void)end; (void)logits; (void)out_stride;
@@ -2269,6 +2516,13 @@ void skipRmsNormQuantizeBlock64EvenOdd(
     return;
 #endif
   }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::skipRmsNormQuantizeBlock64EvenOddArm64(
+        residual, branch_out, w, H, eps, normed_out, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
   skipRmsNormRowScalar(residual, branch_out, w, H, eps, normed_out);
   quantizeRowBlock64EvenOddScalar(normed_out, H, x_q_eo, x_scales, x_sums8);
 }
@@ -2289,6 +2543,12 @@ void swigluQuantizeBlock64EvenOdd(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::swigluQuantizeBlock64EvenOddAvx2(gate, up, inter, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::swigluQuantizeBlock64EvenOddArm64(gate, up, inter, x_q_eo, x_scales, x_sums8);
     return;
 #endif
   }
@@ -2321,6 +2581,12 @@ void swigluQuantizeBlock64Mod4(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::swigluQuantizeBlock64Mod4Avx2(gate, up, inter, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::swigluQuantizeBlock64Mod4Arm64(gate, up, inter, x_q_m4, x_scales, x_sums2);
     return;
 #endif
   }
@@ -2404,7 +2670,68 @@ void matmulQ2N8K16Range(
 #endif
   }
   const std::size_t nb = K / 64;
-  for (std::size_t r = row_begin; r < row_end; ++r) {
+  std::size_t r = row_begin;
+  if (useArm64()) {
+    const std::size_t aligned = std::min(row_end, (row_begin + 7) & ~std::size_t(7));
+    for (; r < aligned; ++r) {
+      const std::size_t pn = r / 8;
+      const std::size_t r_off = r % 8;
+      const float bval = bias ? bias[r] : 0.0f;
+      for (std::size_t m = 0; m < M; ++m) {
+        const std::int8_t* xq = x_q_m4 + m * K;
+        const float* xs = x_scales + m * nb;
+        const std::int32_t* xsum = x_sums2 + m * nb;
+        float acc = 0.0f;
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* blk = w_n8k16 + (pn * nb + b) * 128;
+          const std::int8_t* xb = xq + b * 64;
+          std::int32_t dot = 0;
+          for (std::size_t g = 0; g < 4; ++g) {
+            const std::uint8_t* gp = blk + g * 32 + r_off * 4;
+            for (std::size_t t = 0; t < 4; ++t) {
+              const std::uint8_t p = gp[t];
+              const std::size_t j = g * 4 + t;
+              dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
+                     static_cast<std::int32_t>((p >> 2) & 0x03u) * static_cast<std::int32_t>(xb[16 + j]) +
+                     static_cast<std::int32_t>((p >> 4) & 0x03u) * static_cast<std::int32_t>(xb[32 + j]) +
+                     static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
+            }
+          }
+          dot -= xsum[b];
+          const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
+          acc += static_cast<float>(dot) * (xs[b] * ws);
+        }
+        const float val = acc + bval;
+        float& dst = out[m * out_stride + r];
+        if (accum) dst += accum_weight * val;
+        else dst = val;
+      }
+    }
+    if (r >= row_end) return;
+    if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+      detail::matmulQ2N8K16RangeArm64I8mm(
+          x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+          r, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+    if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+      detail::matmulQ2N8K16RangeArm64Dotprod(
+          x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+          r, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ2N8K16RangeArm64(
+        x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+        r, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  for (; r < row_end; ++r) {
     const std::size_t pn = r / 8;
     const std::size_t r_off = r % 8;
     const float bval = bias ? bias[r] : 0.0f;
@@ -2500,6 +2827,14 @@ void ropeQkNormWriteKvF16(
       return;
 #endif
     }
+    if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+      detail::ropeQkNormWriteKvF16TokenArm64(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, head_dim, eps, qo, kc, vc, kv_head_stride, wpos, qk_norm_before_rope);
+      return;
+#endif
+    }
     for (std::size_t h = 0; h < num_q_heads; ++h) {
       ropeNormHeadScalar(qkv_t + h * head_dim, cos_row, sin_row, q_norm_weight, head_dim, eps, qo + h * head_dim, qk_norm_before_rope);
     }
@@ -2557,6 +2892,24 @@ void gqaAttentionGroupF16Prefix(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionGroupF16PrefixAvx2(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::gqaAttentionGroupF16PrefixArm64Fp16(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::gqaAttentionGroupF16PrefixArm64(
         q_token, prefix_k_head, prefix_v_head, prefix_len,
         suffix_k_head, suffix_v_head, suffix_len,
         num_q_in_group, qh_start, head_dim, scale, attn_token);
@@ -2633,6 +2986,26 @@ void gqaAttentionBatchGroupF16Prefix(
     return;
 #endif
   }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::gqaAttentionBatchGroupF16PrefixArm64Fp16(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::gqaAttentionBatchGroupF16PrefixArm64(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
   (void)max_suffix_len;
   for (std::size_t qt = 0; qt < num_q_tokens; ++qt) {
     gqaAttentionGroupF16Prefix(
@@ -2680,6 +3053,24 @@ void gqaAttentionSplitKF16Prefix(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionSplitKF16PrefixAvx2(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len, pos_begin, pos_end,
+        num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::gqaAttentionSplitKF16PrefixArm64Fp16(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len, pos_begin, pos_end,
+        num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::gqaAttentionSplitKF16PrefixArm64(
         q_token, prefix_k_head, prefix_v_head, prefix_len,
         suffix_k_head, suffix_v_head, suffix_len, pos_begin, pos_end,
         num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
@@ -2764,6 +3155,12 @@ void vecAccumScaled(float* dst, const float* src, float w, std::size_t n) noexce
     return;
 #endif
   }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::vecAccumScaledArm64(dst, src, w, n);
+    return;
+#endif
+  }
   for (std::size_t i = 0; i < n; ++i) dst[i] += w * src[i];
 }
 
@@ -2793,8 +3190,8 @@ void skipRmsNormQuantizeBlock64Mod4(
     return;
 #endif
   }
-  skipRmsNormRowScalar(residual, branch_out, w, H, eps, normed_out);
-  quantizeRowBlock64Mod4Scalar(normed_out, H, x_q_m4, x_scales, x_sums2);
+  skipRmsNormRow(residual, branch_out, w, H, eps, normed_out);
+  quantizeRowBlock64Mod4(normed_out, H, x_q_m4, x_scales, x_sums2);
 }
 
 namespace {
@@ -2897,6 +3294,30 @@ void matmulQ3Block64Range(
     return;
 #endif
   }
+  if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+    detail::matmulQ3Block64RangeArm64I8mm(
+        x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::matmulQ3Block64RangeArm64Dotprod(
+        x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ3Block64RangeArm64(
+        x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
   matmulQ3Block64RangeScalar(
       x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
       row_begin, row_end, out, out_stride, accum_weight, accum);
@@ -2990,7 +3411,76 @@ void matmulQ3N8K16Range(
 #endif
   }
   const std::size_t nb = K / 64;
-  for (std::size_t r = row_begin; r < row_end; ++r) {
+  std::size_t r = row_begin;
+  if (useArm64()) {
+    const std::size_t aligned = std::min(row_end, (row_begin + 7) & ~std::size_t(7));
+    for (; r < aligned; ++r) {
+      const std::size_t pn = r / 8;
+      const std::size_t r_off = r % 8;
+      const float bval = bias ? bias[r] : 0.0f;
+      for (std::size_t m = 0; m < M; ++m) {
+        const std::int8_t* xq = x_q_m4 + m * K;
+        const float* xs = x_scales + m * nb;
+        const std::int32_t* xsum = x_sums2 + m * nb;
+        float acc = 0.0f;
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* blk = w_n8k16 + (pn * nb + b) * 192;
+          const std::uint8_t* hi_blk = blk + 128;
+          const std::int8_t* xb = xq + b * 64;
+          std::int32_t dot = 0;
+          for (std::size_t g = 0; g < 4; ++g) {
+            const std::uint8_t* gp = blk + g * 32 + r_off * 4;
+            std::uint32_t hw[4];
+            std::memcpy(hw, hi_blk + g * 16, sizeof(hw));
+            for (std::size_t t = 0; t < 4; ++t) {
+              const std::uint8_t p = gp[t];
+              const std::size_t j = g * 4 + t;
+              const std::size_t bit = r_off * 4 + t;
+              const std::int32_t q0 = static_cast<std::int32_t>(p & 0x03u) | static_cast<std::int32_t>(((hw[0] >> bit) & 1u) << 2);
+              const std::int32_t q1 = static_cast<std::int32_t>((p >> 2) & 0x03u) | static_cast<std::int32_t>(((hw[1] >> bit) & 1u) << 2);
+              const std::int32_t q2 = static_cast<std::int32_t>((p >> 4) & 0x03u) | static_cast<std::int32_t>(((hw[2] >> bit) & 1u) << 2);
+              const std::int32_t q3 = static_cast<std::int32_t>(p >> 6) | static_cast<std::int32_t>(((hw[3] >> bit) & 1u) << 2);
+              dot += q0 * static_cast<std::int32_t>(xb[j]) +
+                     q1 * static_cast<std::int32_t>(xb[16 + j]) +
+                     q2 * static_cast<std::int32_t>(xb[32 + j]) +
+                     q3 * static_cast<std::int32_t>(xb[48 + j]);
+            }
+          }
+          dot -= 2 * xsum[b];
+          const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
+          acc += static_cast<float>(dot) * (xs[b] * ws);
+        }
+        const float val = acc + bval;
+        float& dst = out[m * out_stride + r];
+        if (accum) dst += accum_weight * val;
+        else dst = val;
+      }
+    }
+    if (r >= row_end) return;
+    if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+      detail::matmulQ3N8K16RangeArm64I8mm(
+          x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+          r, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+    if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+      detail::matmulQ3N8K16RangeArm64Dotprod(
+          x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+          r, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ3N8K16RangeArm64(
+        x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+        r, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  for (; r < row_end; ++r) {
     const std::size_t pn = r / 8;
     const std::size_t r_off = r % 8;
     const float bval = bias ? bias[r] : 0.0f;
@@ -3508,6 +3998,15 @@ void ropeQkNormWriteKvI8(
       return;
 #endif
     }
+    if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+      detail::ropeQkNormWriteKvI8TokenArm64(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, head_dim, eps, qo, kc, ks, vc, vs,
+          kv_head_stride, wpos, qk_norm_before_rope);
+      return;
+#endif
+    }
     for (std::size_t h = 0; h < num_q_heads; ++h) {
       ropeNormHeadScalar(qkv_t + h * head_dim, cos_row, sin_row, q_norm_weight, head_dim, eps, qo + h * head_dim, qk_norm_before_rope);
     }
@@ -3570,6 +4069,24 @@ void gqaAttentionGroupI8Prefix(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionGroupI8PrefixAvx2(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::gqaAttentionGroupI8PrefixArm64Fp16(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::gqaAttentionGroupI8PrefixArm64(
         q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
         suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
         num_q_in_group, qh_start, head_dim, scale, attn_token);
@@ -3667,6 +4184,26 @@ void gqaAttentionBatchGroupI8Prefix(
     return;
 #endif
   }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::gqaAttentionBatchGroupI8PrefixArm64Fp16(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::gqaAttentionBatchGroupI8PrefixArm64(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
   (void)max_suffix_len;
   for (std::size_t qt = 0; qt < num_q_tokens; ++qt) {
     gqaAttentionGroupI8Prefix(
@@ -3718,6 +4255,24 @@ void gqaAttentionSplitKI8Prefix(
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionSplitKI8PrefixAvx2(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        pos_begin, pos_end, num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::gqaAttentionSplitKI8PrefixArm64Fp16(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        pos_begin, pos_end, num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::gqaAttentionSplitKI8PrefixArm64(
         q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
         suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
         pos_begin, pos_end, num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
@@ -3786,6 +4341,7 @@ void mmapMoeForward(
 
   const bool avx512 = useAvx512Vnni();
   const bool avx2 = useAvx2();
+  const bool arm64 = useArm64();
   const std::uint8_t* layer_base = archive.base() + hdr.layerOffsets[layer_idx];
   const std::size_t expert_stride = archive.expertStride();
   const std::size_t gate_q_bytes = archive.gateQBytes();
@@ -3816,6 +4372,10 @@ void mmapMoeForward(
       } else if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
         logit = detail::dotF32Avx2(router_weight + e * H, x, H);
+#endif
+      } else if (arm64) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+        logit = detail::dotF32Arm64(router_weight + e * H, x, H);
 #endif
       } else {
         logit = dotF32Scalar(router_weight + e * H, x, H);
@@ -3887,6 +4447,14 @@ void mmapMoeForward(
         return;
 #endif
       }
+      if (arm64) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+        if (bits == 4) detail::moeExpertMatvecQ4Arm64(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+        else if (bits == 3) detail::moeExpertMatvecQ3Arm64(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+        else detail::moeExpertMatvecQ2Arm64(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+        return;
+#endif
+      }
       (void)sc_tmp;
       if (bits == 4) moeExpertMatvecQ4Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
       else if (bits == 3) moeExpertMatvecQ3Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
@@ -3914,6 +4482,10 @@ void mmapMoeForward(
     } else if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::swigluRowAvx2(gate_up_buf, gate_up_buf + I, I, act_buf);
+#endif
+    } else if (arm64) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+      detail::swigluRowArm64(gate_up_buf, gate_up_buf + I, I, act_buf);
 #endif
     } else {
       for (std::size_t i = 0; i < I; ++i) {
@@ -4546,11 +5118,8 @@ const char* llmBackend() noexcept {
   if (mtran::hy_mt3::ops::useAvx512Vnni()) return "avx512vnni";
   if (mtran::hy_mt3::ops::useAvxVnni()) return "avxvnni";
   if (mtran::hy_mt3::ops::useAvx2()) return "avx2";
-#if defined(__aarch64__) || defined(_M_ARM64)
-  return "neon";
-#else
+  if (mtran::hy_mt3::ops::useArm64()) return "neon";
   return "scalar";
-#endif
 }
 
 OrtStatus* addLlmOpsToDomain(const OrtApi* api, OrtCustomOpDomain* domain) {
