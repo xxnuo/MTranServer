@@ -711,9 +711,10 @@ export class HyMt3Tokenizer {
     const cached = this.invariantHeadCache.get(key);
     if (cached) return { key, head: cached };
 
-    const headLimit = 2048;
     const staticBase = buildTargetShortlist(this.shortlistIndex, toLang, undefined, options);
-    if (!staticBase || staticBase.length <= headLimit) return null;
+    if (!staticBase || staticBase.length <= 2048) return null;
+    const priorityLimit = 2048;
+    const headLimit = staticBase.length > 8192 ? ((staticBase.length - 256) & ~255) : priorityLimit;
 
     // Restrict invariant head elements strictly to staticBase so every member is guaranteed present in any superset shortlist.
     const seen = (this.seenScratch && this.seenScratch.length >= this.vocabSize)
@@ -724,42 +725,48 @@ export class HyMt3Tokenizer {
 
     const headArr: number[] = [];
     const pushed = new Uint8Array(this.vocabSize);
-    const pushId = (id: number) => {
-      if (id < 0 || id >= this.vocabSize || seen[id] === 0 || pushed[id] !== 0 || headArr.length >= headLimit) return;
+    const pushId = (id: number, limit: number) => {
+      if (id < 0 || id >= this.vocabSize || seen[id] === 0 || pushed[id] !== 0 || headArr.length >= limit) return;
       pushed[id] = 1;
       headArr.push(id);
     };
 
     const cjk = this.shortlistIndex.cjkTieredTokens?.get(entry.script);
     if (isCjk && cjk) {
-      pushId(this.eosTokenId);
-      for (let i = 0; i < this.stopTokenIds.length; i++) pushId(this.stopTokenIds[i]);
+      pushId(this.eosTokenId, priorityLimit);
+      for (let i = 0; i < this.stopTokenIds.length; i++) pushId(this.stopTokenIds[i], priorityLimit);
       const baseTokens = this.shortlistIndex.tightBaseIds ?? this.shortlistIndex.baseIds;
-      for (let i = 0; i < baseTokens.length && headArr.length < 256; i++) pushId(baseTokens[i]);
+      for (let i = 0; i < baseTokens.length && headArr.length < 256; i++) pushId(baseTokens[i], priorityLimit);
       if (entry.script === 'jpan') {
-        for (let i = 0; i < cjk.pureScript.length && headArr.length < 640; i++) pushId(cjk.pureScript[i]);
+        for (let i = 0; i < cjk.pureScript.length && headArr.length < 640; i++) pushId(cjk.pureScript[i], priorityLimit);
       } else if (entry.script === 'hang') {
-        for (let i = 0; i < cjk.pureScript.length && headArr.length < 1300; i++) pushId(cjk.pureScript[i]);
+        for (let i = 0; i < cjk.pureScript.length && headArr.length < 1300; i++) pushId(cjk.pureScript[i], priorityLimit);
       }
       // Merge priority + multiHan in ascending BPE ID (merge frequency order) up to 2048.
       let ip = 0;
       let im = 0;
-      while ((ip < cjk.priority.length || im < cjk.multiHan.length) && headArr.length < headLimit) {
+      while ((ip < cjk.priority.length || im < cjk.multiHan.length) && headArr.length < priorityLimit) {
         const vp = ip < cjk.priority.length ? cjk.priority[ip] : 0x7fffffff;
         const vm = im < cjk.multiHan.length ? cjk.multiHan[im] : 0x7fffffff;
         if (vp <= vm) {
-          pushId(vp);
+          pushId(vp, priorityLimit);
           ip++;
         } else {
-          pushId(vm);
+          pushId(vm, priorityLimit);
           im++;
         }
       }
     }
-    for (let i = 0; i < staticBase.length && headArr.length < headLimit; i++) {
-      pushId(staticBase[i]);
+    for (let i = 0; i < staticBase.length && headArr.length < priorityLimit; i++) {
+      pushId(staticBase[i], priorityLimit);
     }
     headArr.sort((a, b) => a - b);
+    // For large shortlists (>8192), extend invariant head deterministically up to (len - 256) & ~255 for prefix-split LRU hits.
+    if (headLimit > priorityLimit) {
+      for (let i = 0; i < staticBase.length && headArr.length < headLimit; i++) {
+        pushId(staticBase[i], headLimit);
+      }
+    }
     const built = Int32Array.from(headArr);
     this.invariantHeadCache.set(key, built);
     return { key, head: built };

@@ -2901,7 +2901,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       expect(capturedDraftIds).toHaveLength(1);
       expect(Array.from(capturedDraftIds[0])).toEqual([tok.encodePlain('好')[0]]);
       expect(capturedCascadeReqs[0].specDraftLen).toBe(48);
-      expect(capturedCascadeReqs[0].specJudgeMargin).toBe(0);
+      expect(capturedCascadeReqs[0].specJudgeMargin).toBeCloseTo(2.2, 6);
     } finally {
       await cascadeEng.destroy();
     }
@@ -2930,20 +2930,23 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     }
 
     const cascDir = path.join(outDir, 'cascade-discovery');
-    await fs.mkdir(path.join(cascDir, 'hy-mt3-1.8b-mixed'), { recursive: true });
-    await fs.writeFile(path.join(cascDir, 'hy-mt3-1.8b-mixed', 'manifest.json'), '{}');
-    expect(discoverCascadeDraftSpec(resolveHyMt3Variant('30b-a3b', cascDir), cascDir)).toBe('1.8b-mixed');
     await fs.mkdir(path.join(cascDir, 'hy-mt3-1.8b-q2g16'), { recursive: true });
     await fs.writeFile(path.join(cascDir, 'hy-mt3-1.8b-q2g16', 'manifest.json'), '{}');
     expect(discoverCascadeDraftSpec(resolveHyMt3Variant('30b-a3b', cascDir), cascDir)).toBe('1.8b-q2g16');
+    await fs.mkdir(path.join(cascDir, 'hy-mt3-1.8b'), { recursive: true });
+    await fs.writeFile(path.join(cascDir, 'hy-mt3-1.8b', 'manifest.json'), '{}');
+    expect(discoverCascadeDraftSpec(resolveHyMt3Variant('30b-a3b', cascDir), cascDir)).toBe('1.8b');
+    await fs.mkdir(path.join(cascDir, 'hy-mt3-1.8b-mixed'), { recursive: true });
+    await fs.writeFile(path.join(cascDir, 'hy-mt3-1.8b-mixed', 'manifest.json'), '{}');
+    expect(discoverCascadeDraftSpec(resolveHyMt3Variant('30b-a3b', cascDir), cascDir)).toBe('1.8b-mixed');
     expect(discoverCascadeDraftSpec(resolveHyMt3Variant('30b-a3b', cascDir), cascDir, false)).toBeUndefined();
 
-    // Invariant 2048-head shortlist ordering across >2048 vocabs: head[0..2047] stays identical across dynamic inputs
+    // Invariant prefix-split shortlist ordering across >8192 vocabs: prefix [0 .. ((len-256)&~2047)-1] stays identical across dynamic inputs
     const bigTokens = [...tokens];
-    for (let i = 0; i < 3200; i++) {
+    for (let i = 0; i < 9000; i++) {
       bigTokens.push(String.fromCodePoint(0x4e00 + i));
     }
-    for (let i = 0; i < 3200; i++) {
+    for (let i = 0; i < 8000; i++) {
       bigTokens.push(`w${i}`);
     }
     const bigTok = new HyMt3Tokenizer({
@@ -2961,10 +2964,12 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const bigSrc2 = Int32Array.of(bigTokens.indexOf('w2600'));
     const dyn1 = bigTok.buildDynamicShortlist({ toLang: 'zh-Hans', sourceTexts: ['w2500'], sourceIds: bigSrc1 })!;
     const dyn2 = bigTok.buildDynamicShortlist({ toLang: 'zh-Hans', sourceTexts: ['w2600'], sourceIds: bigSrc2 })!;
-    expect(dyn1.length).toBeGreaterThan(2048);
-    expect(Array.from(dyn1.slice(0, 2048))).toEqual(Array.from(dyn2.slice(0, 2048)));
-    expect(Array.from(dyn1.slice(2048))).toContain(bigSrc1[0]);
-    expect(Array.from(dyn2.slice(2048))).toContain(bigSrc2[0]);
+    const splitLen = (dyn1.length - 256) & ~2047;
+    expect(dyn1.length).toBeGreaterThan(8192);
+    expect(splitLen).toBeGreaterThanOrEqual(4096);
+    expect(Array.from(dyn1.slice(0, splitLen))).toEqual(Array.from(dyn2.slice(0, splitLen)));
+    expect(Array.from(dyn1.slice(splitLen))).toContain(bigSrc1[0]);
+    expect(Array.from(dyn2.slice(splitLen))).toContain(bigSrc2[0]);
 
     expect(resolveHyMt3Variant('30b-q2')).toMatchObject({ variant: '30b-q2', packageDirName: 'hy-mt3-30b-a3b-q2', defaultExpertBits: 2 });
     expect(resolveHyMt3Variant('1.8b-q2g16')).toMatchObject({ variant: '1.8b-q2g16', packageDirName: 'hy-mt3-1.8b-q2g16', defaultExpertBits: 4 });

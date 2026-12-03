@@ -225,7 +225,7 @@ function resolveCascadeDraftSpec(config: Config, targetSpec: string | false | un
   const envSpec = process.env.MTRAN_HY_MT3_CASCADE_SPEC?.trim();
   if (envSpec) return isThirtyBSpec(envSpec) ? undefined : envSpec;
   const parentDir = typeof targetSpec === 'string' && path.isAbsolute(targetSpec) ? path.dirname(targetSpec) : undefined;
-  const candidates = ['hy-mt3-1.8b-q2g16', 'hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
+  const candidates = ['hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q2g16', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
   for (const base of [config.modelDir, ...(parentDir ? [parentDir] : [])]) {
     if (!base) continue;
     for (const dirName of candidates) {

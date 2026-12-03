@@ -125,15 +125,18 @@ export function resolveEngineLlmTuning(
   const hasEnvUncertain = (process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN?.trim() ?? '') !== '';
   const hasEnvFullPass = (process.env.MTRAN_LLM_SPEC_FULL_PASS?.trim() ?? '') !== '';
   const forcedZeroMargin = hasEnvMargin && env.specJudgeMargin === 0;
-  // On 30B MoE cascades, target verification stays lossless (margin=0) unless explicitly overridden.
-  const defaultCalib = hasDraftBatchProvider && !isMoe && !forcedZeroMargin;
+  // Dense 1.8B uses guarded (3.2/2.4/4.2); 30B MoE restores Wave 4 (2.2/1.2/3.0) calibrated defaults.
+  const defaultCalib = hasDraftBatchProvider && !forcedZeroMargin;
+  const defMid = isMoe ? 2.2 : 3.2;
+  const defStrict = isMoe ? 1.2 : 2.4;
+  const defUnc = isMoe ? 3.0 : 4.2;
   return {
     prefixCacheCapacity: overrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
-    specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (defaultCalib ? 3.2 : 0.0)),
+    specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (defaultCalib ? defMid : 0.0)),
     moeTopKThreshold: overrides?.moeTopKThreshold ?? (hasEnvThreshold ? env.moeTopKThreshold : 0.9),
     moeMinTopK: overrides?.moeMinTopK ?? env.moeMinTopK,
-    specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? (hasEnvStrict ? env.specJudgeStrictMargin : (defaultCalib ? 2.4 : 0.0)),
-    specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? (hasEnvUncertain ? env.specJudgeUncertainMargin : (defaultCalib ? 4.2 : 0.0)),
+    specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? (hasEnvStrict ? env.specJudgeStrictMargin : (defaultCalib ? defStrict : 0.0)),
+    specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? (hasEnvUncertain ? env.specJudgeUncertainMargin : (defaultCalib ? defUnc : 0.0)),
     specFullPassAccept: overrides?.specFullPassAccept ?? (hasEnvFullPass ? env.specFullPassAccept : defaultCalib),
   };
 }
@@ -997,7 +1000,6 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       }
       const useDynamic =
         bucket.hasLex ||
-        bucket.drafts.length > 0 ||
         this.shortlistMode !== undefined ||
         hasEnvMode ||
         resolveHyMt3Language(normLang)?.script === 'hang';
@@ -1392,7 +1394,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const hasLex = item.fromLang !== 'auto' && this.tokenizer.hasLexBridge(item.fromLang, item.toLang);
       const hasEnvMode = (process.env.MTRAN_LLM_CJK_SHORTLIST?.trim() ?? '') !== '';
       const targetScript = resolveHyMt3Language(item.toLang)?.script;
-      if (!hasLex && !draftText && this.shortlistMode === undefined && !hasEnvMode && targetScript !== 'hang') {
+      if (!hasLex && this.shortlistMode === undefined && !hasEnvMode && targetScript !== 'hang') {
         return this.tokenizer.buildShortlist(item.toLang, item.sourceIds);
       }
       return this.tokenizer.buildDynamicShortlist({
@@ -2437,7 +2439,7 @@ export function discoverCascadeDraftSpec(
   }
 
   const parentDir = targetSpec.localDir ? path.dirname(targetSpec.localDir) : undefined;
-  const candidates = ['hy-mt3-1.8b-q2g16', 'hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
+  const candidates = ['hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q2g16', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
   for (const base of [modelDir, ...(parentDir ? [parentDir] : [])]) {
     if (!base) continue;
     for (const dirName of candidates) {
