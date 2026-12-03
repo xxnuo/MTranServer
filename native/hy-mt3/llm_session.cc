@@ -286,10 +286,10 @@ void LlmSession::init(
 
       OrtStatus* ep_st = nullptr;
       if (prov == "webgpu") {
-        (void)api_->DisableMemPattern(ep_opts);
+        if (OrtStatus* st = api_->DisableMemPattern(ep_opts)) api_->ReleaseStatus(st);
         ep_st = api_->SessionOptionsAppendExecutionProvider(ep_opts, "WebGPU", nullptr, nullptr, 0);
       } else if (prov == "dml") {
-        (void)api_->DisableMemPattern(ep_opts);
+        if (OrtStatus* st = api_->DisableMemPattern(ep_opts)) api_->ReleaseStatus(st);
         ep_st = api_->SessionOptionsAppendExecutionProvider(ep_opts, "DML", nullptr, nullptr, 0);
       } else if (prov == "coreml") {
         ep_st = api_->SessionOptionsAppendExecutionProvider(ep_opts, "CoreML", nullptr, nullptr, 0);

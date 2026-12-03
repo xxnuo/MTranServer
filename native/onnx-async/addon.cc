@@ -1502,6 +1502,8 @@ bool buildLlmResultObject(Environment &context, const mtran::hy_mt3::LlmTranslat
   setNum("speculativeSteps", static_cast<double>(res.stats.speculativeSteps));
   setNum("ttftMs", res.stats.ttftMs);
   setNum("totalMs", res.stats.totalMs);
+  setNum("meanMaxProb", res.stats.meanMaxProb);
+  setNum("minMaxProb", res.stats.minMaxProb);
   checkNapi(napi_set_named_property(env, obj, "stats", stats));
   *out = obj;
   return true;
@@ -1537,7 +1539,10 @@ bool buildLlmBatchResultObject(Environment &context, const mtran::hy_mt3::LlmBat
   setNum("promptTokens", static_cast<double>(res.stats.promptTokens));
   setNum("generatedTokens", static_cast<double>(res.stats.generatedTokens));
   setNum("acceptedDraftTokens", static_cast<double>(res.stats.acceptedDraftTokens));
+  setNum("ttftMs", res.stats.ttftMs);
   setNum("totalMs", res.stats.totalMs);
+  setNum("meanMaxProb", res.stats.meanMaxProb);
+  setNum("minMaxProb", res.stats.minMaxProb);
   checkNapi(napi_set_named_property(env, obj, "stats", stats));
   *out = obj;
   return true;
@@ -1734,6 +1739,14 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
             if (v < 1) throw std::runtime_error("moeMinTopK must be >= 1");
             job->options.moeMinTopK = static_cast<int>(v);
           }
+          if (getOptionalProp(env, args[2], "kvQuant", &prop)) {
+            job->options.kvQuant = readString(env, prop);
+          }
+          if (getOptionalProp(env, args[2], "exitLayer", &prop)) {
+            const int64_t v = readInt64Scalar(env, prop, "exitLayer");
+            if (v < 0) throw std::runtime_error("exitLayer must be >= 0");
+            job->options.exitLayer = static_cast<int>(v);
+          }
         }
       }
       std::erase_if(context->llmStates, [](const auto &p) { return p.expired(); });
@@ -1820,6 +1833,16 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         checkNapi(napi_get_value_bool(env, prop, &b));
         job->req.specFullPassAccept = b;
       }
+      if (getOptionalProp(env, args[1], "exitLayer", &prop)) {
+        const int64_t v = readInt64Scalar(env, prop, "exitLayer");
+        if (v < 0) throw std::runtime_error("exitLayer must be >= 0");
+        job->req.exitLayer = static_cast<int>(v);
+      }
+      if (getOptionalProp(env, args[1], "collectProbs", &prop)) {
+        bool b = false;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->req.collectProbs = b;
+      }
 
       state->inflight++;
       accepted = true;
@@ -1904,6 +1927,16 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
         const int64_t v = readInt64Scalar(env, prop, "moeMinTopK");
         if (v < 0) throw std::runtime_error("moeMinTopK must be >= 0");
         job->batchReq.moeMinTopK = static_cast<int>(v);
+      }
+      if (getOptionalProp(env, args[1], "exitLayer", &prop)) {
+        const int64_t v = readInt64Scalar(env, prop, "exitLayer");
+        if (v < 0) throw std::runtime_error("exitLayer must be >= 0");
+        job->batchReq.exitLayer = static_cast<int>(v);
+      }
+      if (getOptionalProp(env, args[1], "collectProbs", &prop)) {
+        bool b = false;
+        checkNapi(napi_get_value_bool(env, prop, &b));
+        job->batchReq.collectProbs = b;
       }
 
       napi_value items_val = nullptr;

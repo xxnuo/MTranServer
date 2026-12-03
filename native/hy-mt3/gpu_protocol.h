@@ -120,6 +120,8 @@ struct TensorSlice {
   std::uint64_t length = 0;
   std::vector<int64_t> dims;
   std::string dtype;
+  int bits = 0;
+  std::string qformat;
 };
 
 struct Manifest {
@@ -268,6 +270,8 @@ struct Parser {
       else if (k == "length") ts.length = static_cast<std::uint64_t>(parseNumber());
       else if (k == "dims") ts.dims = parseIntArray();
       else if (k == "dtype") ts.dtype = parseString();
+      else if (k == "bits") ts.bits = static_cast<int>(parseNumber());
+      else if (k == "qformat") ts.qformat = parseString();
       else skipValue();
       if (peek() == ',') { ++pos; continue; }
       expect('}');
@@ -410,6 +414,9 @@ class MappedDataFile {
     size_ = static_cast<std::size_t>(st.st_size);
     void* view = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
     if (view == MAP_FAILED) throw std::runtime_error("mmap failed for " + path);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(view, size_, MADV_HUGEPAGE);
+#endif
     data_ = static_cast<const std::uint8_t*>(view);
 #endif
   }

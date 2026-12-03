@@ -28,6 +28,8 @@ struct LlmSessionOptions {
   std::string provider = "cpu";    // "cpu" | "webgpu" | "cuda" | "dml" | "coreml"
   float moeTopKThreshold = 1.0f;   // 1.0 = fixed topK; < 1.0 = cumulative routing mass cutoff
   int moeMinTopK = 2;
+  std::string kvQuant = "f16";     // "f16" | "i8"
+  int exitLayer = 0;               // 0 = all layers; > 0 = early-exit after N layers
 };
 
 struct LlmTranslateRequest {
@@ -47,6 +49,8 @@ struct LlmTranslateRequest {
   float specJudgeStrictMargin = 0.0f;     // > 0: strict margin when max_prob >= 0.85
   float specJudgeUncertainMargin = 0.0f;  // > 0: wider margin when max_prob < 0.65
   bool specFullPassAccept = false;
+  int exitLayer = 0;               // > 0 overrides session exitLayer for shallow probe
+  bool collectProbs = false;       // compute meanMaxProb / minMaxProb stats
 };
 
 struct LlmBatchTranslateItem {
@@ -73,6 +77,8 @@ struct LlmBatchTranslateRequest {
   float specJudgeStrictMargin = 0.0f;     // > 0: strict margin when max_prob >= 0.85
   float specJudgeUncertainMargin = 0.0f;  // > 0: wider margin when max_prob < 0.65
   bool specFullPassAccept = false;
+  int exitLayer = 0;               // > 0 overrides session exitLayer for shallow probe
+  bool collectProbs = false;       // compute meanMaxProb / minMaxProb stats
 };
 
 struct LlmBatchTranslateStats {
@@ -83,6 +89,8 @@ struct LlmBatchTranslateStats {
   std::size_t acceptedDraftTokens = 0;
   double ttftMs = 0.0;
   double totalMs = 0.0;
+  double meanMaxProb = 0.0;
+  double minMaxProb = 1.0;
 };
 
 struct LlmBatchTranslateResult {
@@ -99,6 +107,8 @@ struct LlmTranslateStats {
   std::size_t speculativeSteps = 0;
   double ttftMs = 0.0;
   double totalMs = 0.0;
+  double meanMaxProb = 0.0;
+  double minMaxProb = 1.0;
 };
 
 struct LlmTranslateResult {

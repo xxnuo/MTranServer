@@ -27,6 +27,9 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
+#elif defined(_WIN32)
+#include <malloc.h>
 #endif
 
 namespace mtran::hy_mt3 {
@@ -65,10 +68,320 @@ int readEnvInt(const char* name, int def_val) noexcept {
   return static_cast<int>(v);
 }
 
+std::string readEnvStr(const char* name) {
+  const char* env = std::getenv(name);
+  if (!env || !*env) return {};
+  return std::string(env);
+}
+
+inline std::size_t alignUp64(std::size_t n) noexcept {
+  return (n + 63u) & ~static_cast<std::size_t>(63u);
+}
+
+inline bool hasFastInt8Backend() noexcept {
+#ifdef MTRAN_LLM_HAS_HW_HELPERS
+  return ops::hasFastInt8Matmul();
+#else
+  return ops::hasAvxVnni();
+#endif
+}
+
+inline bool hasFastN16Backend() noexcept {
+#ifdef MTRAN_LLM_HAS_HW_HELPERS
+  return ops::hasFastN16Matmul();
+#else
+  return false;
+#endif
+}
+
+inline void applyWorkerQos() noexcept {
+#ifdef MTRAN_LLM_HAS_HW_HELPERS
+  ops::applyPcoreQos();
+#endif
+}
+
+// --- Scalar fallbacks for optional Q3 / INT8-KV ops before kernel TU merge ---
+
+[[maybe_unused]] void matmulQ3Block64RangeScalarFallback(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wr = w_q3 + r * nb * 24;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = x_sums2 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = wr + b * 24;
+        const std::uint8_t* lo2 = blk;
+        std::uint16_t hi1[4];
+        std::memcpy(hi1, blk + 16, 8);
+        const std::int8_t* xb = xq + b * 64;
+        std::int32_t dot = 0;
+        for (std::size_t j = 0; j < 16; ++j) {
+          const std::uint8_t p = lo2[j];
+          const std::int32_t q0 = static_cast<std::int32_t>(p & 0x03u) | (((hi1[0] >> j) & 1u) << 2);
+          const std::int32_t q1 = static_cast<std::int32_t>((p >> 2) & 0x03u) | (((hi1[1] >> j) & 1u) << 2);
+          const std::int32_t q2 = static_cast<std::int32_t>((p >> 4) & 0x03u) | (((hi1[2] >> j) & 1u) << 2);
+          const std::int32_t q3 = static_cast<std::int32_t>((p >> 6) & 0x03u) | (((hi1[3] >> j) & 1u) << 2);
+          dot += q0 * static_cast<std::int32_t>(xb[j]) +
+                 q1 * static_cast<std::int32_t>(xb[16 + j]) +
+                 q2 * static_cast<std::int32_t>(xb[32 + j]) +
+                 q3 * static_cast<std::int32_t>(xb[48 + j]);
+        }
+        dot -= 2 * xsum[b];
+        const float ws = fp16_scales ? gpu::fp16ToFp32(s16[r * nb + b]) : s32[r * nb + b];
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+[[maybe_unused]] void ropeQkNormWriteKvI8Fallback(
+    const float* qkv,
+    const std::int64_t* pos_ids,
+    const float* cos_cache,
+    const float* sin_cache,
+    std::size_t max_pos,
+    const float* q_norm_weight,
+    const float* k_norm_weight,
+    std::size_t M,
+    std::size_t num_q_heads,
+    std::size_t num_kv_heads,
+    std::size_t head_dim,
+    float eps,
+    float* q_out,
+    std::int8_t* const* k_cache_ptrs,
+    std::uint16_t* const* k_scale_ptrs,
+    std::int8_t* const* v_cache_ptrs,
+    std::uint16_t* const* v_scale_ptrs,
+    std::size_t kv_head_stride,
+    const std::size_t* kv_write_pos,
+    bool qk_norm_before_rope) noexcept {
+  const std::size_t half = head_dim / 2;
+  const std::size_t q_dim = num_q_heads * head_dim;
+  const std::size_t kv_dim = num_kv_heads * head_dim;
+  const std::size_t qkv_dim = q_dim + 2 * kv_dim;
+  std::vector<float> tmp(head_dim);
+
+  auto quantizeVecI8 = [&](const float* src, std::int8_t* dst, std::uint16_t& out_scale) {
+    float mx = 0.0f;
+    for (std::size_t d = 0; d < head_dim; ++d) mx = std::max(mx, std::abs(src[d]));
+    const float sc = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+    const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
+    out_scale = gpu::fp32ToFp16(sc);
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      const float v = std::clamp(std::nearbyint(src[d] * inv), -127.0f, 127.0f);
+      dst[d] = static_cast<std::int8_t>(v);
+    }
+  };
+
+  for (std::size_t t = 0; t < M; ++t) {
+    const float* row = qkv + t * qkv_dim;
+    const std::size_t pos = static_cast<std::size_t>(std::max<std::int64_t>(0, pos_ids[t]));
+    const std::size_t clamped_pos = max_pos > 0 ? std::min(pos, max_pos - 1) : 0;
+    const float* cs = cos_cache + clamped_pos * half;
+    const float* sn = sin_cache + clamped_pos * half;
+    const std::size_t wpos = kv_write_pos[t];
+
+    for (std::size_t h = 0; h < num_q_heads; ++h) {
+      const float* qh = row + h * head_dim;
+      float* qo = q_out + t * q_dim + h * head_dim;
+      if (qk_norm_before_rope) {
+        float ss = 0.0f;
+        for (std::size_t d = 0; d < head_dim; ++d) ss += qh[d] * qh[d];
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(head_dim) + eps);
+        for (std::size_t d = 0; d < half; ++d) {
+          const float x0 = qh[d] * inv * q_norm_weight[d];
+          const float x1 = qh[d + half] * inv * q_norm_weight[d + half];
+          qo[d] = x0 * cs[d] - x1 * sn[d];
+          qo[d + half] = x1 * cs[d] + x0 * sn[d];
+        }
+      } else {
+        for (std::size_t d = 0; d < half; ++d) {
+          const float x0 = qh[d];
+          const float x1 = qh[d + half];
+          tmp[d] = x0 * cs[d] - x1 * sn[d];
+          tmp[d + half] = x1 * cs[d] + x0 * sn[d];
+        }
+        float ss = 0.0f;
+        for (std::size_t d = 0; d < head_dim; ++d) ss += tmp[d] * tmp[d];
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(head_dim) + eps);
+        for (std::size_t d = 0; d < head_dim; ++d) qo[d] = tmp[d] * inv * q_norm_weight[d];
+      }
+    }
+
+    for (std::size_t h = 0; h < num_kv_heads; ++h) {
+      const float* kh = row + q_dim + h * head_dim;
+      const float* vh = row + q_dim + kv_dim + h * head_dim;
+      if (qk_norm_before_rope) {
+        float ss = 0.0f;
+        for (std::size_t d = 0; d < head_dim; ++d) ss += kh[d] * kh[d];
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(head_dim) + eps);
+        for (std::size_t d = 0; d < half; ++d) {
+          const float x0 = kh[d] * inv * k_norm_weight[d];
+          const float x1 = kh[d + half] * inv * k_norm_weight[d + half];
+          tmp[d] = x0 * cs[d] - x1 * sn[d];
+          tmp[d + half] = x1 * cs[d] + x0 * sn[d];
+        }
+      } else {
+        for (std::size_t d = 0; d < half; ++d) {
+          const float x0 = kh[d];
+          const float x1 = kh[d + half];
+          tmp[d] = x0 * cs[d] - x1 * sn[d];
+          tmp[d + half] = x1 * cs[d] + x0 * sn[d];
+        }
+        float ss = 0.0f;
+        for (std::size_t d = 0; d < head_dim; ++d) ss += tmp[d] * tmp[d];
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(head_dim) + eps);
+        for (std::size_t d = 0; d < head_dim; ++d) tmp[d] = tmp[d] * inv * k_norm_weight[d];
+      }
+      const std::size_t dst_off = h * kv_head_stride * head_dim + wpos * head_dim;
+      const std::size_t sc_off = h * kv_head_stride + wpos;
+      quantizeVecI8(tmp.data(), k_cache_ptrs[t] + dst_off, k_scale_ptrs[t][sc_off]);
+      quantizeVecI8(vh, v_cache_ptrs[t] + dst_off, v_scale_ptrs[t][sc_off]);
+    }
+  }
+}
+
+[[maybe_unused]] void gqaAttentionSplitKI8PrefixFallback(
+    const float* q_token,
+    const std::int8_t* pk,
+    const std::uint16_t* pks,
+    const std::int8_t* pv,
+    const std::uint16_t* pvs,
+    std::size_t plen,
+    const std::int8_t* sk,
+    const std::uint16_t* sks,
+    const std::int8_t* sv,
+    const std::uint16_t* svs,
+    std::size_t slen,
+    std::size_t pos_begin,
+    std::size_t pos_end,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l) noexcept {
+  const std::size_t total = plen + slen;
+  const std::size_t pe = std::min(pos_end, total);
+  for (std::size_t qg = 0; qg < num_q_in_group; ++qg) {
+    const float* q = q_token + (qh_start + qg) * head_dim;
+    float* po = partial_o + qg * head_dim;
+    std::memset(po, 0, head_dim * sizeof(float));
+    float m = -std::numeric_limits<float>::infinity();
+    float l = 0.0f;
+    for (std::size_t pos = pos_begin; pos < pe; ++pos) {
+      const bool in_pref = pos < plen;
+      const std::size_t idx = in_pref ? pos : (pos - plen);
+      const std::int8_t* kp = (in_pref ? pk : sk) + idx * head_dim;
+      const std::int8_t* vp = (in_pref ? pv : sv) + idx * head_dim;
+      const float ks = gpu::fp16ToFp32((in_pref ? pks : sks)[idx]);
+      const float vs = gpu::fp16ToFp32((in_pref ? pvs : svs)[idx]);
+      float dot = 0.0f;
+      for (std::size_t d = 0; d < head_dim; ++d) dot += q[d] * static_cast<float>(kp[d]);
+      const float score = dot * (ks * scale);
+      const float new_m = std::max(m, score);
+      const float exp_old = (l > 0.0f) ? std::exp(m - new_m) : 0.0f;
+      const float exp_new = std::exp(score - new_m);
+      const float wv = exp_new * vs;
+      for (std::size_t d = 0; d < head_dim; ++d) {
+        po[d] = po[d] * exp_old + wv * static_cast<float>(vp[d]);
+      }
+      m = new_m;
+      l = l * exp_old + exp_new;
+    }
+    partial_m[qg] = m;
+    partial_l[qg] = l;
+  }
+}
+
+[[maybe_unused]] void gqaAttentionGroupI8PrefixFallback(
+    const float* q_token,
+    const std::int8_t* pk,
+    const std::uint16_t* pks,
+    const std::int8_t* pv,
+    const std::uint16_t* pvs,
+    std::size_t plen,
+    const std::int8_t* sk,
+    const std::uint16_t* sks,
+    const std::int8_t* sv,
+    const std::uint16_t* svs,
+    std::size_t slen,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept {
+  const std::size_t total = plen + slen;
+  std::vector<float> po(num_q_in_group * head_dim, 0.0f);
+  std::vector<float> pm(num_q_in_group, 0.0f);
+  std::vector<float> pl(num_q_in_group, 0.0f);
+  gqaAttentionSplitKI8PrefixFallback(
+      q_token, pk, pks, pv, pvs, plen, sk, sks, sv, svs, slen, 0, total,
+      num_q_in_group, qh_start, head_dim, scale, po.data(), pm.data(), pl.data());
+  for (std::size_t qg = 0; qg < num_q_in_group; ++qg) {
+    const float inv = pl[qg] > 0.0f ? (1.0f / pl[qg]) : 0.0f;
+    float* dst = attn_token + (qh_start + qg) * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) dst[d] = po[qg * head_dim + d] * inv;
+  }
+}
+
+[[maybe_unused]] void gqaAttentionBatchGroupI8PrefixFallback(
+    const float* const* q_tokens,
+    const std::size_t* q_valid_suffix_lens,
+    std::size_t num_q_tokens,
+    const std::int8_t* pk,
+    const std::uint16_t* pks,
+    const std::int8_t* pv,
+    const std::uint16_t* pvs,
+    std::size_t plen,
+    const std::int8_t* sk,
+    const std::uint16_t* sks,
+    const std::int8_t* sv,
+    const std::uint16_t* svs,
+    std::size_t /*max_suffix_len*/,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* const* attn_tokens) noexcept {
+  for (std::size_t i = 0; i < num_q_tokens; ++i) {
+    gqaAttentionGroupI8PrefixFallback(
+        q_tokens[i], pk, pks, pv, pvs, plen, sk, sks, sv, svs,
+        q_valid_suffix_lens[i], num_q_in_group, qh_start, head_dim, scale, attn_tokens[i]);
+  }
+}
+
 struct HybridCpuTopology {
   std::vector<int> pcore_phys_cpus;
   std::vector<int> ecore_phys_cpus;
   std::vector<int> worker_cpus;
+  std::vector<std::vector<int>> ccd_phys_cpus;
 };
 
 #if defined(__linux__)
@@ -129,7 +442,6 @@ HybridCpuTopology detectHybridCpuTopology() {
     }
   }
   if (pcore_candidates.empty()) {
-    // Fallback: cpu_capacity (ARM big.LITTLE) or cpufreq/cpuinfo_max_freq.
     std::vector<std::pair<int, long>> scores;
     long max_score = -1;
     bool have_cap_or_freq = false;
@@ -186,7 +498,6 @@ HybridCpuTopology detectHybridCpuTopology() {
     for (std::size_t i = 1; i < group.size(); ++i) pcore_ht_siblings.push_back(group[i]);
   }
 
-  std::vector<int> ecore_phys;
   for (int c : all_allowed) {
     if (visited[c]) continue;
     char sib_path[128];
@@ -204,11 +515,29 @@ HybridCpuTopology detectHybridCpuTopology() {
       group.push_back(c);
       visited[c] = true;
     }
-    ecore_phys.push_back(group[0]);
     topo.ecore_phys_cpus.push_back(group[0]);
     topo.worker_cpus.push_back(group[0]);
   }
   for (int s : pcore_ht_siblings) topo.worker_cpus.push_back(s);
+
+  // Detect L3 cache domains (CCDs on AMD Zen / multi-socket / clusters).
+  std::vector<std::string> l3_keys;
+  for (int c : topo.pcore_phys_cpus) {
+    char l3_path[128];
+    std::snprintf(l3_path, sizeof(l3_path), "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", c);
+    std::string key = "0";
+    if (readSysfsLine(l3_path, buf, sizeof(buf))) {
+      key = buf;
+      while (!key.empty() && (key.back() == '\n' || key.back() == '\r')) key.pop_back();
+    }
+    auto it = std::find(l3_keys.begin(), l3_keys.end(), key);
+    if (it == l3_keys.end()) {
+      l3_keys.push_back(key);
+      topo.ccd_phys_cpus.push_back({c});
+    } else {
+      topo.ccd_phys_cpus[static_cast<std::size_t>(it - l3_keys.begin())].push_back(c);
+    }
+  }
   return topo;
 }
 
@@ -242,7 +571,6 @@ int computeAutoCpuThreads() noexcept {
   return std::max<int>(1, static_cast<int>(cores) - 1);
 }
 
-// Subsequence draft matcher with Wave 2.2 bigram+unigram matching and gated positional skip-1 resync.
 class CpuDraftMatcher {
  public:
   CpuDraftMatcher() = default;
@@ -325,7 +653,6 @@ class CpuDraftMatcher {
     };
 
     std::size_t match_pos = draft_.size();
-    // 1. Prefer local forward 2-gram, then global 2-gram.
     if (has_prev) {
       const std::uint64_t key =
           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(prev_tok)) << 32) |
@@ -338,7 +665,6 @@ class CpuDraftMatcher {
         }
       }
     }
-    // 2. Local unigram window (24) first, then forward unvisited, then backward unvisited.
     if (match_pos >= draft_.size()) {
       auto uit = unigram_.find(cur_tok);
       if (uit != unigram_.end()) {
@@ -358,7 +684,6 @@ class CpuDraftMatcher {
       consec_zero_skip_ = 0;
       backoff_one_step_ = false;
     } else if (allow_skip1) {
-      // 3. Optional positional skip-1 resync (gated for permissive judge_margin >= 2.0 on dense).
       if (backoff_one_step_) {
         backoff_one_step_ = false;
         consec_zero_skip_ = 0;
@@ -398,8 +723,193 @@ class CpuDraftMatcher {
 
 }  // namespace
 
+void HugeBuffer::allocate(std::size_t bytes, bool hugepage) {
+  reset();
+  if (bytes == 0) return;
+#if defined(__linux__)
+  const std::size_t aligned = ((bytes + 4095u) / 4096u) * 4096u;
+  if (hugepage && bytes >= (2u << 20)) {
+    constexpr std::size_t kHuge = 2u << 20;
+    void* raw = mmap(nullptr, aligned + kHuge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw != MAP_FAILED) {
+      const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(raw);
+      const std::uintptr_t aligned_addr = (base + kHuge - 1u) & ~(static_cast<std::uintptr_t>(kHuge) - 1u);
+      const std::size_t head = aligned_addr - base;
+      const std::size_t tail = (base + aligned + kHuge) - (aligned_addr + aligned);
+      if (head > 0) munmap(raw, head);
+      if (tail > 0) munmap(reinterpret_cast<void*>(aligned_addr + aligned), tail);
+      ptr_ = reinterpret_cast<std::uint8_t*>(aligned_addr);
+      size_ = aligned;
+      is_mmap_ = true;
+#ifdef MADV_HUGEPAGE
+      (void)madvise(ptr_, size_, MADV_HUGEPAGE);
+#endif
+      return;
+    }
+  }
+  const std::size_t a64 = alignUp64(bytes);
+  void* p = nullptr;
+  if (posix_memalign(&p, 64, a64) != 0 || !p) throw std::bad_alloc();
+  std::memset(p, 0, a64);
+  ptr_ = static_cast<std::uint8_t*>(p);
+  size_ = a64;
+  is_mmap_ = false;
+#elif defined(_WIN32)
+  (void)hugepage;
+  const std::size_t a64 = alignUp64(bytes);
+  void* p = _aligned_malloc(a64, 64);
+  if (!p) throw std::bad_alloc();
+  std::memset(p, 0, a64);
+  ptr_ = static_cast<std::uint8_t*>(p);
+  size_ = a64;
+  is_mmap_ = false;
+#else
+  (void)hugepage;
+  const std::size_t a64 = alignUp64(bytes);
+  void* p = std::aligned_alloc(64, a64);
+  if (!p) throw std::bad_alloc();
+  std::memset(p, 0, a64);
+  ptr_ = static_cast<std::uint8_t*>(p);
+  size_ = a64;
+  is_mmap_ = false;
+#endif
+}
+
+void HugeBuffer::reset() noexcept {
+  if (!ptr_) return;
+#if defined(__linux__)
+  if (is_mmap_) {
+    munmap(ptr_, size_);
+  } else {
+    std::free(ptr_);
+  }
+#elif defined(_WIN32)
+  _aligned_free(ptr_);
+#else
+  std::free(ptr_);
+#endif
+  ptr_ = nullptr;
+  size_ = 0;
+  is_mmap_ = false;
+}
+
 class SpinBarrierPool {
  public:
+  struct alignas(64) PhaseBarrier {
+    std::atomic<std::uint64_t> arrived{0};
+    alignas(64) std::atomic<std::uint64_t> phase{0};
+    alignas(64) std::atomic<std::size_t> dyn_next{0};
+  };
+
+  struct TeamShared {
+    PhaseBarrier pb;
+    std::size_t moe_k_active = 0;
+  };
+
+  struct TeamCtx {
+    int tid = 0;
+    int aw = 1;
+    bool use_dyn = false;
+    std::uint64_t local_phase = 1;
+    TeamShared* shared = nullptr;
+
+    void barrier() noexcept {
+      if (aw <= 1) {
+        shared->pb.dyn_next.store(0, std::memory_order_relaxed);
+        return;
+      }
+      auto& pb = shared->pb;
+      if (pb.arrived.fetch_add(1, std::memory_order_acq_rel) == static_cast<std::uint64_t>(aw - 1)) {
+        pb.dyn_next.store(0, std::memory_order_relaxed);
+        pb.arrived.store(0, std::memory_order_relaxed);
+        pb.phase.store(local_phase, std::memory_order_release);
+      } else {
+        std::uint32_t spins = 0;
+        while (pb.phase.load(std::memory_order_acquire) != local_phase) {
+          if (++spins >= 32768) {
+            std::this_thread::yield();
+            spins = 0;
+          } else {
+            cpuPause();
+          }
+        }
+      }
+      local_phase ^= 1;
+    }
+
+    void staticRange(std::size_t total, std::size_t align, std::size_t& rb, std::size_t& re) const noexcept {
+      if (aw <= 1 || total == 0) {
+        rb = 0;
+        re = total;
+        return;
+      }
+      const std::size_t units = (total + align - 1) / align;
+      const std::size_t u_per = (units + static_cast<std::size_t>(aw) - 1) / static_cast<std::size_t>(aw);
+      rb = std::min(total, static_cast<std::size_t>(tid) * u_per * align);
+      re = std::min(total, (static_cast<std::size_t>(tid) + 1) * u_per * align);
+    }
+
+    template <typename Fn>
+    void rangeAdaptive(std::size_t total, std::size_t align_step, std::size_t dyn_tile, Fn&& fn) const {
+      if (total == 0) return;
+      if (aw <= 1 || total <= align_step) {
+        if (tid == 0) fn(0, total);
+        return;
+      }
+      if (!use_dyn) {
+        std::size_t rb = 0, re = 0;
+        staticRange(total, align_step, rb, re);
+        if (rb < re) fn(rb, re);
+        return;
+      }
+      const std::size_t tile = std::max<std::size_t>(
+          align_step, ((dyn_tile + align_step - 1) / align_step) * align_step);
+      const std::size_t ntiles = (total + tile - 1) / tile;
+      while (true) {
+        const std::size_t tb = shared->pb.dyn_next.fetch_add(1, std::memory_order_relaxed);
+        if (tb >= ntiles) break;
+        const std::size_t rb = tb * tile;
+        const std::size_t re = std::min(total, rb + tile);
+        if (rb < re) fn(rb, re);
+      }
+    }
+
+    template <typename Fn>
+    void dynamicTasks(std::size_t total, Fn&& fn) const {
+      if (total == 0) return;
+      if (aw <= 1) {
+        if (tid == 0) {
+          for (std::size_t i = 0; i < total; ++i) fn(i);
+        }
+        return;
+      }
+      if (!use_dyn && total <= static_cast<std::size_t>(aw)) {
+        if (static_cast<std::size_t>(tid) < total) fn(static_cast<std::size_t>(tid));
+        return;
+      }
+      while (true) {
+        const std::size_t idx = shared->pb.dyn_next.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= total) break;
+        fn(idx);
+      }
+    }
+
+    template <typename Fn>
+    void forRange(std::size_t total, Fn&& fn) const {
+      if (total == 0) return;
+      if (aw <= 1 || total == 1) {
+        if (tid == 0) {
+          for (std::size_t i = 0; i < total; ++i) fn(i);
+        }
+        return;
+      }
+      const std::size_t chunk = (total + static_cast<std::size_t>(aw) - 1) / static_cast<std::size_t>(aw);
+      const std::size_t b = static_cast<std::size_t>(tid) * chunk;
+      const std::size_t e = std::min(total, b + chunk);
+      for (std::size_t i = b; i < e; ++i) fn(i);
+    }
+  };
+
   explicit SpinBarrierPool(int nthreads) : nthreads_(std::max(1, nthreads)), pcore_threads_(nthreads_) {
 #if defined(__linux__)
     const auto& topo = hostTopology();
@@ -407,13 +917,18 @@ class SpinBarrierPool {
     if (!topo.pcore_phys_cpus.empty()) {
       pcore_threads_ = std::min(nthreads_, static_cast<int>(topo.pcore_phys_cpus.size()));
     }
+#elif defined(MTRAN_LLM_HAS_HW_HELPERS)
+    const int pc = ops::detectPcoreCount();
+    if (pc > 0) pcore_threads_ = std::min(nthreads_, pc);
 #endif
-    inv_pcore_ = InvokerState{this, pcore_threads_};
-    inv_all_ = InvokerState{this, nthreads_};
-    workers_.reserve(static_cast<std::size_t>(nthreads_ - 1));
-    for (int tid = 1; tid < nthreads_; ++tid) {
-      workers_.emplace_back([this, tid] { workerLoop(tid); });
-    }
+    initPool();
+  }
+
+  SpinBarrierPool(const std::vector<int>& pinned_cpus, int pcore_count)
+      : nthreads_(std::max<int>(1, static_cast<int>(pinned_cpus.size()))),
+        pcore_threads_(std::min(nthreads_, std::max(1, pcore_count))),
+        worker_cpus_(pinned_cpus) {
+    initPool();
   }
 
   ~SpinBarrierPool() noexcept {
@@ -443,6 +958,7 @@ class SpinBarrierPool {
   class MainPinGuard {
    public:
     explicit MainPinGuard(const SpinBarrierPool* pool) noexcept {
+      applyWorkerQos();
 #if defined(__linux__)
       if (pool && !pool->worker_cpus_.empty()) {
         CPU_ZERO(&prev_);
@@ -480,6 +996,30 @@ class SpinBarrierPool {
       std::lock_guard<std::mutex> lk(ecore_mu_);
       ecore_cv_.notify_all();
     }
+  }
+
+  template <typename Fn>
+  void runTeam(int active_workers, bool use_dyn, Fn&& fn) {
+    const int aw = resolveWorkers(active_workers);
+    TeamShared shared;
+    if (aw <= 1) {
+      TeamCtx ctx{0, 1, false, 1, &shared};
+      fn(ctx);
+      return;
+    }
+    using FnType = std::remove_reference_t<Fn>;
+    struct TeamWrap {
+      FnType* f;
+      TeamShared* shared;
+      bool use_dyn;
+    } wrap{&fn, &shared, use_dyn};
+
+    auto thunk = [](void* raw, int tid, int nthreads) {
+      auto* w = static_cast<TeamWrap*>(raw);
+      TeamCtx ctx{tid, nthreads, w->use_dyn, 1, w->shared};
+      (*w->f)(ctx);
+    };
+    dispatch(thunk, &wrap, aw);
   }
 
   template <typename Fn>
@@ -536,59 +1076,6 @@ class SpinBarrierPool {
     dispatch(thunk, &ctx, aw);
   }
 
-  template <typename Fn>
-  void parallelRange(std::size_t total, std::size_t align_step, Fn&& fn, int active_workers = -1) {
-    if (total == 0) return;
-    const int aw = resolveWorkers(active_workers);
-    if (aw <= 1 || total <= align_step) {
-      fn(0, total);
-      return;
-    }
-    using FnType = std::remove_reference_t<Fn>;
-    struct Ctx {
-      FnType* f;
-      std::size_t total;
-      std::size_t align;
-    } ctx{&fn, total, align_step};
-
-    auto thunk = [](void* raw, int tid, int nthreads) {
-      auto* c = static_cast<Ctx*>(raw);
-      const std::size_t units = (c->total + c->align - 1) / c->align;
-      const std::size_t u_per = (units + static_cast<std::size_t>(nthreads) - 1) / static_cast<std::size_t>(nthreads);
-      const std::size_t begin = std::min(c->total, static_cast<std::size_t>(tid) * u_per * c->align);
-      const std::size_t end = std::min(c->total, (static_cast<std::size_t>(tid) + 1) * u_per * c->align);
-      if (begin < end) (*c->f)(begin, end);
-    };
-    dispatch(thunk, &ctx, aw);
-  }
-
-  template <typename Fn>
-  void parallelRangeAdaptive(
-      std::size_t total,
-      std::size_t align_step,
-      std::size_t dyn_tile,
-      int active_workers,
-      Fn&& fn) {
-    if (total == 0) return;
-    const int aw = resolveWorkers(active_workers);
-    if (aw <= pcore_threads_) {
-      parallelRange(total, align_step, std::forward<Fn>(fn), aw);
-      return;
-    }
-    const std::size_t tile = std::max<std::size_t>(
-        align_step, ((dyn_tile + align_step - 1) / align_step) * align_step);
-    const std::size_t ntiles = (total + tile - 1) / tile;
-    parallelForDynamic(
-        ntiles,
-        1,
-        [&](int, std::size_t tb, std::size_t te) {
-          const std::size_t rb = tb * tile;
-          const std::size_t re = std::min(total, te * tile);
-          if (rb < re) fn(rb, re);
-        },
-        aw);
-  }
-
   ops::ParallelInvoker invoker(int active_workers = -1) noexcept {
     auto run = [](void* raw, std::size_t total, void (*fn)(void*, std::size_t), void* usr) {
       auto* st = static_cast<InvokerState*>(raw);
@@ -615,6 +1102,15 @@ class SpinBarrierPool {
     SpinBarrierPool* pool = nullptr;
     int aw = 1;
   };
+
+  void initPool() {
+    inv_pcore_ = InvokerState{this, pcore_threads_};
+    inv_all_ = InvokerState{this, nthreads_};
+    workers_.reserve(static_cast<std::size_t>(nthreads_ - 1));
+    for (int tid = 1; tid < nthreads_; ++tid) {
+      workers_.emplace_back([this, tid] { workerLoop(tid); });
+    }
+  }
 
   int resolveWorkers(int requested) const noexcept {
     const int w = requested > 0 ? std::min(requested, nthreads_) : nthreads_;
@@ -654,6 +1150,7 @@ class SpinBarrierPool {
   }
 
   void workerLoop(int tid) {
+    applyWorkerQos();
 #if defined(__linux__)
     if (!worker_cpus_.empty()) {
       pinThreadToCpu(worker_cpus_[static_cast<std::size_t>(tid) % worker_cpus_.size()]);
@@ -745,19 +1242,22 @@ bool DirectCpuLlmEngine::canUseDirect(const std::string& modelPath, const std::s
 }
 
 void DirectCpuLlmEngine::close() noexcept {
+  ccd_pools_.clear();
   pool_.reset();
+  scratches_.clear();
+  full_vocab_lm_.reset();
   shortlist_lru_.clear();
   prefix_lru_.clear();
   slot_prefixes_.clear();
   slot_prefix_lens_.clear();
-  k_caches_.clear();
-  v_caches_.clear();
+  slot_kvs_.clear();
   layers_.clear();
+  packed_weights_arena_.reset();
   moe_archive_.reset();
   mapped_.close();
   initialized_ = false;
   kv_seq_cap_ = 0;
-  scratch_m_ = 0;
+  any_mod4_weights_ = false;
 }
 
 void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOptions& options) {
@@ -779,9 +1279,10 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
     if (out_ts) *out_ts = &it->second;
     return mapped_.slicePtr(it->second, name);
   };
-  auto getOptPtr = [&](const std::string& name) -> const std::uint8_t* {
+  auto getOptPtr = [&](const std::string& name, const gpu::TensorSlice** out_ts = nullptr) -> const std::uint8_t* {
     auto it = manifest_.tensors.find(name);
     if (it == manifest_.tensors.end()) return nullptr;
+    if (out_ts) *out_ts = &it->second;
     return mapped_.slicePtr(it->second, name);
   };
 
@@ -811,6 +1312,61 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
     }
   }
 
+  const std::size_t H = static_cast<std::size_t>(cfg_.hiddenSize);
+  const std::size_t q_dim = static_cast<std::size_t>(cfg_.numAttentionHeads) * static_cast<std::size_t>(cfg_.headDim);
+  const std::size_t kv_dim = static_cast<std::size_t>(cfg_.numKeyValueHeads) * static_cast<std::size_t>(cfg_.headDim);
+  const std::size_t qkv_dim = q_dim + 2 * kv_dim;
+
+  auto detectBits = [](const gpu::TensorSlice* ts, const std::string& name, std::size_t rows, std::size_t cols) -> QuantKind {
+    if (ts) {
+      if (ts->bits == 2) return QuantKind::Q2;
+      if (ts->bits == 3) return QuantKind::Q3;
+      if (ts->bits == 4) return QuantKind::Q4;
+      if (!ts->qformat.empty()) {
+        if (ts->qformat.rfind("q2", 0) == 0 || ts->qformat.rfind("Q2", 0) == 0) return QuantKind::Q2;
+        if (ts->qformat.rfind("q3", 0) == 0 || ts->qformat.rfind("Q3", 0) == 0) return QuantKind::Q3;
+        if (ts->qformat.rfind("q4", 0) == 0 || ts->qformat.rfind("Q4", 0) == 0) return QuantKind::Q4;
+      }
+      if (rows > 0 && cols >= 64) {
+        const std::size_t nb = cols / 64;
+        if (ts->length == rows * nb * 16) return QuantKind::Q2;
+        if (ts->length == rows * nb * 24) return QuantKind::Q3;
+        if (ts->length == rows * nb * 32) return QuantKind::Q4;
+      }
+    }
+    if (name.size() >= 3 && name.compare(name.size() - 3, 3, "_q2") == 0) return QuantKind::Q2;
+    if (name.size() >= 3 && name.compare(name.size() - 3, 3, "_q3") == 0) return QuantKind::Q3;
+    return QuantKind::Q4;
+  };
+
+  auto loadMatrix = [&](const std::string& prefix, const std::string& op, std::size_t rows, std::size_t cols,
+                        const gpu::TensorSlice** out_qts = nullptr) -> MatrixWeight {
+    MatrixWeight w;
+    const gpu::TensorSlice* qts = nullptr;
+    std::string qname = prefix + op + "_q4";
+    w.raw_q = getOptPtr(qname, &qts);
+    if (!w.raw_q) {
+      qname = prefix + op + "_q3";
+      w.raw_q = getOptPtr(qname, &qts);
+    }
+    if (!w.raw_q) {
+      qname = prefix + op + "_q2";
+      w.raw_q = getOptPtr(qname, &qts);
+    }
+    if (!w.raw_q) {
+      throw std::runtime_error("Missing quantized weight tensor in manifest: " + prefix + op);
+    }
+    if (out_qts) *out_qts = qts;
+    const gpu::TensorSlice* sts = nullptr;
+    w.raw_s = getSlicePtr(prefix + op + "_scales", &sts);
+    w.raw_fp16_s = (sts && sts->dtype == "float16");
+    w.rows = rows;
+    w.cols = cols;
+    w.kind = detectBits(qts, qname, rows, cols);
+    if (w.kind != QuantKind::Q4) any_mod4_weights_ = true;
+    return w;
+  };
+
   const std::size_t L = static_cast<std::size_t>(cfg_.numHiddenLayers);
   layers_.resize(L);
   max_inter_ = cfg_.intermediateSize;
@@ -821,20 +1377,20 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
     ly.ln2 = reinterpret_cast<const float*>(getSlicePtr(p + "ln2"));
     ly.qn = reinterpret_cast<const float*>(getSlicePtr(p + "qn"));
     ly.kn = reinterpret_cast<const float*>(getSlicePtr(p + "kn"));
-    ly.qkv_q4 = getSlicePtr(p + "qkv_q4");
-    ly.qkv_s = reinterpret_cast<const float*>(getSlicePtr(p + "qkv_scales"));
+    ly.qkv = loadMatrix(p, "qkv", qkv_dim, H);
     ly.qkv_bias = reinterpret_cast<const float*>(getOptPtr(p + "qkv_bias"));
-    ly.o_q4 = getSlicePtr(p + "o_q4");
-    ly.o_s = reinterpret_cast<const float*>(getSlicePtr(p + "o_scales"));
-    const gpu::TensorSlice* gu_ts = nullptr;
-    ly.gu_q4 = getSlicePtr(p + "gu_q4", &gu_ts);
-    ly.gu_s = reinterpret_cast<const float*>(getSlicePtr(p + "gu_scales"));
-    ly.d_q4 = getSlicePtr(p + "d_q4");
-    ly.d_s = reinterpret_cast<const float*>(getSlicePtr(p + "d_scales"));
+    ly.o = loadMatrix(p, "o", H, q_dim);
 
+    const gpu::TensorSlice* gu_ts = nullptr;
+    ly.gu = loadMatrix(p, "gu", 0, H, &gu_ts);
     ly.inter = (gu_ts && !gu_ts->dims.empty())
         ? static_cast<int>(gu_ts->dims[0] / 2)
         : cfg_.intermediateSize;
+    ly.gu.rows = 2 * static_cast<std::size_t>(ly.inter);
+    ly.gu.kind = detectBits(gu_ts, p + "gu", ly.gu.rows, H);
+    if (ly.gu.kind != QuantKind::Q4) any_mod4_weights_ = true;
+
+    ly.d = loadMatrix(p, "d", H, static_cast<std::size_t>(ly.inter));
     max_inter_ = std::max(max_inter_, ly.inter);
 
     const bool layer_has_moe = moe_archive_ &&
@@ -861,26 +1417,130 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
   const int env_min_k = readEnvInt("MTRAN_LLM_MOE_MIN_TOPK", -1);
   moe_min_topk_ = (options.moeMinTopK != 2) ? options.moeMinTopK : (env_min_k > 0 ? env_min_k : options.moeMinTopK);
   spec_judge_margin_ = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_JUDGE_MARGIN", 0.0f));
+  default_exit_layer_ = options.exitLayer > 0 ? options.exitLayer : std::max(0, readEnvInt("MTRAN_LLM_EXIT_LAYER", 0));
+
+  const std::string kvq_env = readEnvStr("MTRAN_LLM_KV_QUANT");
+  const std::string kvq_eff = !kvq_env.empty() ? kvq_env : options.kvQuant;
+  use_int8_kv_ = (kvq_eff == "i8" || kvq_eff == "int8" || kvq_eff == "INT8");
+
+  ccd_shard_mode_ = readEnvInt("MTRAN_LLM_CCD_SHARD", -1);
+  b1_single_ccd_ = readEnvInt("MTRAN_LLM_B1_SINGLE_CCD", -1);
 
   active_provider_ = "cpu";
-  use_n8k8_ = ops::hasAvxVnni() && (cfg_.hiddenSize % 64 == 0);
+  const bool dim_ok = (cfg_.hiddenSize % 64 == 0);
+  use_packed_n16_ = hasFastN16Backend() && dim_ok;
+  use_packed_n8_ = !use_packed_n16_ && hasFastInt8Backend() && dim_ok;
+  profile_enabled_ = (readEnvInt("MTRAN_CPU_PROFILE", 0) > 0);
   pool_ = std::make_unique<SpinBarrierPool>(intra_op_threads_);
 
-  const std::size_t H = static_cast<std::size_t>(cfg_.hiddenSize);
-  const std::size_t q_dim = static_cast<std::size_t>(cfg_.numAttentionHeads) * static_cast<std::size_t>(cfg_.headDim);
-  const std::size_t kv_dim = static_cast<std::size_t>(cfg_.numKeyValueHeads) * static_cast<std::size_t>(cfg_.headDim);
-  const std::size_t qkv_dim = q_dim + 2 * kv_dim;
+#if defined(__linux__)
+  const auto& topo = hostTopology();
+  if (topo.ccd_phys_cpus.size() >= 2 && options.intraOpThreads <= 0) {
+    for (const auto& ccd_cpus : topo.ccd_phys_cpus) {
+      if (!ccd_cpus.empty()) {
+        ccd_pools_.push_back(std::make_unique<SpinBarrierPool>(ccd_cpus, static_cast<int>(ccd_cpus.size())));
+      }
+    }
+  }
+#endif
+
+  // Compute packed weight sizes for all layers and allocate ONE 2MB-hugepage arena.
+  struct LayerPlan {
+    std::size_t qkv_q_off = 0, qkv_s_off = 0, qkv_q_sz = 0, qkv_s_sz = 0;
+    std::size_t o_q_off = 0, o_s_off = 0, o_q_sz = 0, o_s_sz = 0;
+    std::size_t gu_q_off = 0, gu_s_off = 0, gu_q_sz = 0, gu_s_sz = 0;
+    std::size_t d_q_off = 0, d_s_off = 0, d_q_sz = 0, d_s_sz = 0;
+  };
+  std::vector<LayerPlan> plans(L);
+  std::size_t arena_bytes = 0;
+
+  auto planWeight = [&](MatrixWeight& w, std::size_t& q_off, std::size_t& s_off, std::size_t& q_sz, std::size_t& s_sz) {
+    if (!use_packed_n16_ && !use_packed_n8_) {
+      w.layout = PackLayout::Raw;
+      return;
+    }
+#ifndef MTRAN_LLM_HAS_Q3_OPS
+    if (w.kind == QuantKind::Q3) {
+      w.layout = PackLayout::Raw;
+      return;
+    }
+#endif
+    const std::size_t panel_rows = use_packed_n16_ ? 16 : 8;
+    w.layout = use_packed_n16_ ? PackLayout::N16 : PackLayout::N8;
+    const std::size_t panels = (w.rows + panel_rows - 1) / panel_rows;
+    const std::size_t nb = w.cols / 64;
+    const std::size_t bytes_per_blk = (w.kind == QuantKind::Q4) ? 32 : (w.kind == QuantKind::Q3 ? 24 : 16);
+    q_sz = panels * nb * panel_rows * bytes_per_blk;
+    s_sz = panels * nb * panel_rows * sizeof(std::uint16_t);
+    q_off = arena_bytes;
+    arena_bytes += alignUp64(q_sz);
+    s_off = arena_bytes;
+    arena_bytes += alignUp64(s_sz);
+  };
+
+  for (std::size_t i = 0; i < L; ++i) {
+    auto& ly = layers_[i];
+    auto& pl = plans[i];
+    planWeight(ly.qkv, pl.qkv_q_off, pl.qkv_s_off, pl.qkv_q_sz, pl.qkv_s_sz);
+    planWeight(ly.o, pl.o_q_off, pl.o_s_off, pl.o_q_sz, pl.o_s_sz);
+    planWeight(ly.gu, pl.gu_q_off, pl.gu_s_off, pl.gu_q_sz, pl.gu_s_sz);
+    planWeight(ly.d, pl.d_q_off, pl.d_s_off, pl.d_q_sz, pl.d_s_sz);
+  }
+
+  if (arena_bytes > 0) {
+    packed_weights_arena_.allocate(arena_bytes, true);
+  }
+
+  auto packIntoArena = [&](MatrixWeight& w, std::size_t q_off, std::size_t s_off, std::size_t q_sz, std::size_t s_sz) {
+    if (w.layout == PackLayout::Raw) return;
+    std::vector<std::uint8_t> tmp_q;
+    std::vector<std::uint16_t> tmp_s;
+    if (w.layout == PackLayout::N16) {
+#ifdef MTRAN_LLM_HAS_N16_OPS
+      if (w.kind == QuantKind::Q4) {
+        ops::packQ4Block64ToN16K8Eo(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      } else if (w.kind == QuantKind::Q2) {
+        ops::packQ2Block64ToN16K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      }
+#ifdef MTRAN_LLM_HAS_Q3_OPS
+      else if (w.kind == QuantKind::Q3) {
+        ops::packQ3Block64ToN16K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      }
+#endif
+#endif
+    } else if (w.layout == PackLayout::N8) {
+      if (w.kind == QuantKind::Q4) {
+        ops::packQ4Block64ToN8K8Eo(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      } else if (w.kind == QuantKind::Q2) {
+        ops::packQ2Block64ToN8K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      }
+#ifdef MTRAN_LLM_HAS_Q3_OPS
+      else if (w.kind == QuantKind::Q3) {
+        ops::packQ3Block64ToN8K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      }
+#endif
+    }
+    if (!tmp_q.empty() && tmp_q.size() == q_sz && tmp_s.size() * sizeof(std::uint16_t) == s_sz) {
+      std::uint8_t* dst_q = packed_weights_arena_.data() + q_off;
+      std::uint16_t* dst_s = reinterpret_cast<std::uint16_t*>(packed_weights_arena_.data() + s_off);
+      std::memcpy(dst_q, tmp_q.data(), q_sz);
+      std::memcpy(dst_s, tmp_s.data(), s_sz);
+      w.packed_q = dst_q;
+      w.packed_s16 = dst_s;
+    } else {
+      w.layout = PackLayout::Raw;
+    }
+  };
 
   {
     SpinBarrierPool::MainPinGuard pin(pool_.get());
     pool_->parallelFor(L, [&](std::size_t i) {
       auto& ly = layers_[i];
-      if (use_n8k8_) {
-        ops::packQ4Block64ToN8K8Eo(ly.qkv_q4, ly.qkv_s, false, qkv_dim, H, ly.qkv_n8k8, ly.qkv_s16);
-        ops::packQ4Block64ToN8K8Eo(ly.o_q4, ly.o_s, false, H, q_dim, ly.o_n8k8, ly.o_s16);
-        ops::packQ4Block64ToN8K8Eo(ly.gu_q4, ly.gu_s, false, 2 * static_cast<std::size_t>(ly.inter), H, ly.gu_n8k8, ly.gu_s16);
-        ops::packQ4Block64ToN8K8Eo(ly.d_q4, ly.d_s, false, H, static_cast<std::size_t>(ly.inter), ly.d_n8k8, ly.d_s16);
-      }
+      const auto& pl = plans[i];
+      packIntoArena(ly.qkv, pl.qkv_q_off, pl.qkv_s_off, pl.qkv_q_sz, pl.qkv_s_sz);
+      packIntoArena(ly.o, pl.o_q_off, pl.o_s_off, pl.o_q_sz, pl.o_s_sz);
+      packIntoArena(ly.gu, pl.gu_q_off, pl.gu_s_off, pl.gu_q_sz, pl.gu_s_sz);
+      packIntoArena(ly.d, pl.d_q_off, pl.d_s_off, pl.d_q_sz, pl.d_s_sz);
       if (ly.is_moe && moe_archive_) {
         ops::quantizeRouterQ8N8K8(
             ly.router_w, moe_archive_->header().numExperts, H,
@@ -889,7 +1549,9 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
     });
   }
 
-  ensureTokenScratch(8);
+  const std::size_t num_scratches = std::max<std::size_t>(1, ccd_pools_.size());
+  scratches_.resize(num_scratches);
+  ensureTokenScratch(scratches_[0], 8);
   initialized_ = true;
 }
 
@@ -899,68 +1561,121 @@ void DirectCpuLlmEngine::ensureKvSlotsAndSeq(std::size_t num_slots, std::size_t 
   const std::size_t kv_heads = static_cast<std::size_t>(cfg_.numKeyValueHeads);
   const std::size_t hd = static_cast<std::size_t>(cfg_.headDim);
 
+  auto allocSlotKv = [&](SlotKvCache& skv, std::size_t seq_cap) {
+    const std::size_t per_layer_kv = kv_heads * seq_cap * hd;
+    const std::size_t per_layer_sc = kv_heads * seq_cap;
+    const std::size_t elem_sz = use_int8_kv_ ? sizeof(std::int8_t) : sizeof(std::uint16_t);
+    const std::size_t layer_kv_bytes = alignUp64(per_layer_kv * elem_sz);
+    const std::size_t layer_sc_bytes = use_int8_kv_ ? alignUp64(per_layer_sc * sizeof(std::uint16_t)) : 0;
+    const std::size_t total_bytes = L * (2 * layer_kv_bytes + 2 * layer_sc_bytes);
+    skv.arena.allocate(total_bytes, true);
+    skv.k_f16.assign(L, nullptr);
+    skv.v_f16.assign(L, nullptr);
+    skv.k_i8.assign(L, nullptr);
+    skv.v_i8.assign(L, nullptr);
+    skv.k_s16.assign(L, nullptr);
+    skv.v_s16.assign(L, nullptr);
+    std::uint8_t* ptr = skv.arena.data();
+    for (std::size_t l = 0; l < L; ++l) {
+      if (use_int8_kv_) {
+        skv.k_i8[l] = reinterpret_cast<std::int8_t*>(ptr);
+        ptr += layer_kv_bytes;
+        skv.v_i8[l] = reinterpret_cast<std::int8_t*>(ptr);
+        ptr += layer_kv_bytes;
+        skv.k_s16[l] = reinterpret_cast<std::uint16_t*>(ptr);
+        ptr += layer_sc_bytes;
+        skv.v_s16[l] = reinterpret_cast<std::uint16_t*>(ptr);
+        ptr += layer_sc_bytes;
+      } else {
+        skv.k_f16[l] = reinterpret_cast<std::uint16_t*>(ptr);
+        ptr += layer_kv_bytes;
+        skv.v_f16[l] = reinterpret_cast<std::uint16_t*>(ptr);
+        ptr += layer_kv_bytes;
+      }
+    }
+  };
+
   if (target_seq > kv_seq_cap_) {
     const std::size_t old_cap = kv_seq_cap_;
-    const std::size_t new_elems = kv_heads * target_seq * hd;
-    for (std::size_t s = 0; s < k_caches_.size(); ++s) {
-      for (std::size_t l = 0; l < L; ++l) {
-        std::vector<std::uint16_t> nk(new_elems, 0);
-        std::vector<std::uint16_t> nv(new_elems, 0);
-        if (old_cap > 0) {
+    for (std::size_t s = 0; s < slot_kvs_.size(); ++s) {
+      SlotKvCache new_skv;
+      allocSlotKv(new_skv, target_seq);
+      if (old_cap > 0) {
+        for (std::size_t l = 0; l < L; ++l) {
           for (std::size_t h = 0; h < kv_heads; ++h) {
-            std::memcpy(nk.data() + h * target_seq * hd,
-                        k_caches_[s][l].data() + h * old_cap * hd,
-                        old_cap * hd * sizeof(std::uint16_t));
-            std::memcpy(nv.data() + h * target_seq * hd,
-                        v_caches_[s][l].data() + h * old_cap * hd,
-                        old_cap * hd * sizeof(std::uint16_t));
+            if (use_int8_kv_) {
+              std::memcpy(new_skv.k_i8[l] + h * target_seq * hd,
+                          slot_kvs_[s].k_i8[l] + h * old_cap * hd,
+                          old_cap * hd * sizeof(std::int8_t));
+              std::memcpy(new_skv.v_i8[l] + h * target_seq * hd,
+                          slot_kvs_[s].v_i8[l] + h * old_cap * hd,
+                          old_cap * hd * sizeof(std::int8_t));
+              std::memcpy(new_skv.k_s16[l] + h * target_seq,
+                          slot_kvs_[s].k_s16[l] + h * old_cap,
+                          old_cap * sizeof(std::uint16_t));
+              std::memcpy(new_skv.v_s16[l] + h * target_seq,
+                          slot_kvs_[s].v_s16[l] + h * old_cap,
+                          old_cap * sizeof(std::uint16_t));
+            } else {
+              std::memcpy(new_skv.k_f16[l] + h * target_seq * hd,
+                          slot_kvs_[s].k_f16[l] + h * old_cap * hd,
+                          old_cap * hd * sizeof(std::uint16_t));
+              std::memcpy(new_skv.v_f16[l] + h * target_seq * hd,
+                          slot_kvs_[s].v_f16[l] + h * old_cap * hd,
+                          old_cap * hd * sizeof(std::uint16_t));
+            }
           }
         }
-        k_caches_[s][l] = std::move(nk);
-        v_caches_[s][l] = std::move(nv);
       }
+      slot_kvs_[s] = std::move(new_skv);
     }
     kv_seq_cap_ = target_seq;
   }
 
-  if (num_slots > k_caches_.size()) {
-    const std::size_t old_slots = k_caches_.size();
-    const std::size_t elems = kv_heads * kv_seq_cap_ * hd;
-    k_caches_.resize(num_slots);
-    v_caches_.resize(num_slots);
+  if (num_slots > slot_kvs_.size()) {
+    const std::size_t old_slots = slot_kvs_.size();
+    slot_kvs_.resize(num_slots);
     slot_prefixes_.resize(num_slots);
     slot_prefix_lens_.resize(num_slots, 0);
     for (std::size_t s = old_slots; s < num_slots; ++s) {
-      k_caches_[s].resize(L);
-      v_caches_[s].resize(L);
-      for (std::size_t l = 0; l < L; ++l) {
-        k_caches_[s][l].assign(elems, 0);
-        v_caches_[s][l].assign(elems, 0);
-      }
+      allocSlotKv(slot_kvs_[s], kv_seq_cap_);
     }
   }
 }
 
-void DirectCpuLlmEngine::ensureTokenScratch(std::size_t M) {
-  if (M <= scratch_m_) return;
+void DirectCpuLlmEngine::ensureTokenScratch(EngineScratch& sc, std::size_t M) {
+  if (M <= sc.scratch_m) return;
   const std::size_t cap = std::max<std::size_t>(M, 8);
   const std::size_t H = static_cast<std::size_t>(cfg_.hiddenSize);
   const std::size_t q_dim = static_cast<std::size_t>(cfg_.numAttentionHeads) * static_cast<std::size_t>(cfg_.headDim);
   const std::size_t kv_dim = static_cast<std::size_t>(cfg_.numKeyValueHeads) * static_cast<std::size_t>(cfg_.headDim);
-  const std::size_t qkv_dim = q_dim + 2 * kv_dim;
+  const std::size_t qkv_dim = std::max(q_dim + 2 * kv_dim, H);
   const std::size_t max_k = std::max({H, q_dim, static_cast<std::size_t>(max_inter_)});
   const std::size_t max_nb = max_k / 64;
 
-  hidden_.resize(cap * H);
-  normed_.resize(cap * H);
-  qkv_.resize(cap * qkv_dim);
-  q_.resize(cap * q_dim);
-  attn_.resize(cap * q_dim);
-  branch_.resize(cap * H);
-  gu_.resize(cap * 2 * static_cast<std::size_t>(max_inter_));
-  xq_eo_.resize(cap * max_k);
-  xs_eo_.resize(cap * max_nb);
-  xsum8_.resize(cap * max_nb);
+  const std::size_t sz_h = alignUp64(cap * H * sizeof(float));
+  const std::size_t sz_qkv = alignUp64(cap * qkv_dim * sizeof(float));
+  const std::size_t sz_q = alignUp64(cap * q_dim * sizeof(float));
+  const std::size_t sz_gu = alignUp64(cap * 2 * static_cast<std::size_t>(max_inter_) * sizeof(float));
+  const std::size_t total_f32 = 3 * sz_h + sz_qkv + 2 * sz_q + sz_gu;
+  sc.main_arena.allocate(total_f32, true);
+  std::uint8_t* p = sc.main_arena.data();
+  sc.hidden = reinterpret_cast<float*>(p); p += sz_h;
+  sc.normed = reinterpret_cast<float*>(p); p += sz_h;
+  sc.branch = reinterpret_cast<float*>(p); p += sz_h;
+  sc.qkv = reinterpret_cast<float*>(p); p += sz_qkv;
+  sc.q = reinterpret_cast<float*>(p); p += sz_q;
+  sc.attn = reinterpret_cast<float*>(p); p += sz_q;
+  sc.gu = reinterpret_cast<float*>(p);
+
+  sc.xq_eo.resize(cap * max_k);
+  sc.xs_eo.resize(cap * max_nb);
+  sc.xsum8.resize(cap * max_nb);
+  if (any_mod4_weights_) {
+    sc.xq_m4.resize(cap * max_k);
+    sc.xs_m4.resize(cap * max_nb);
+    sc.xsum2.resize(cap * max_nb);
+  }
 
   if (moe_archive_) {
     const auto& hdr = moe_archive_->header();
@@ -968,26 +1683,26 @@ void DirectCpuLlmEngine::ensureTokenScratch(std::size_t M) {
     const std::size_t top_k = static_cast<std::size_t>(cfg_.numExpertsPerTok > 0 ? cfg_.numExpertsPerTok : static_cast<int>(hdr.topK));
     const std::size_t moe_i = hdr.moeInterSize;
     const std::size_t moe_max_k = std::max(H, moe_i);
-    moe_xq_.resize(cap * moe_max_k);
-    moe_xs_.resize(cap * (moe_max_k / 64));
-    moe_xsum_.resize(cap * (moe_max_k / 64));
+    sc.moe_xq.resize(cap * moe_max_k);
+    sc.moe_xs.resize(cap * (moe_max_k / 64));
+    sc.moe_xsum.resize(cap * (moe_max_k / 64));
 
-    router_logits_.resize(cap * E);
-    tok_route_exp_.resize(cap * top_k);
-    tok_route_w_.resize(cap * top_k);
-    tok_route_k_.resize(cap);
-    expert_counts_.resize(E);
-    expert_offsets_.resize(E + 1);
-    moe_entries_.resize(cap * top_k);
-    active_experts_.resize(E);
-    expert_partial_offsets_.resize(E + 1);
-    moe_partials_.resize(cap * top_k * H);
-    tok_partial_refs_.resize(cap * top_k);
-    tok_partial_offsets_.resize(cap + 1);
+    sc.router_logits.resize(cap * E);
+    sc.tok_route_exp.resize(cap * top_k);
+    sc.tok_route_w.resize(cap * top_k);
+    sc.tok_route_k.resize(cap);
+    sc.expert_counts.resize(E);
+    sc.expert_offsets.resize(E + 1);
+    sc.moe_entries.resize(cap * top_k);
+    sc.active_experts.resize(E);
+    sc.expert_partial_offsets.resize(E + 1);
+    sc.moe_partials.resize(cap * top_k * H);
+    sc.tok_partial_refs.resize(cap * top_k);
+    sc.tok_partial_offsets.resize(cap + 1);
 
     const std::size_t nt = static_cast<std::size_t>(std::max(1, intra_op_threads_));
-    moe_thread_scratch_.resize(nt);
-    for (auto& ts : moe_thread_scratch_) {
+    sc.moe_thread_scratch.resize(nt);
+    for (auto& ts : sc.moe_thread_scratch) {
       ts.ex_q.resize(cap * H);
       ts.ex_s.resize(cap * (H / 64));
       ts.ex_sum.resize(cap * (H / 64));
@@ -997,17 +1712,18 @@ void DirectCpuLlmEngine::ensureTokenScratch(std::size_t M) {
       ts.ea_s.resize(cap * (moe_i / 64));
       ts.ea_sum.resize(cap * (moe_i / 64));
     }
-    moe_split_gu_.resize(E * 2 * 2 * moe_i);
-    moe_split_aq_.resize(E * 2 * moe_i);
-    moe_split_as_.resize(E * 2 * (moe_i / 64));
-    moe_split_asum_.resize(E * 2 * (moe_i / 64));
+    sc.moe_split_gu.resize(E * 2 * 2 * moe_i);
+    sc.moe_split_aq.resize(E * 2 * moe_i);
+    sc.moe_split_as.resize(E * 2 * (moe_i / 64));
+    sc.moe_split_asum.resize(E * 2 * (moe_i / 64));
   }
-  scratch_m_ = cap;
+  sc.scratch_m = cap;
 }
 
 std::shared_ptr<const DirectCpuLlmEngine::PrefixEntry> DirectCpuLlmEngine::lookupPrefix(
     const std::vector<std::int32_t>& prefixIds,
     std::uint64_t hash) {
+  std::lock_guard<std::mutex> lk(prefix_mu_);
   for (auto it = prefix_lru_.begin(); it != prefix_lru_.end(); ++it) {
     if ((*it)->hash == hash && (*it)->prefixIds == prefixIds) {
       prefix_lru_.splice(prefix_lru_.begin(), prefix_lru_, it);
@@ -1019,6 +1735,7 @@ std::shared_ptr<const DirectCpuLlmEngine::PrefixEntry> DirectCpuLlmEngine::looku
 
 void DirectCpuLlmEngine::insertPrefix(std::shared_ptr<const PrefixEntry> entry) {
   if (prefix_cache_capacity_ == 0 || !entry) return;
+  std::lock_guard<std::mutex> lk(prefix_mu_);
   for (auto it = prefix_lru_.begin(); it != prefix_lru_.end(); ++it) {
     if ((*it)->hash == entry->hash && (*it)->prefixIds == entry->prefixIds) {
       *it = std::move(entry);
@@ -1039,58 +1756,147 @@ std::shared_ptr<const DirectCpuLlmEngine::PrefixEntry> DirectCpuLlmEngine::captu
   auto e = std::make_shared<PrefixEntry>();
   e->hash = hash;
   e->prefixIds = prefixIds;
+  e->is_int8 = use_int8_kv_;
   const std::size_t L = static_cast<std::size_t>(cfg_.numHiddenLayers);
   const std::size_t kv_heads = static_cast<std::size_t>(cfg_.numKeyValueHeads);
   const std::size_t hd = static_cast<std::size_t>(cfg_.headDim);
   const std::size_t plen = prefixIds.size();
-  e->keys.resize(L);
-  e->values.resize(L);
-  for (std::size_t l = 0; l < L; ++l) {
-    e->keys[l].resize(kv_heads * plen * hd);
-    e->values[l].resize(kv_heads * plen * hd);
-    for (std::size_t h = 0; h < kv_heads; ++h) {
-      std::memcpy(
-          e->keys[l].data() + h * plen * hd,
-          k_caches_[slot][l].data() + h * kv_seq_cap_ * hd,
-          plen * hd * sizeof(std::uint16_t));
-      std::memcpy(
-          e->values[l].data() + h * plen * hd,
-          v_caches_[slot][l].data() + h * kv_seq_cap_ * hd,
-          plen * hd * sizeof(std::uint16_t));
+  const auto& skv = slot_kvs_[slot];
+  if (use_int8_kv_) {
+    e->keys_i8.resize(L);
+    e->values_i8.resize(L);
+    e->key_scales.resize(L);
+    e->value_scales.resize(L);
+    for (std::size_t l = 0; l < L; ++l) {
+      e->keys_i8[l].resize(kv_heads * plen * hd);
+      e->values_i8[l].resize(kv_heads * plen * hd);
+      e->key_scales[l].resize(kv_heads * plen);
+      e->value_scales[l].resize(kv_heads * plen);
+      for (std::size_t h = 0; h < kv_heads; ++h) {
+        std::memcpy(e->keys_i8[l].data() + h * plen * hd,
+                    skv.k_i8[l] + h * kv_seq_cap_ * hd,
+                    plen * hd * sizeof(std::int8_t));
+        std::memcpy(e->values_i8[l].data() + h * plen * hd,
+                    skv.v_i8[l] + h * kv_seq_cap_ * hd,
+                    plen * hd * sizeof(std::int8_t));
+        std::memcpy(e->key_scales[l].data() + h * plen,
+                    skv.k_s16[l] + h * kv_seq_cap_,
+                    plen * sizeof(std::uint16_t));
+        std::memcpy(e->value_scales[l].data() + h * plen,
+                    skv.v_s16[l] + h * kv_seq_cap_,
+                    plen * sizeof(std::uint16_t));
+      }
+    }
+  } else {
+    e->keys_f16.resize(L);
+    e->values_f16.resize(L);
+    for (std::size_t l = 0; l < L; ++l) {
+      e->keys_f16[l].resize(kv_heads * plen * hd);
+      e->values_f16[l].resize(kv_heads * plen * hd);
+      for (std::size_t h = 0; h < kv_heads; ++h) {
+        std::memcpy(e->keys_f16[l].data() + h * plen * hd,
+                    skv.k_f16[l] + h * kv_seq_cap_ * hd,
+                    plen * hd * sizeof(std::uint16_t));
+        std::memcpy(e->values_f16[l].data() + h * plen * hd,
+                    skv.v_f16[l] + h * kv_seq_cap_ * hd,
+                    plen * hd * sizeof(std::uint16_t));
+      }
     }
   }
   return e;
 }
 
 std::shared_ptr<const DirectCpuLlmEngine::LmShortlistEntry> DirectCpuLlmEngine::getOrPackShortlist(
+    SpinBarrierPool* pool,
     const std::int32_t* shortlist_ids,
     std::size_t N_short,
     std::uint64_t hash) {
-  if (!use_n8k8_) return nullptr;
-  for (auto it = shortlist_lru_.begin(); it != shortlist_lru_.end(); ++it) {
-    const auto& cur = *it;
-    if (N_short == 0) {
-      if (cur->shortlistIds.empty()) {
+  if (!use_packed_n8_ && !use_packed_n16_) return nullptr;
+  {
+    std::lock_guard<std::mutex> lk(shortlist_mu_);
+    if (N_short == 0 && full_vocab_lm_) {
+      return full_vocab_lm_;
+    }
+    for (auto it = shortlist_lru_.begin(); it != shortlist_lru_.end(); ++it) {
+      const auto& cur = *it;
+      if (N_short > 0 && cur->hash == hash && cur->shortlistIds.size() == N_short &&
+          std::memcmp(cur->shortlistIds.data(), shortlist_ids, N_short * sizeof(std::int32_t)) == 0) {
         shortlist_lru_.splice(shortlist_lru_.begin(), shortlist_lru_, it);
         return cur;
       }
-    } else if (cur->hash == hash && cur->shortlistIds.size() == N_short &&
-               std::memcmp(cur->shortlistIds.data(), shortlist_ids, N_short * sizeof(std::int32_t)) == 0) {
-      shortlist_lru_.splice(shortlist_lru_.begin(), shortlist_lru_, it);
-      return cur;
     }
   }
+
   auto e = std::make_shared<LmShortlistEntry>();
   e->hash = hash;
+  e->is_n16 = use_packed_n16_;
   if (N_short > 0) {
     e->shortlistIds.assign(shortlist_ids, shortlist_ids + N_short);
   }
   const std::size_t H = static_cast<std::size_t>(cfg_.hiddenSize);
   const std::size_t V = static_cast<std::size_t>(cfg_.vocabSize);
   const std::size_t count = N_short > 0 ? N_short : V;
-  ops::packQ4ShortlistToN8K8Eo(
-      lm_q4_, lm_s_, N_short > 0 ? shortlist_ids : nullptr, count, H, e->w_n8k8, e->w_scales_f16);
-  if (shortlist_lru_.size() >= 64) {
+  const std::size_t nb = H / 64;
+  const std::size_t panel_rows = e->is_n16 ? 16 : 8;
+  const std::size_t panels = (count + panel_rows - 1) / panel_rows;
+  const std::size_t row_qbytes = nb * 32;
+  const std::size_t blk_bytes = panel_rows * 32;
+
+  e->w_packed_buf.allocate(panels * nb * blk_bytes, count >= 8192);
+  e->w_scales_f16.assign(panels * nb * panel_rows, 0);
+
+  std::uint8_t* dst_q_base = e->w_packed_buf.data();
+  std::uint16_t* dst_s_base = e->w_scales_f16.data();
+
+  auto packRange = [&](std::size_t pn_begin, std::size_t pn_end) {
+    for (std::size_t pn = pn_begin; pn < pn_end; ++pn) {
+      for (std::size_t r_off = 0; r_off < panel_rows; ++r_off) {
+        const std::size_t idx = pn * panel_rows + r_off;
+        if (idx >= count) {
+          for (std::size_t b = 0; b < nb; ++b) {
+            std::uint8_t* dst_blk = dst_q_base + (pn * nb + b) * blk_bytes;
+            for (std::size_t g = 0; g < 8; ++g) {
+              std::memset(dst_blk + g * (panel_rows * 4) + r_off * 4, 0x88, 4);
+            }
+          }
+          continue;
+        }
+        const std::size_t v = N_short > 0 ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+        const std::uint8_t* src_q = lm_q4_ + v * row_qbytes;
+        const float* src_s = lm_s_ + v * nb;
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* sb_q = src_q + b * 32;
+          std::uint8_t* dst_blk = dst_q_base + (pn * nb + b) * blk_bytes;
+          for (std::size_t g = 0; g < 8; ++g) {
+            std::memcpy(dst_blk + g * (panel_rows * 4) + r_off * 4, sb_q + g * 4, 4);
+          }
+          dst_s_base[(pn * nb + b) * panel_rows + r_off] = gpu::fp32ToFp16(src_s[b]);
+        }
+      }
+    }
+  };
+
+  if (pool && panels >= 32) {
+    const int pw = pool->pcoreThreads();
+    pool->parallelFor(panels, [&](std::size_t pn) { packRange(pn, pn + 1); }, pw);
+  } else {
+    packRange(0, panels);
+  }
+
+  std::lock_guard<std::mutex> lk(shortlist_mu_);
+  if (N_short == 0) {
+    if (!full_vocab_lm_) full_vocab_lm_ = e;
+    return full_vocab_lm_;
+  }
+  for (auto it = shortlist_lru_.begin(); it != shortlist_lru_.end(); ++it) {
+    const auto& cur = *it;
+    if (cur->hash == hash && cur->shortlistIds.size() == N_short &&
+        std::memcmp(cur->shortlistIds.data(), shortlist_ids, N_short * sizeof(std::int32_t)) == 0) {
+      shortlist_lru_.splice(shortlist_lru_.begin(), shortlist_lru_, it);
+      return cur;
+    }
+  }
+  if (shortlist_lru_.size() >= 128) {
     shortlist_lru_.pop_back();
   }
   shortlist_lru_.push_front(e);
@@ -1098,6 +1904,8 @@ std::shared_ptr<const DirectCpuLlmEngine::LmShortlistEntry> DirectCpuLlmEngine::
 }
 
 void DirectCpuLlmEngine::forwardTokens(
+    SpinBarrierPool* pool,
+    EngineScratch& sc,
     const std::int32_t* token_ids,
     const std::int64_t* pos_ids,
     const std::size_t* slot_ids,
@@ -1115,12 +1923,20 @@ void DirectCpuLlmEngine::forwardTokens(
     float rep_penalty,
     float moe_topk_threshold,
     int moe_min_topk,
+    int exit_layer,
     std::int32_t* out_next_tokens,
     float* out_max_logits,
     float* out_target_logits,
     float* out_max_probs) {
   if (M == 0) return;
-  ensureTokenScratch(M);
+  using ProfClk = std::chrono::steady_clock;
+  const bool prof = profile_enabled_;
+  const auto p_fwd0 = prof ? ProfClk::now() : ProfClk::time_point{};
+  auto profAdd = [&](double& acc, ProfClk::time_point t0) {
+    if (prof) acc += std::chrono::duration<double, std::milli>(ProfClk::now() - t0).count();
+  };
+
+  ensureTokenScratch(sc, M);
 
   const std::size_t H = static_cast<std::size_t>(cfg_.hiddenSize);
   const std::size_t nb_h = H / 64;
@@ -1135,457 +1951,799 @@ void DirectCpuLlmEngine::forwardTokens(
   const std::size_t group_size = nqh / nkvh;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
   const float eps = cfg_.rmsNormEps;
-  const std::size_t L = layers_.size();
+  const std::size_t total_L = layers_.size();
+  const std::size_t eff_L = (exit_layer > 0)
+      ? std::min<std::size_t>(total_L, static_cast<std::size_t>(exit_layer))
+      : total_L;
   const bool has_moe = (moe_archive_ != nullptr);
-  const int pcore_w = pool_->pcoreThreads();
-  const int active_w = has_moe ? pcore_w : pool_->activeWorkersForTokens(M);
+  const int pcore_w = pool->pcoreThreads();
+  const int active_w = has_moe ? pcore_w : pool->activeWorkersForTokens(M);
   const bool use_hybrid_dyn = (!has_moe) && (active_w > pcore_w);
-  pool_->setSpinning(true, use_hybrid_dyn);
-  const auto par = pool_->invoker(active_w);
+  pool->setSpinning(true, use_hybrid_dyn);
 
-  local_wpos_.resize(M);
+  sc.local_wpos.resize(M);
   for (std::size_t t = 0; t < M; ++t) {
-    local_wpos_[t] = kv_write_pos[t] - slot_prefix_lens_[slot_ids[t]];
+    sc.local_wpos[t] = kv_write_pos[t] - slot_prefix_lens_[slot_ids[t]];
   }
 
   // Group multi-token same-slot attention once per forwardTokens call (prefill / spec-verify).
   bool use_slot_batch_attn = false;
   std::size_t num_slot_groups = 0;
   if (M >= 2) {
-    slot_group_map_.assign(k_caches_.size(), std::numeric_limits<std::size_t>::max());
+    sc.slot_group_map.assign(slot_kvs_.size(), std::numeric_limits<std::size_t>::max());
     for (std::size_t t = 0; t < M; ++t) {
       const std::size_t s = slot_ids[t];
-      if (slot_group_map_[s] == std::numeric_limits<std::size_t>::max()) {
-        slot_group_map_[s] = num_slot_groups++;
+      if (sc.slot_group_map[s] == std::numeric_limits<std::size_t>::max()) {
+        sc.slot_group_map[s] = num_slot_groups++;
       } else {
         use_slot_batch_attn = true;
       }
     }
     if (use_slot_batch_attn) {
-      if (slot_attn_groups_.size() < num_slot_groups) slot_attn_groups_.resize(num_slot_groups);
+      if (sc.slot_attn_groups.size() < num_slot_groups) sc.slot_attn_groups.resize(num_slot_groups);
       for (std::size_t g = 0; g < num_slot_groups; ++g) {
-        slot_attn_groups_[g].q_ptrs.clear();
-        slot_attn_groups_[g].attn_ptrs.clear();
-        slot_attn_groups_[g].valid_suf_lens.clear();
-        slot_attn_groups_[g].max_suf_len = 0;
+        sc.slot_attn_groups[g].q_ptrs.clear();
+        sc.slot_attn_groups[g].attn_ptrs.clear();
+        sc.slot_attn_groups[g].valid_suf_lens.clear();
+        sc.slot_attn_groups[g].max_suf_len = 0;
       }
       for (std::size_t t = 0; t < M; ++t) {
         const std::size_t s = slot_ids[t];
-        auto& g = slot_attn_groups_[slot_group_map_[s]];
+        auto& g = sc.slot_attn_groups[sc.slot_group_map[s]];
         g.slot = s;
-        g.q_ptrs.push_back(q_.data() + t * q_dim);
-        g.attn_ptrs.push_back(attn_.data() + t * q_dim);
-        const std::size_t vsuf = local_wpos_[t] + 1;
+        g.q_ptrs.push_back(sc.q + t * q_dim);
+        g.attn_ptrs.push_back(sc.attn + t * q_dim);
+        const std::size_t vsuf = sc.local_wpos[t] + 1;
         g.valid_suf_lens.push_back(vsuf);
         g.max_suf_len = std::max(g.max_suf_len, vsuf);
       }
     }
   }
 
-  // 1. Gather embedding Q4 + initial RMSNorm + Q8 quantize.
-  pool_->parallelFor(M, [&](std::size_t t) {
-    const std::int32_t tok = token_ids[t];
-    float* dst = hidden_.data() + t * H;
-    if (tok >= 0 && static_cast<std::size_t>(tok) < V) {
-      const std::uint8_t* eq = emb_q4_ + static_cast<std::size_t>(tok) * (H / 2);
-      const float* es = emb_s_ + static_cast<std::size_t>(tok) * nb_h;
-      for (std::size_t b = 0; b < nb_h; ++b) {
-        const float sc = es[b];
-        const std::uint8_t* qp = eq + b * 32;
-        float* db = dst + b * 64;
-        for (std::size_t j = 0; j < 32; ++j) {
-          const std::uint8_t p = qp[j];
-          db[2 * j] = static_cast<float>(static_cast<int>(p & 0x0Fu) - 8) * sc;
-          db[2 * j + 1] = static_cast<float>(static_cast<int>(p >> 4) - 8) * sc;
-        }
-      }
-    } else {
-      std::memset(dst, 0, H * sizeof(float));
+  if (use_int8_kv_) {
+    sc.k_ptrs_i8.resize(M);
+    sc.v_ptrs_i8.resize(M);
+    sc.k_scale_ptrs.resize(M);
+    sc.v_scale_ptrs.resize(M);
+  } else {
+    sc.k_ptrs_f16.resize(M);
+    sc.v_ptrs_f16.resize(M);
+  }
+
+  // Pre-size splitk scratch if M==1 long context might trigger split-K.
+  if (M == 1 && static_cast<std::size_t>(active_w) > nkvh) {
+    const std::size_t slot = slot_ids[0];
+    const std::size_t total_len = slot_prefix_lens_[slot] + sc.local_wpos[0] + 1;
+    if (total_len >= 256) {
+      const std::size_t num_splits = std::min<std::size_t>(4, (total_len + 63) / 64);
+      sc.splitk_o.resize(nkvh * num_splits * group_size * hd);
+      sc.splitk_m.resize(nkvh * num_splits * group_size);
+      sc.splitk_l.resize(nkvh * num_splits * group_size);
     }
-    float* nrm = normed_.data() + t * H;
-    ops::rmsNormRow(dst, layers_[0].ln1, H, eps, nrm);
-    ops::quantizeRowBlock64EvenOdd(
-        nrm, H, xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-  }, active_w);
+  }
 
-  k_ptrs_.resize(M);
-  v_ptrs_.resize(M);
-
-  // 2. Transformer layers.
-  for (std::size_t l = 0; l < L; ++l) {
-    const auto& ly = layers_[l];
-    const std::size_t inter = static_cast<std::size_t>(ly.inter);
-    const std::size_t nb_i = inter / 64;
-
-    // 2a. QKV Q4 MatMul.
-    if (use_n8k8_) {
-      const std::size_t qkv_align = (M >= 6 && qkv_dim >= 16) ? 16 : 8;
-      pool_->parallelRangeAdaptive(qkv_dim, qkv_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
+  auto matmulWeightRange = [&](const MatrixWeight& w, std::size_t M_rows,
+                               const std::int8_t* xq_eo, const float* xs_eo, const std::int32_t* xsum_eo,
+                               const std::int8_t* xq_m4, const float* xs_m4, const std::int32_t* xsum_m4,
+                               const float* bias, std::size_t rb, std::size_t re,
+                               float* out, std::size_t out_stride,
+                               float accum_weight = 1.0f, bool accum = false) noexcept {
+    if (w.kind == QuantKind::Q4) {
+      if (w.layout == PackLayout::N16) {
+#ifdef MTRAN_LLM_HAS_N16_OPS
+        ops::matmulQ4N16K8Range(
+            xq_eo, xs_eo, xsum_eo, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
+#endif
+      }
+      if (w.layout == PackLayout::N8) {
         ops::matmulQ4N8K8Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
-            ly.qkv_n8k8.data(), ly.qkv_s16.data(), ly.qkv_bias, rb, re, qkv_.data(), qkv_dim);
-      });
-    } else {
-      pool_->parallelRangeAdaptive(qkv_dim, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ4Block64Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
-            ly.qkv_q4, ly.qkv_s, false, ly.qkv_bias, rb, re, qkv_.data(), qkv_dim);
-      });
-    }
-
-    // 2b+2c. Fused HunyuanRoPEQKNorm + direct FP16 KV cache write.
-    for (std::size_t t = 0; t < M; ++t) {
-      const std::size_t s = slot_ids[t];
-      k_ptrs_[t] = k_caches_[s][l].data();
-      v_ptrs_[t] = v_caches_[s][l].data();
-    }
-    ops::ropeQkNormWriteKvF16(
-        qkv_.data(), pos_ids, cos_, sin_, max_pos_, ly.qn, ly.kn,
-        M, nqh, nkvh, hd, eps, q_.data(), k_ptrs_.data(), v_ptrs_.data(),
-        kv_seq_cap_, local_wpos_.data(), par, cfg_.qkNormBeforeRope);
-
-    // 2d. Causal GQA on shared prefix + FP16 suffix KV cache.
-    if (M == 1) {
-      const std::size_t slot = slot_ids[0];
-      const std::size_t plen = slot_prefix_lens_[slot];
-      const auto* pref = slot_prefixes_[slot].get();
-      const std::size_t suf_len = local_wpos_[0] + 1;
-      const std::size_t total_len = plen + suf_len;
-      if (total_len >= 256 && static_cast<std::size_t>(active_w) > nkvh) {
-        const std::size_t num_splits = std::min<std::size_t>(4, (total_len + 63) / 64);
-        const std::size_t chunk = (total_len + num_splits - 1) / num_splits;
-        splitk_o_.resize(nkvh * num_splits * group_size * hd);
-        splitk_m_.resize(nkvh * num_splits * group_size);
-        splitk_l_.resize(nkvh * num_splits * group_size);
-        pool_->parallelFor(nkvh * num_splits, [&](std::size_t task) {
-          const std::size_t kvh = task / num_splits;
-          const std::size_t sp = task % num_splits;
-          const std::size_t pb = sp * chunk;
-          const std::size_t pe = std::min(total_len, pb + chunk);
-          const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          ops::gqaAttentionSplitKF16Prefix(
-              q_.data(), pk, pv, plen, sk, sv, suf_len, pb, pe,
-              group_size, kvh * group_size, hd, attn_scale,
-              splitk_o_.data() + task * group_size * hd,
-              splitk_m_.data() + task * group_size,
-              splitk_l_.data() + task * group_size);
-        }, active_w);
-        pool_->parallelFor(nkvh, [&](std::size_t kvh) {
-          const std::size_t base = kvh * num_splits;
-          ops::gqaAttentionMergeSplitsF16(
-              splitk_o_.data() + base * group_size * hd,
-              splitk_m_.data() + base * group_size,
-              splitk_l_.data() + base * group_size,
-              num_splits, group_size, kvh * group_size, hd, attn_.data());
-        }, active_w);
-      } else if (nkvh >= static_cast<std::size_t>(active_w)) {
-        pool_->parallelFor(nkvh, [&](std::size_t kvh) {
-          const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          ops::gqaAttentionGroupF16Prefix(
-              q_.data(), pk, pv, plen, sk, sv, suf_len,
-              group_size, kvh * group_size, hd, attn_scale, attn_.data());
-        }, active_w);
-      } else {
-        pool_->parallelFor(nqh, [&](std::size_t qh) {
-          const std::size_t kvh = qh / group_size;
-          const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          ops::gqaAttentionGroupF16Prefix(
-              q_.data(), pk, pv, plen, sk, sv, suf_len,
-              1, qh, hd, attn_scale, attn_.data());
-        }, active_w);
+            xq_eo, xs_eo, xsum_eo, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
       }
-    } else if (use_slot_batch_attn) {
-      const std::size_t total_tasks = num_slot_groups * nkvh;
-      pool_->parallelForDynamic(total_tasks, 1, [&](int, std::size_t b, std::size_t e) {
-        for (std::size_t task = b; task < e; ++task) {
-          const std::size_t sg_idx = task / nkvh;
-          const std::size_t kvh = task % nkvh;
-          const auto& sg = slot_attn_groups_[sg_idx];
-          const std::size_t slot = sg.slot;
-          const std::size_t plen = slot_prefix_lens_[slot];
-          const auto* pref = slot_prefixes_[slot].get();
-          const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          ops::gqaAttentionBatchGroupF16Prefix(
-              sg.q_ptrs.data(), sg.valid_suf_lens.data(), sg.q_ptrs.size(),
-              pk, pv, plen, sk, sv, sg.max_suf_len,
-              group_size, kvh * group_size, hd, attn_scale, sg.attn_ptrs.data());
-        }
-      }, active_w);
-    } else if (M * nkvh >= static_cast<std::size_t>(active_w)) {
-      pool_->parallelForDynamic(M * nkvh, 1, [&](int, std::size_t b, std::size_t e) {
-        for (std::size_t idx = b; idx < e; ++idx) {
-          const std::size_t t = idx / nkvh;
-          const std::size_t kvh = idx % nkvh;
-          const std::size_t slot = slot_ids[t];
-          const std::size_t plen = slot_prefix_lens_[slot];
-          const auto* pref = slot_prefixes_[slot].get();
-          const std::size_t suf_len = local_wpos_[t] + 1;
-          const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
-          const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-          ops::gqaAttentionGroupF16Prefix(
-              q_.data() + t * q_dim, pk, pv, plen, sk, sv, suf_len,
-              group_size, kvh * group_size, hd, attn_scale, attn_.data() + t * q_dim);
-        }
-      }, active_w);
+      ops::matmulQ4Block64Range(
+          xq_eo, xs_eo, xsum_eo, M_rows, w.cols, w.raw_q, w.raw_s, w.raw_fp16_s, bias,
+          rb, re, out, out_stride, accum_weight, accum);
+    } else if (w.kind == QuantKind::Q2) {
+      if (w.layout == PackLayout::N16) {
+#ifdef MTRAN_LLM_HAS_N16_OPS
+        ops::matmulQ2N16K16Range(
+            xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
+#endif
+      }
+      if (w.layout == PackLayout::N8) {
+        ops::matmulQ2N8K16Range(
+            xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
+      }
+      ops::matmulQ2Block64Range(
+          xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.raw_q, w.raw_s, w.raw_fp16_s, bias,
+          rb, re, out, out_stride, accum_weight, accum);
     } else {
-      pool_->parallelFor(M * nqh, [&](std::size_t idx) {
-        const std::size_t t = idx / nqh;
-        const std::size_t qh = idx % nqh;
-        const std::size_t kvh = qh / group_size;
+#ifdef MTRAN_LLM_HAS_Q3_OPS
+      if (w.layout == PackLayout::N16) {
+#ifdef MTRAN_LLM_HAS_N16_OPS
+        ops::matmulQ3N16K16Range(
+            xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
+#endif
+      }
+      if (w.layout == PackLayout::N8) {
+        ops::matmulQ3N8K16Range(
+            xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
+      }
+      ops::matmulQ3Block64Range(
+          xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.raw_q, w.raw_s, w.raw_fp16_s, bias,
+          rb, re, out, out_stride, accum_weight, accum);
+#else
+      matmulQ3Block64RangeScalarFallback(
+          xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.raw_q, w.raw_s, w.raw_fp16_s, bias,
+          rb, re, out, out_stride, accum_weight, accum);
+#endif
+    }
+  };
+
+  auto quantizeNormedRow = [&](std::size_t row_idx, QuantKind kind) noexcept {
+    const float* nrm = sc.normed + row_idx * H;
+    if (kind == QuantKind::Q4) {
+      ops::quantizeRowBlock64EvenOdd(
+          nrm, H, sc.xq_eo.data() + row_idx * H, sc.xs_eo.data() + row_idx * nb_h, sc.xsum8.data() + row_idx * nb_h);
+    } else {
+      ops::quantizeRowBlock64Mod4(
+          nrm, H, sc.xq_m4.data() + row_idx * H, sc.xs_m4.data() + row_idx * nb_h, sc.xsum2.data() + row_idx * nb_h);
+    }
+  };
+
+  auto alignForWeight = [&](const MatrixWeight& w, std::size_t M_rows) noexcept -> std::size_t {
+    if (w.layout == PackLayout::N16) return (M_rows >= 6 && w.rows >= 16) ? 16 : 8;
+    if (w.layout == PackLayout::N8) return (M_rows >= 6 && w.rows >= 16) ? 16 : 8;
+    return 4;
+  };
+
+  // True when last-layer pruning runs GQA/O/FFN only for lm_token_indices.
+  const bool prune_last_layer = (eff_L > 0) && (num_lm > 0) && (num_lm < M);
+  const bool early_stop_no_lm = (eff_L > 0) && (num_lm == 0);
+
+  // Single-entry persistent worker team across embedding + all eff_L layers!
+  pool->runTeam(active_w, use_hybrid_dyn, [&](SpinBarrierPool::TeamCtx& team) {
+    const int tid = team.tid;
+    const int aw = team.aw;
+    ProfClk::time_point p_t0{};
+    auto markStart = [&]() { if (prof && tid == 0) p_t0 = ProfClk::now(); };
+    auto markEnd = [&](double& acc) { if (prof && tid == 0) profAdd(acc, p_t0); };
+
+    // 1. Gather embedding Q4 + initial RMSNorm + Q8 quantize.
+    markStart();
+    team.forRange(M, [&](std::size_t t) {
+      const std::int32_t tok = token_ids[t];
+      float* dst = sc.hidden + t * H;
+      if (tok >= 0 && static_cast<std::size_t>(tok) < V) {
+        const std::uint8_t* eq = emb_q4_ + static_cast<std::size_t>(tok) * (H / 2);
+        const float* es = emb_s_ + static_cast<std::size_t>(tok) * nb_h;
+        for (std::size_t b = 0; b < nb_h; ++b) {
+          const float scv = es[b];
+          const std::uint8_t* qp = eq + b * 32;
+          float* db = dst + b * 64;
+          for (std::size_t j = 0; j < 32; ++j) {
+            const std::uint8_t p = qp[j];
+            db[2 * j] = static_cast<float>(static_cast<int>(p & 0x0Fu) - 8) * scv;
+            db[2 * j + 1] = static_cast<float>(static_cast<int>(p >> 4) - 8) * scv;
+          }
+        }
+      } else {
+        std::memset(dst, 0, H * sizeof(float));
+      }
+      float* nrm = sc.normed + t * H;
+      ops::rmsNormRow(dst, layers_[0].ln1, H, eps, nrm);
+      quantizeNormedRow(t, layers_[0].qkv.kind);
+    });
+    team.barrier();
+    markEnd(prof_.emb_ms);
+
+    // 2. Persistent Transformer Layer Loop.
+    for (std::size_t l = 0; l < eff_L; ++l) {
+      const auto& ly = layers_[l];
+      const std::size_t inter = static_cast<std::size_t>(ly.inter);
+      const std::size_t nb_i = inter / 64;
+      const bool is_last = (l + 1 == eff_L);
+      const bool prune_last = is_last && prune_last_layer;
+      const std::size_t M_eff = prune_last ? num_lm : M;
+      float* resid_ptr = prune_last ? sc.qkv : sc.hidden;
+
+      // 2a. QKV MatMul.
+      markStart();
+      team.rangeAdaptive(qkv_dim, alignForWeight(ly.qkv, M), 32, [&](std::size_t rb, std::size_t re) {
+        matmulWeightRange(
+            ly.qkv, M,
+            sc.xq_eo.data(), sc.xs_eo.data(), sc.xsum8.data(),
+            sc.xq_m4.data(), sc.xs_m4.data(), sc.xsum2.data(),
+            ly.qkv_bias, rb, re, sc.qkv, qkv_dim);
+      });
+      team.barrier();
+      markEnd(prof_.qkv_ms);
+
+      // 2b+2c. RoPE + QKNorm + Write KV cache.
+      markStart();
+      if (M == 1) {
+        if (tid == 0) {
+          const std::size_t s = slot_ids[0];
+          if (use_int8_kv_) {
+            std::int8_t* kp = slot_kvs_[s].k_i8[l];
+            std::int8_t* vp = slot_kvs_[s].v_i8[l];
+            std::uint16_t* ksp = slot_kvs_[s].k_s16[l];
+            std::uint16_t* vsp = slot_kvs_[s].v_s16[l];
+#ifdef MTRAN_LLM_HAS_INT8_KV_OPS
+            ops::ropeQkNormWriteKvI8(
+                sc.qkv, pos_ids, cos_, sin_, max_pos_, ly.qn, ly.kn,
+                1, nqh, nkvh, hd, eps, sc.q, &kp, &ksp, &vp, &vsp,
+                kv_seq_cap_, sc.local_wpos.data(), {}, cfg_.qkNormBeforeRope);
+#else
+            ropeQkNormWriteKvI8Fallback(
+                sc.qkv, pos_ids, cos_, sin_, max_pos_, ly.qn, ly.kn,
+                1, nqh, nkvh, hd, eps, sc.q, &kp, &ksp, &vp, &vsp,
+                kv_seq_cap_, sc.local_wpos.data(), cfg_.qkNormBeforeRope);
+#endif
+          } else {
+            std::uint16_t* kp = slot_kvs_[s].k_f16[l];
+            std::uint16_t* vp = slot_kvs_[s].v_f16[l];
+            ops::ropeQkNormWriteKvF16(
+                sc.qkv, pos_ids, cos_, sin_, max_pos_, ly.qn, ly.kn,
+                1, nqh, nkvh, hd, eps, sc.q, &kp, &vp,
+                kv_seq_cap_, sc.local_wpos.data(), {}, cfg_.qkNormBeforeRope);
+          }
+        }
+      } else {
+        const std::size_t chunk = (M + static_cast<std::size_t>(aw) - 1) / static_cast<std::size_t>(aw);
+        const std::size_t tb = static_cast<std::size_t>(tid) * chunk;
+        const std::size_t te = std::min(M, tb + chunk);
+        if (tb < te) {
+          if (use_int8_kv_) {
+            for (std::size_t t = tb; t < te; ++t) {
+              const std::size_t s = slot_ids[t];
+              sc.k_ptrs_i8[t] = slot_kvs_[s].k_i8[l];
+              sc.v_ptrs_i8[t] = slot_kvs_[s].v_i8[l];
+              sc.k_scale_ptrs[t] = slot_kvs_[s].k_s16[l];
+              sc.v_scale_ptrs[t] = slot_kvs_[s].v_s16[l];
+            }
+#ifdef MTRAN_LLM_HAS_INT8_KV_OPS
+            ops::ropeQkNormWriteKvI8(
+                sc.qkv + tb * qkv_dim, pos_ids + tb, cos_, sin_, max_pos_, ly.qn, ly.kn,
+                te - tb, nqh, nkvh, hd, eps, sc.q + tb * q_dim,
+                sc.k_ptrs_i8.data() + tb, sc.k_scale_ptrs.data() + tb,
+                sc.v_ptrs_i8.data() + tb, sc.v_scale_ptrs.data() + tb,
+                kv_seq_cap_, sc.local_wpos.data() + tb, {}, cfg_.qkNormBeforeRope);
+#else
+            ropeQkNormWriteKvI8Fallback(
+                sc.qkv + tb * qkv_dim, pos_ids + tb, cos_, sin_, max_pos_, ly.qn, ly.kn,
+                te - tb, nqh, nkvh, hd, eps, sc.q + tb * q_dim,
+                sc.k_ptrs_i8.data() + tb, sc.k_scale_ptrs.data() + tb,
+                sc.v_ptrs_i8.data() + tb, sc.v_scale_ptrs.data() + tb,
+                kv_seq_cap_, sc.local_wpos.data() + tb, cfg_.qkNormBeforeRope);
+#endif
+          } else {
+            for (std::size_t t = tb; t < te; ++t) {
+              const std::size_t s = slot_ids[t];
+              sc.k_ptrs_f16[t] = slot_kvs_[s].k_f16[l];
+              sc.v_ptrs_f16[t] = slot_kvs_[s].v_f16[l];
+            }
+            ops::ropeQkNormWriteKvF16(
+                sc.qkv + tb * qkv_dim, pos_ids + tb, cos_, sin_, max_pos_, ly.qn, ly.kn,
+                te - tb, nqh, nkvh, hd, eps, sc.q + tb * q_dim,
+                sc.k_ptrs_f16.data() + tb, sc.v_ptrs_f16.data() + tb,
+                kv_seq_cap_, sc.local_wpos.data() + tb, {}, cfg_.qkNormBeforeRope);
+          }
+        }
+      }
+      team.barrier();
+      markEnd(prof_.rope_ms);
+
+      // On prefix prefill (num_lm == 0) at final layer, KV cache is populated; skip rest.
+      if (is_last && early_stop_no_lm) {
+        break;
+      }
+
+      // 2d. Causal GQA on shared prefix + suffix KV cache.
+      markStart();
+      auto runSingleTokenGqaGroup = [&](std::size_t t, std::size_t nqg, std::size_t qh0, std::size_t kvh) {
         const std::size_t slot = slot_ids[t];
         const std::size_t plen = slot_prefix_lens_[slot];
         const auto* pref = slot_prefixes_[slot].get();
-        const std::size_t suf_len = local_wpos_[t] + 1;
-        const std::uint16_t* pk = pref ? (pref->keys[l].data() + kvh * plen * hd) : nullptr;
-        const std::uint16_t* pv = pref ? (pref->values[l].data() + kvh * plen * hd) : nullptr;
-        const std::uint16_t* sk = k_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-        const std::uint16_t* sv = v_caches_[slot][l].data() + kvh * kv_seq_cap_ * hd;
-        ops::gqaAttentionGroupF16Prefix(
-            q_.data() + t * q_dim, pk, pv, plen, sk, sv, suf_len,
-            1, qh, hd, attn_scale, attn_.data() + t * q_dim);
-      }, active_w);
-    }
+        const std::size_t suf_len = sc.local_wpos[t] + 1;
+        if (use_int8_kv_) {
+          const std::int8_t* pk = pref ? (pref->keys_i8[l].data() + kvh * plen * hd) : nullptr;
+          const std::uint16_t* pks = pref ? (pref->key_scales[l].data() + kvh * plen) : nullptr;
+          const std::int8_t* pv = pref ? (pref->values_i8[l].data() + kvh * plen * hd) : nullptr;
+          const std::uint16_t* pvs = pref ? (pref->value_scales[l].data() + kvh * plen) : nullptr;
+          const std::int8_t* sk = slot_kvs_[slot].k_i8[l] + kvh * kv_seq_cap_ * hd;
+          const std::uint16_t* sks = slot_kvs_[slot].k_s16[l] + kvh * kv_seq_cap_;
+          const std::int8_t* sv = slot_kvs_[slot].v_i8[l] + kvh * kv_seq_cap_ * hd;
+          const std::uint16_t* svs = slot_kvs_[slot].v_s16[l] + kvh * kv_seq_cap_;
+#ifdef MTRAN_LLM_HAS_INT8_KV_OPS
+          ops::gqaAttentionGroupI8Prefix(
+              sc.q + t * q_dim, pk, pks, pv, pvs, plen, sk, sks, sv, svs, suf_len,
+              nqg, qh0, hd, attn_scale, sc.attn + t * q_dim);
+#else
+          gqaAttentionGroupI8PrefixFallback(
+              sc.q + t * q_dim, pk, pks, pv, pvs, plen, sk, sks, sv, svs, suf_len,
+              nqg, qh0, hd, attn_scale, sc.attn + t * q_dim);
+#endif
+        } else {
+          const std::uint16_t* pk = pref ? (pref->keys_f16[l].data() + kvh * plen * hd) : nullptr;
+          const std::uint16_t* pv = pref ? (pref->values_f16[l].data() + kvh * plen * hd) : nullptr;
+          const std::uint16_t* sk = slot_kvs_[slot].k_f16[l] + kvh * kv_seq_cap_ * hd;
+          const std::uint16_t* sv = slot_kvs_[slot].v_f16[l] + kvh * kv_seq_cap_ * hd;
+          ops::gqaAttentionGroupF16Prefix(
+              sc.q + t * q_dim, pk, pv, plen, sk, sv, suf_len,
+              nqg, qh0, hd, attn_scale, sc.attn + t * q_dim);
+        }
+      };
 
-    // 2e. Quantize attn_ & O_proj.
-    pool_->parallelFor(M, [&](std::size_t t) {
-      ops::quantizeRowBlock64EvenOdd(
-          attn_.data() + t * q_dim, q_dim,
-          xq_eo_.data() + t * q_dim, xs_eo_.data() + t * nb_q, xsum8_.data() + t * nb_q);
-    }, active_w);
-    if (use_n8k8_) {
-      const std::size_t o_align = (M >= 6 && H >= 16) ? 16 : 8;
-      pool_->parallelRangeAdaptive(H, o_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ4N8K8Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, q_dim,
-            ly.o_n8k8.data(), ly.o_s16.data(), nullptr, rb, re, branch_.data(), H);
-      });
-    } else {
-      pool_->parallelRangeAdaptive(H, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ4Block64Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, q_dim,
-            ly.o_q4, ly.o_s, false, nullptr, rb, re, branch_.data(), H);
-      });
-    }
-
-    // 2f. Fused SkipRMSNorm -> ln2 + QuantizeQ8.
-    pool_->parallelFor(M, [&](std::size_t t) {
-      ops::skipRmsNormQuantizeBlock64EvenOdd(
-          hidden_.data() + t * H, branch_.data() + t * H, ly.ln2, H, eps,
-          normed_.data() + t * H,
-          xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-    }, active_w);
-
-    // 2g. Dense / Shared Expert FFN (with fused SwiGLU+QuantizeQ8).
-    if (use_n8k8_) {
-      const std::size_t gu_align = (M >= 6 && 2 * inter >= 16) ? 16 : 8;
-      pool_->parallelRangeAdaptive(2 * inter, gu_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ4N8K8Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
-            ly.gu_n8k8.data(), ly.gu_s16.data(), nullptr, rb, re, gu_.data(), 2 * inter);
-      });
-    } else {
-      pool_->parallelRangeAdaptive(2 * inter, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ4Block64Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, H,
-            ly.gu_q4, ly.gu_s, false, nullptr, rb, re, gu_.data(), 2 * inter);
-      });
-    }
-    pool_->parallelFor(M, [&](std::size_t t) {
-      const float* g = gu_.data() + t * 2 * inter;
-      ops::swigluQuantizeBlock64EvenOdd(
-          g, g + inter, inter,
-          xq_eo_.data() + t * inter, xs_eo_.data() + t * nb_i, xsum8_.data() + t * nb_i);
-    }, active_w);
-    if (use_n8k8_) {
-      const std::size_t d_align = (M >= 6 && H >= 16) ? 16 : 8;
-      pool_->parallelRangeAdaptive(H, d_align, 32, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ4N8K8Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, inter,
-            ly.d_n8k8.data(), ly.d_s16.data(), nullptr, rb, re, branch_.data(), H);
-      });
-    } else {
-      pool_->parallelRangeAdaptive(H, 4, 32, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ4Block64Range(
-            xq_eo_.data(), xs_eo_.data(), xsum8_.data(), M, inter,
-            ly.d_q4, ly.d_s, false, nullptr, rb, re, branch_.data(), H);
-      });
-    }
-
-    // 2h. Optional MoE layer (Q8 VNNI router -> dynamic Top-K pruning -> LPT dynamic grouped GEMM).
-    if (ly.is_moe) {
-      const auto& hdr = moe_archive_->header();
-      const std::size_t E = hdr.numExperts;
-      const std::size_t moe_I = hdr.moeInterSize;
-      const std::size_t top_k = static_cast<std::size_t>(cfg_.numExpertsPerTok > 0 ? cfg_.numExpertsPerTok : static_cast<int>(hdr.topK));
-      const float route_scale = cfg_.routerScalingFactor > 0.0f ? cfg_.routerScalingFactor : hdr.routeScale;
-      const bool is_q4 = (hdr.bits == 4);
-      const bool fp16_sc = moe_archive_->isFp16Scales();
-      const bool fused_gu = moe_archive_->isFusedGateUp();
-      const std::uint8_t* layer_base = moe_archive_->base() + hdr.layerOffsets[l];
-      const std::size_t expert_stride = moe_archive_->expertStride();
-      const std::size_t gate_q_bytes = moe_archive_->gateQBytes();
-      const std::size_t gate_bytes = moe_archive_->gateBytes();
-      const std::size_t up_q_bytes = moe_archive_->upQBytes();
-      const std::size_t up_bytes = moe_archive_->upBytes();
-      const std::size_t down_q_bytes = moe_archive_->downQBytes();
-      const std::size_t nb_mi = moe_I / 64;
-
-      // Re-quantize normed_ BEFORE router (needed for Q4 router & Q4 MoE experts).
-      pool_->parallelFor(M, [&](std::size_t t) {
-        ops::quantizeRowBlock64EvenOdd(
-            normed_.data() + t * H, H,
-            xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-        if (!is_q4) {
+      const bool fused_m1_quant = (M == 1) && !prune_last && ((hd % 64) == 0);
+      auto quantizeAttnHeadsM1 = [&](std::size_t qh0, std::size_t nqg) noexcept {
+        const std::size_t elem_off = qh0 * hd;
+        const std::size_t blk_off = elem_off / 64;
+        const std::size_t elems = nqg * hd;
+        if (ly.o.kind == QuantKind::Q4) {
+          ops::quantizeRowBlock64EvenOdd(
+              sc.attn + elem_off, elems,
+              sc.xq_eo.data() + elem_off, sc.xs_eo.data() + blk_off, sc.xsum8.data() + blk_off);
+        } else {
           ops::quantizeRowBlock64Mod4(
-              normed_.data() + t * H, H,
-              moe_xq_.data() + t * H, moe_xs_.data() + t * nb_h, moe_xsum_.data() + t * nb_h);
+              sc.attn + elem_off, elems,
+              sc.xq_m4.data() + elem_off, sc.xs_m4.data() + blk_off, sc.xsum2.data() + blk_off);
         }
-      }, active_w);
+      };
 
-      const std::int8_t* xq_src = is_q4 ? xq_eo_.data() : moe_xq_.data();
-      const float* xs_src = is_q4 ? xs_eo_.data() : moe_xs_.data();
-      const std::int32_t* xsum_src = is_q4 ? xsum8_.data() : moe_xsum_.data();
-
-      // Parallel Q8 N8K8 router GEMM.
-      pool_->parallelRangeAdaptive(E, 8, 16, active_w, [&](std::size_t rb, std::size_t re) {
-        ops::matmulQ8N8K8RouterRange(
-            xq_eo_.data(), xs_eo_.data(), M, H,
-            ly.router_q8.data(), ly.router_s.data(), ly.router_sum128.data(),
-            nullptr, rb, re, router_logits_.data(), E);
-      });
-
-      const std::size_t eff_min_k = std::clamp<std::size_t>(
-          static_cast<std::size_t>(moe_min_topk > 0 ? moe_min_topk : 2), 1, top_k);
-
-      // Parallel Sigmoid + Top-K + optional cumulative-mass pruning.
-      pool_->parallelFor(M, [&](std::size_t t) {
-        float* logits = router_logits_.data() + t * E;
-        std::size_t indices[256];
-        std::vector<std::size_t> indices_heap;
-        std::size_t* idx_ptr = E <= 256 ? indices : (indices_heap.resize(E), indices_heap.data());
-        for (std::size_t e = 0; e < E; ++e) {
-          logits[e] = 1.0f / (1.0f + std::exp(-logits[e]));
-          idx_ptr[e] = e;
+      if (prune_last) {
+        if (num_lm * nkvh >= static_cast<std::size_t>(aw)) {
+          team.dynamicTasks(num_lm * nkvh, [&](std::size_t idx) {
+            const std::size_t i = idx / nkvh;
+            const std::size_t kvh = idx % nkvh;
+            runSingleTokenGqaGroup(lm_token_indices[i], group_size, kvh * group_size, kvh);
+          });
+        } else {
+          team.dynamicTasks(num_lm * nqh, [&](std::size_t idx) {
+            const std::size_t i = idx / nqh;
+            const std::size_t qh = idx % nqh;
+            runSingleTokenGqaGroup(lm_token_indices[i], 1, qh, qh / group_size);
+          });
         }
-        std::partial_sort(
-            idx_ptr, idx_ptr + static_cast<std::ptrdiff_t>(top_k), idx_ptr + E,
-            [&](std::size_t a, std::size_t b) {
-              const float ba = ly.router_bias ? ly.router_bias[a] : 0.0f;
-              const float bb = ly.router_bias ? ly.router_bias[b] : 0.0f;
-              const float sa = logits[a] + ba;
-              const float sb = logits[b] + bb;
-              if (sa != sb) return sa > sb;
-              return a < b;
-            });
-        float topk_sum = 0.0f;
-        for (std::size_t k = 0; k < top_k; ++k) topk_sum += logits[idx_ptr[k]];
-        std::size_t keep_k = top_k;
-        float kept_sum = topk_sum;
-        if (moe_topk_threshold < 1.0f && topk_sum > 0.0f) {
-          const float target = moe_topk_threshold * topk_sum;
-          float cum = 0.0f;
-          keep_k = 0;
-          for (std::size_t k = 0; k < top_k; ++k) {
-            cum += logits[idx_ptr[k]];
-            ++keep_k;
-            if (keep_k >= eff_min_k && cum >= target) break;
+        team.barrier();
+      } else if (M == 1) {
+        const std::size_t slot = slot_ids[0];
+        const std::size_t plen = slot_prefix_lens_[slot];
+        const auto* pref = slot_prefixes_[slot].get();
+        const std::size_t suf_len = sc.local_wpos[0] + 1;
+        const std::size_t total_len = plen + suf_len;
+        if (total_len >= 256 && static_cast<std::size_t>(aw) > nkvh) {
+          const std::size_t num_splits = std::min<std::size_t>(4, (total_len + 63) / 64);
+          const std::size_t chunk = (total_len + num_splits - 1) / num_splits;
+          team.forRange(nkvh * num_splits, [&](std::size_t task) {
+            const std::size_t kvh = task / num_splits;
+            const std::size_t sp = task % num_splits;
+            const std::size_t pb = sp * chunk;
+            const std::size_t pe = std::min(total_len, pb + chunk);
+            if (use_int8_kv_) {
+              const std::int8_t* pk = pref ? (pref->keys_i8[l].data() + kvh * plen * hd) : nullptr;
+              const std::uint16_t* pks = pref ? (pref->key_scales[l].data() + kvh * plen) : nullptr;
+              const std::int8_t* pv = pref ? (pref->values_i8[l].data() + kvh * plen * hd) : nullptr;
+              const std::uint16_t* pvs = pref ? (pref->value_scales[l].data() + kvh * plen) : nullptr;
+              const std::int8_t* sk = slot_kvs_[slot].k_i8[l] + kvh * kv_seq_cap_ * hd;
+              const std::uint16_t* sks = slot_kvs_[slot].k_s16[l] + kvh * kv_seq_cap_;
+              const std::int8_t* sv = slot_kvs_[slot].v_i8[l] + kvh * kv_seq_cap_ * hd;
+              const std::uint16_t* svs = slot_kvs_[slot].v_s16[l] + kvh * kv_seq_cap_;
+#ifdef MTRAN_LLM_HAS_INT8_KV_OPS
+              ops::gqaAttentionSplitKI8Prefix(
+                  sc.q, pk, pks, pv, pvs, plen, sk, sks, sv, svs, suf_len, pb, pe,
+                  group_size, kvh * group_size, hd, attn_scale,
+                  sc.splitk_o.data() + task * group_size * hd,
+                  sc.splitk_m.data() + task * group_size,
+                  sc.splitk_l.data() + task * group_size);
+#else
+              gqaAttentionSplitKI8PrefixFallback(
+                  sc.q, pk, pks, pv, pvs, plen, sk, sks, sv, svs, suf_len, pb, pe,
+                  group_size, kvh * group_size, hd, attn_scale,
+                  sc.splitk_o.data() + task * group_size * hd,
+                  sc.splitk_m.data() + task * group_size,
+                  sc.splitk_l.data() + task * group_size);
+#endif
+            } else {
+              const std::uint16_t* pk = pref ? (pref->keys_f16[l].data() + kvh * plen * hd) : nullptr;
+              const std::uint16_t* pv = pref ? (pref->values_f16[l].data() + kvh * plen * hd) : nullptr;
+              const std::uint16_t* sk = slot_kvs_[slot].k_f16[l] + kvh * kv_seq_cap_ * hd;
+              const std::uint16_t* sv = slot_kvs_[slot].v_f16[l] + kvh * kv_seq_cap_ * hd;
+              ops::gqaAttentionSplitKF16Prefix(
+                  sc.q, pk, pv, plen, sk, sv, suf_len, pb, pe,
+                  group_size, kvh * group_size, hd, attn_scale,
+                  sc.splitk_o.data() + task * group_size * hd,
+                  sc.splitk_m.data() + task * group_size,
+                  sc.splitk_l.data() + task * group_size);
+            }
+          });
+          team.barrier();
+          team.forRange(nkvh, [&](std::size_t kvh) {
+            const std::size_t base = kvh * num_splits;
+            ops::gqaAttentionMergeSplitsF16(
+                sc.splitk_o.data() + base * group_size * hd,
+                sc.splitk_m.data() + base * group_size,
+                sc.splitk_l.data() + base * group_size,
+                num_splits, group_size, kvh * group_size, hd, sc.attn);
+            if (fused_m1_quant) quantizeAttnHeadsM1(kvh * group_size, group_size);
+          });
+          team.barrier();
+        } else if (nkvh >= static_cast<std::size_t>(aw)) {
+          team.forRange(nkvh, [&](std::size_t kvh) {
+            runSingleTokenGqaGroup(0, group_size, kvh * group_size, kvh);
+            if (fused_m1_quant) quantizeAttnHeadsM1(kvh * group_size, group_size);
+          });
+          team.barrier();
+        } else {
+          team.forRange(nqh, [&](std::size_t qh) {
+            runSingleTokenGqaGroup(0, 1, qh, qh / group_size);
+            if (fused_m1_quant) quantizeAttnHeadsM1(qh, 1);
+          });
+          team.barrier();
+        }
+      } else if (use_slot_batch_attn) {
+        const bool per_qh = (num_slot_groups * nkvh < static_cast<std::size_t>(aw)) &&
+                            (num_slot_groups * nqh >= static_cast<std::size_t>(aw));
+        const std::size_t total_tasks = per_qh ? (num_slot_groups * nqh) : (num_slot_groups * nkvh);
+        team.dynamicTasks(total_tasks, [&](std::size_t task) {
+          const std::size_t sg_idx = task / (per_qh ? nqh : nkvh);
+          const std::size_t h_idx = task % (per_qh ? nqh : nkvh);
+          const std::size_t kvh = per_qh ? (h_idx / group_size) : h_idx;
+          const std::size_t qh0 = per_qh ? h_idx : (kvh * group_size);
+          const std::size_t nqg = per_qh ? 1 : group_size;
+          const auto& sg = sc.slot_attn_groups[sg_idx];
+          const std::size_t slot = sg.slot;
+          const std::size_t plen = slot_prefix_lens_[slot];
+          const auto* pref = slot_prefixes_[slot].get();
+          if (use_int8_kv_) {
+            const std::int8_t* pk = pref ? (pref->keys_i8[l].data() + kvh * plen * hd) : nullptr;
+            const std::uint16_t* pks = pref ? (pref->key_scales[l].data() + kvh * plen) : nullptr;
+            const std::int8_t* pv = pref ? (pref->values_i8[l].data() + kvh * plen * hd) : nullptr;
+            const std::uint16_t* pvs = pref ? (pref->value_scales[l].data() + kvh * plen) : nullptr;
+            const std::int8_t* sk = slot_kvs_[slot].k_i8[l] + kvh * kv_seq_cap_ * hd;
+            const std::uint16_t* sks = slot_kvs_[slot].k_s16[l] + kvh * kv_seq_cap_;
+            const std::int8_t* sv = slot_kvs_[slot].v_i8[l] + kvh * kv_seq_cap_ * hd;
+            const std::uint16_t* svs = slot_kvs_[slot].v_s16[l] + kvh * kv_seq_cap_;
+#ifdef MTRAN_LLM_HAS_INT8_KV_OPS
+            ops::gqaAttentionBatchGroupI8Prefix(
+                sg.q_ptrs.data(), sg.valid_suf_lens.data(), sg.q_ptrs.size(),
+                pk, pks, pv, pvs, plen, sk, sks, sv, svs, sg.max_suf_len,
+                nqg, qh0, hd, attn_scale, sg.attn_ptrs.data());
+#else
+            gqaAttentionBatchGroupI8PrefixFallback(
+                sg.q_ptrs.data(), sg.valid_suf_lens.data(), sg.q_ptrs.size(),
+                pk, pks, pv, pvs, plen, sk, sks, sv, svs, sg.max_suf_len,
+                nqg, qh0, hd, attn_scale, sg.attn_ptrs.data());
+#endif
+          } else {
+            const std::uint16_t* pk = pref ? (pref->keys_f16[l].data() + kvh * plen * hd) : nullptr;
+            const std::uint16_t* pv = pref ? (pref->values_f16[l].data() + kvh * plen * hd) : nullptr;
+            const std::uint16_t* sk = slot_kvs_[slot].k_f16[l] + kvh * kv_seq_cap_ * hd;
+            const std::uint16_t* sv = slot_kvs_[slot].v_f16[l] + kvh * kv_seq_cap_ * hd;
+            ops::gqaAttentionBatchGroupF16Prefix(
+                sg.q_ptrs.data(), sg.valid_suf_lens.data(), sg.q_ptrs.size(),
+                pk, pv, plen, sk, sv, sg.max_suf_len,
+                nqg, qh0, hd, attn_scale, sg.attn_ptrs.data());
           }
-          kept_sum = cum;
-        }
-        const float norm = kept_sum > 0.0f ? (route_scale / kept_sum) : (route_scale / static_cast<float>(keep_k));
-        tok_route_k_[t] = keep_k;
-        for (std::size_t k = 0; k < keep_k; ++k) {
-          const std::size_t e = idx_ptr[k];
-          tok_route_exp_[t * top_k + k] = e;
-          tok_route_w_[t * top_k + k] = logits[e] * norm;
-        }
-      }, active_w);
-
-      // Group tokens by expert into pre-allocated flat CSR arrays.
-      std::fill(expert_counts_.begin(), expert_counts_.end(), 0);
-      std::size_t total_assigns = 0;
-      for (std::size_t t = 0; t < M; ++t) {
-        const std::size_t kk = tok_route_k_[t];
-        total_assigns += kk;
-        for (std::size_t k = 0; k < kk; ++k) {
-          ++expert_counts_[tok_route_exp_[t * top_k + k]];
-        }
+        });
+        team.barrier();
+      } else if (M * nkvh >= static_cast<std::size_t>(aw)) {
+        team.dynamicTasks(M * nkvh, [&](std::size_t idx) {
+          const std::size_t t = idx / nkvh;
+          const std::size_t kvh = idx % nkvh;
+          runSingleTokenGqaGroup(t, group_size, kvh * group_size, kvh);
+        });
+        team.barrier();
+      } else {
+        team.forRange(M * nqh, [&](std::size_t idx) {
+          const std::size_t t = idx / nqh;
+          const std::size_t qh = idx % nqh;
+          runSingleTokenGqaGroup(t, 1, qh, qh / group_size);
+        });
+        team.barrier();
       }
-      expert_offsets_[0] = 0;
-      std::size_t kActive = 0;
-      for (std::size_t e = 0; e < E; ++e) {
-        expert_offsets_[e + 1] = expert_offsets_[e] + expert_counts_[e];
-        if (expert_counts_[e] > 0) active_experts_[kActive++] = e;
-      }
-      // Sort active experts by Me descending (LPT dynamic load balancing).
-      std::sort(active_experts_.begin(), active_experts_.begin() + static_cast<std::ptrdiff_t>(kActive),
-                [&](std::size_t a, std::size_t b) {
-                  if (expert_counts_[a] != expert_counts_[b]) return expert_counts_[a] > expert_counts_[b];
-                  return a < b;
-                });
+      markEnd(prof_.gqa_ms);
 
-      moe_cursor_.assign(expert_offsets_.begin(), expert_offsets_.end());
-      for (std::size_t t = 0; t < M; ++t) {
-        const std::size_t kk = tok_route_k_[t];
-        for (std::size_t k = 0; k < kk; ++k) {
-          const std::size_t e = tok_route_exp_[t * top_k + k];
-          moe_entries_[moe_cursor_[e]++] = {t, tok_route_w_[t * top_k + k]};
-        }
+      // 2e. Quantize attn_ (& compact residual if last-layer pruning) + O_proj.
+      if (!fused_m1_quant) {
+        markStart();
+        team.forRange(M_eff, [&](std::size_t i) {
+          const std::size_t t = prune_last ? lm_token_indices[i] : i;
+          if (ly.o.kind == QuantKind::Q4) {
+            ops::quantizeRowBlock64EvenOdd(
+                sc.attn + t * q_dim, q_dim,
+                sc.xq_eo.data() + i * q_dim, sc.xs_eo.data() + i * nb_q, sc.xsum8.data() + i * nb_q);
+          } else {
+            ops::quantizeRowBlock64Mod4(
+                sc.attn + t * q_dim, q_dim,
+                sc.xq_m4.data() + i * q_dim, sc.xs_m4.data() + i * nb_q, sc.xsum2.data() + i * nb_q);
+          }
+          if (prune_last) {
+            std::memcpy(sc.qkv + i * H, sc.hidden + t * H, H * sizeof(float));
+          }
+        });
+        team.barrier();
+        markEnd(prof_.q_attn_ms);
       }
 
-      expert_partial_offsets_[0] = 0;
-      for (std::size_t idx = 0; idx < kActive; ++idx) {
-        expert_partial_offsets_[idx + 1] = expert_partial_offsets_[idx] + expert_counts_[active_experts_[idx]];
-      }
+      markStart();
+      team.rangeAdaptive(H, alignForWeight(ly.o, M_eff), 32, [&](std::size_t rb, std::size_t re) {
+        matmulWeightRange(
+            ly.o, M_eff,
+            sc.xq_eo.data(), sc.xs_eo.data(), sc.xsum8.data(),
+            sc.xq_m4.data(), sc.xs_m4.data(), sc.xsum2.data(),
+            nullptr, rb, re, sc.branch, H);
+      });
+      team.barrier();
+      markEnd(prof_.o_ms);
 
-      // Build per-token inverse map for lock-free parallel branch_ accumulation.
-      moe_tok_cur_.resize(M);
-      tok_partial_offsets_[0] = 0;
-      for (std::size_t t = 0; t < M; ++t) {
-        tok_partial_offsets_[t + 1] = tok_partial_offsets_[t] + tok_route_k_[t];
-        moe_tok_cur_[t] = tok_partial_offsets_[t];
-      }
-      for (std::size_t idx = 0; idx < kActive; ++idx) {
-        const std::size_t e = active_experts_[idx];
-        const std::size_t e_beg = expert_offsets_[e];
-        const std::size_t Me = expert_counts_[e];
-        const std::size_t p_base = expert_partial_offsets_[idx];
-        for (std::size_t j = 0; j < Me; ++j) {
-          const std::size_t tok = moe_entries_[e_beg + j].token;
-          const float w = moe_entries_[e_beg + j].weight;
-          tok_partial_refs_[moe_tok_cur_[tok]++] = {p_base + j, w};
+      // 2f. Fused SkipRMSNorm -> ln2 + Quantize.
+      markStart();
+      const bool need_eo_after_ln2 = (ly.gu.kind == QuantKind::Q4) || ly.is_moe;
+      const bool need_m4_after_ln2 = (ly.gu.kind != QuantKind::Q4);
+      team.forRange(M_eff, [&](std::size_t i) {
+        float* res_i = resid_ptr + i * H;
+        float* nrm_i = sc.normed + i * H;
+        if (need_eo_after_ln2) {
+          ops::skipRmsNormQuantizeBlock64EvenOdd(
+              res_i, sc.branch + i * H, ly.ln2, H, eps, nrm_i,
+              sc.xq_eo.data() + i * H, sc.xs_eo.data() + i * nb_h, sc.xsum8.data() + i * nb_h);
+          if (need_m4_after_ln2) {
+            ops::quantizeRowBlock64Mod4(
+                nrm_i, H,
+                sc.xq_m4.data() + i * H, sc.xs_m4.data() + i * nb_h, sc.xsum2.data() + i * nb_h);
+          }
+        } else {
+          ops::skipRmsNormRow(res_i, sc.branch + i * H, ly.ln2, H, eps, nrm_i);
+          ops::quantizeRowBlock64Mod4(
+              nrm_i, H,
+              sc.xq_m4.data() + i * H, sc.xs_m4.data() + i * nb_h, sc.xsum2.data() + i * nb_h);
         }
-      }
+      });
+      team.barrier();
+      markEnd(prof_.ln2_ms);
 
-      // When kActive < 2*threads and M <= 2, split within each expert by N-tiles so all active cores stay saturated.
-      const std::size_t nt = static_cast<std::size_t>(active_w);
-      if (kActive > 0 && kActive < nt * 2 && M <= 2 && (moe_I % 64) == 0) {
-        const std::size_t gu_chunk = 256;
-        const std::size_t gu_chunks_per_exp = (moe_I + gu_chunk - 1) / gu_chunk;
-        pool_->parallelForDynamic(kActive * gu_chunks_per_exp, 1, [&](int, std::size_t b, std::size_t e_end) {
-          for (std::size_t task = b; task < e_end; ++task) {
+      // 2g. Dense / Shared Expert FFN.
+      markStart();
+      team.rangeAdaptive(2 * inter, alignForWeight(ly.gu, M_eff), 32, [&](std::size_t rb, std::size_t re) {
+        matmulWeightRange(
+            ly.gu, M_eff,
+            sc.xq_eo.data(), sc.xs_eo.data(), sc.xsum8.data(),
+            sc.xq_m4.data(), sc.xs_m4.data(), sc.xsum2.data(),
+            nullptr, rb, re, sc.gu, 2 * inter);
+      });
+      team.barrier();
+      markEnd(prof_.gu_ms);
+
+      markStart();
+      if (M_eff == 1 && nb_i >= static_cast<std::size_t>(aw) && (inter % 64) == 0) {
+        std::size_t bb = 0, be = 0;
+        team.staticRange(nb_i, 1, bb, be);
+        if (bb < be) {
+          const std::size_t len = (be - bb) * 64;
+          const float* g = sc.gu + bb * 64;
+          const float* u = sc.gu + inter + bb * 64;
+          if (ly.d.kind == QuantKind::Q4) {
+            ops::swigluQuantizeBlock64EvenOdd(
+                g, u, len,
+                sc.xq_eo.data() + bb * 64, sc.xs_eo.data() + bb, sc.xsum8.data() + bb);
+          } else {
+            ops::swigluQuantizeBlock64Mod4(
+                g, u, len,
+                sc.xq_m4.data() + bb * 64, sc.xs_m4.data() + bb, sc.xsum2.data() + bb);
+          }
+        }
+      } else {
+        team.forRange(M_eff, [&](std::size_t i) {
+          const float* g = sc.gu + i * 2 * inter;
+          if (ly.d.kind == QuantKind::Q4) {
+            ops::swigluQuantizeBlock64EvenOdd(
+                g, g + inter, inter,
+                sc.xq_eo.data() + i * inter, sc.xs_eo.data() + i * nb_i, sc.xsum8.data() + i * nb_i);
+          } else {
+            ops::swigluQuantizeBlock64Mod4(
+                g, g + inter, inter,
+                sc.xq_m4.data() + i * inter, sc.xs_m4.data() + i * nb_i, sc.xsum2.data() + i * nb_i);
+          }
+        });
+      }
+      team.barrier();
+      markEnd(prof_.swiglu_ms);
+
+      markStart();
+      team.rangeAdaptive(H, alignForWeight(ly.d, M_eff), 32, [&](std::size_t rb, std::size_t re) {
+        matmulWeightRange(
+            ly.d, M_eff,
+            sc.xq_eo.data(), sc.xs_eo.data(), sc.xsum8.data(),
+            sc.xq_m4.data(), sc.xs_m4.data(), sc.xsum2.data(),
+            nullptr, rb, re, sc.branch, H);
+      });
+      team.barrier();
+      markEnd(prof_.d_ms);
+
+      // 2h. Optional MoE layer.
+      if (ly.is_moe) {
+        markStart();
+        const auto& hdr = moe_archive_->header();
+        const std::size_t E = hdr.numExperts;
+        const std::size_t moe_I = hdr.moeInterSize;
+        const std::size_t top_k = static_cast<std::size_t>(cfg_.numExpertsPerTok > 0 ? cfg_.numExpertsPerTok : static_cast<int>(hdr.topK));
+        const float route_scale = cfg_.routerScalingFactor > 0.0f ? cfg_.routerScalingFactor : hdr.routeScale;
+        const bool is_q4 = (hdr.bits == 4);
+        const bool is_q3 = (hdr.bits == 3);
+        const bool fp16_sc = moe_archive_->isFp16Scales();
+        const bool fused_gu = moe_archive_->isFusedGateUp();
+        const std::uint8_t* layer_base = moe_archive_->base() + hdr.layerOffsets[l];
+        const std::size_t expert_stride = moe_archive_->expertStride();
+        const std::size_t gate_q_bytes = moe_archive_->gateQBytes();
+        const std::size_t gate_bytes = moe_archive_->gateBytes();
+        const std::size_t up_q_bytes = moe_archive_->upQBytes();
+        const std::size_t up_bytes = moe_archive_->upBytes();
+        const std::size_t down_q_bytes = moe_archive_->downQBytes();
+        const std::size_t nb_mi = moe_I / 64;
+
+        if (!is_q4) {
+          team.forRange(M_eff, [&](std::size_t i) {
+            ops::quantizeRowBlock64Mod4(
+                sc.normed + i * H, H,
+                sc.moe_xq.data() + i * H, sc.moe_xs.data() + i * nb_h, sc.moe_xsum.data() + i * nb_h);
+          });
+          team.barrier();
+        }
+
+        const std::int8_t* xq_src = is_q4 ? sc.xq_eo.data() : sc.moe_xq.data();
+        const float* xs_src = is_q4 ? sc.xs_eo.data() : sc.moe_xs.data();
+        const std::int32_t* xsum_src = is_q4 ? sc.xsum8.data() : sc.moe_xsum.data();
+
+        team.rangeAdaptive(E, 8, 16, [&](std::size_t rb, std::size_t re) {
+          ops::matmulQ8N8K8RouterRange(
+              sc.xq_eo.data(), sc.xs_eo.data(), M_eff, H,
+              ly.router_q8.data(), ly.router_s.data(), ly.router_sum128.data(),
+              nullptr, rb, re, sc.router_logits.data(), E);
+        });
+        team.barrier();
+
+        const std::size_t eff_min_k = std::clamp<std::size_t>(
+            static_cast<std::size_t>(moe_min_topk > 0 ? moe_min_topk : 2), 1, top_k);
+
+        team.forRange(M_eff, [&](std::size_t t) {
+          float* logits = sc.router_logits.data() + t * E;
+          std::size_t indices[256];
+          std::vector<std::size_t> indices_heap;
+          std::size_t* idx_ptr = E <= 256 ? indices : (indices_heap.resize(E), indices_heap.data());
+          for (std::size_t e = 0; e < E; ++e) {
+            logits[e] = 1.0f / (1.0f + std::exp(-logits[e]));
+            idx_ptr[e] = e;
+          }
+          std::partial_sort(
+              idx_ptr, idx_ptr + static_cast<std::ptrdiff_t>(top_k), idx_ptr + E,
+              [&](std::size_t a, std::size_t b) {
+                const float ba = ly.router_bias ? ly.router_bias[a] : 0.0f;
+                const float bb = ly.router_bias ? ly.router_bias[b] : 0.0f;
+                const float sa = logits[a] + ba;
+                const float sb = logits[b] + bb;
+                if (sa != sb) return sa > sb;
+                return a < b;
+              });
+          float topk_sum = 0.0f;
+          for (std::size_t k = 0; k < top_k; ++k) topk_sum += logits[idx_ptr[k]];
+          std::size_t keep_k = top_k;
+          float kept_sum = topk_sum;
+          if (moe_topk_threshold < 1.0f && topk_sum > 0.0f) {
+            const float target = moe_topk_threshold * topk_sum;
+            float cum = 0.0f;
+            keep_k = 0;
+            for (std::size_t k = 0; k < top_k; ++k) {
+              cum += logits[idx_ptr[k]];
+              ++keep_k;
+              if (keep_k >= eff_min_k && cum >= target) break;
+            }
+            kept_sum = cum;
+          }
+          const float norm = kept_sum > 0.0f ? (route_scale / kept_sum) : (route_scale / static_cast<float>(keep_k));
+          sc.tok_route_k[t] = keep_k;
+          for (std::size_t k = 0; k < keep_k; ++k) {
+            const std::size_t e = idx_ptr[k];
+            sc.tok_route_exp[t * top_k + k] = e;
+            sc.tok_route_w[t * top_k + k] = logits[e] * norm;
+          }
+        });
+        team.barrier();
+
+        if (tid == 0) {
+          std::fill(sc.expert_counts.begin(), sc.expert_counts.end(), 0);
+          for (std::size_t t = 0; t < M_eff; ++t) {
+            const std::size_t kk = sc.tok_route_k[t];
+            for (std::size_t k = 0; k < kk; ++k) {
+              ++sc.expert_counts[sc.tok_route_exp[t * top_k + k]];
+            }
+          }
+          sc.expert_offsets[0] = 0;
+          std::size_t kActive = 0;
+          for (std::size_t e = 0; e < E; ++e) {
+            sc.expert_offsets[e + 1] = sc.expert_offsets[e] + sc.expert_counts[e];
+            if (sc.expert_counts[e] > 0) sc.active_experts[kActive++] = e;
+          }
+          std::sort(sc.active_experts.begin(), sc.active_experts.begin() + static_cast<std::ptrdiff_t>(kActive),
+                    [&](std::size_t a, std::size_t b) {
+                      if (sc.expert_counts[a] != sc.expert_counts[b]) return sc.expert_counts[a] > sc.expert_counts[b];
+                      return a < b;
+                    });
+          sc.moe_cursor.assign(sc.expert_offsets.begin(), sc.expert_offsets.end());
+          for (std::size_t t = 0; t < M_eff; ++t) {
+            const std::size_t kk = sc.tok_route_k[t];
+            for (std::size_t k = 0; k < kk; ++k) {
+              const std::size_t e = sc.tok_route_exp[t * top_k + k];
+              sc.moe_entries[sc.moe_cursor[e]++] = {t, sc.tok_route_w[t * top_k + k]};
+            }
+          }
+          sc.expert_partial_offsets[0] = 0;
+          for (std::size_t idx = 0; idx < kActive; ++idx) {
+            sc.expert_partial_offsets[idx + 1] = sc.expert_partial_offsets[idx] + sc.expert_counts[sc.active_experts[idx]];
+          }
+          sc.moe_tok_cur.resize(M_eff);
+          sc.tok_partial_offsets[0] = 0;
+          for (std::size_t t = 0; t < M_eff; ++t) {
+            sc.tok_partial_offsets[t + 1] = sc.tok_partial_offsets[t] + sc.tok_route_k[t];
+            sc.moe_tok_cur[t] = sc.tok_partial_offsets[t];
+          }
+          for (std::size_t idx = 0; idx < kActive; ++idx) {
+            const std::size_t e = sc.active_experts[idx];
+            const std::size_t e_beg = sc.expert_offsets[e];
+            const std::size_t Me = sc.expert_counts[e];
+            const std::size_t p_base = sc.expert_partial_offsets[idx];
+            for (std::size_t j = 0; j < Me; ++j) {
+              const std::size_t tok = sc.moe_entries[e_beg + j].token;
+              const float w = sc.moe_entries[e_beg + j].weight;
+              sc.tok_partial_refs[sc.moe_tok_cur[tok]++] = {p_base + j, w};
+            }
+          }
+          team.shared->moe_k_active = kActive;
+          moe_archive_->recordLayerAccess(l, mem_limit_mb_);
+        }
+        team.barrier();
+
+        const std::size_t kActive = team.shared->moe_k_active;
+        auto runExpertMatmul = [&](const std::int8_t* xq, const float* xs, const std::int32_t* xsum,
+                                   std::size_t Me, std::size_t K_dim, const std::uint8_t* wq, const void* ws,
+                                   std::size_t rb, std::size_t re, float* out, std::size_t out_s) {
+          if (is_q4) {
+            ops::matmulQ4Block64Range(xq, xs, xsum, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s);
+          } else if (is_q3) {
+#ifdef MTRAN_LLM_HAS_Q3_OPS
+            ops::matmulQ3Block64Range(xq, xs, xsum, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s);
+#else
+            matmulQ3Block64RangeScalarFallback(xq, xs, xsum, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s, 1.0f, false);
+#endif
+          } else {
+            ops::matmulQ2Block64Range(xq, xs, xsum, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s);
+          }
+        };
+
+        const std::size_t nt = static_cast<std::size_t>(aw);
+        if (kActive > 0 && kActive < nt * 2 && M_eff <= 2 && (moe_I % 64) == 0) {
+          const std::size_t gu_chunk = 256;
+          const std::size_t gu_chunks_per_exp = (moe_I + gu_chunk - 1) / gu_chunk;
+          team.dynamicTasks(kActive * gu_chunks_per_exp, [&](std::size_t task) {
             const std::size_t idx = task / gu_chunks_per_exp;
             const std::size_t ch = task % gu_chunks_per_exp;
             const std::size_t cb = ch * gu_chunk;
             const std::size_t ce = std::min(moe_I, cb + gu_chunk);
             const std::size_t clen = ce - cb;
-            const std::size_t e = active_experts_[idx];
-            const std::size_t e_beg = expert_offsets_[e];
-            const std::size_t Me = expert_counts_[e];
+            const std::size_t e = sc.active_experts[idx];
+            const std::size_t e_beg = sc.expert_offsets[e];
+            const std::size_t Me = sc.expert_counts[e];
             const std::uint8_t* e_base = layer_base + e * expert_stride;
 
             alignas(32) std::int8_t ex_q_buf[2 * 4096];
@@ -1595,13 +2753,13 @@ void DirectCpuLlmEngine::forwardTokens(
             const float* xs_ptr = xs_src;
             const std::int32_t* xsum_ptr = xsum_src;
             if (Me == 1) {
-              const std::size_t tok = moe_entries_[e_beg].token;
+              const std::size_t tok = sc.moe_entries[e_beg].token;
               xq_ptr = xq_src + tok * H;
               xs_ptr = xs_src + tok * nb_h;
               xsum_ptr = xsum_src + tok * nb_h;
             } else if (H <= 4096) {
               for (std::size_t j = 0; j < Me; ++j) {
-                const std::size_t tok = moe_entries_[e_beg + j].token;
+                const std::size_t tok = sc.moe_entries[e_beg + j].token;
                 std::memcpy(ex_q_buf + j * H, xq_src + tok * H, H);
                 std::memcpy(ex_s_buf + j * nb_h, xs_src + tok * nb_h, nb_h * sizeof(float));
                 std::memcpy(ex_sum_buf + j * nb_h, xsum_src + tok * nb_h, nb_h * sizeof(std::int32_t));
@@ -1611,32 +2769,22 @@ void DirectCpuLlmEngine::forwardTokens(
               xsum_ptr = ex_sum_buf;
             }
 
-            float* gu_dst = moe_split_gu_.data() + idx * 2 * 2 * moe_I;
-            std::int8_t* aq_dst = moe_split_aq_.data() + idx * 2 * moe_I;
-            float* as_dst = moe_split_as_.data() + idx * 2 * nb_mi;
-            std::int32_t* asum_dst = moe_split_asum_.data() + idx * 2 * nb_mi;
+            float* gu_dst = sc.moe_split_gu.data() + idx * 2 * 2 * moe_I;
+            std::int8_t* aq_dst = sc.moe_split_aq.data() + idx * 2 * moe_I;
+            float* as_dst = sc.moe_split_as.data() + idx * 2 * nb_mi;
+            std::int32_t* asum_dst = sc.moe_split_asum.data() + idx * 2 * nb_mi;
             if (fused_gu) {
               const std::uint8_t* gu_q = e_base;
               const void* gu_s = gu_q + gate_q_bytes;
-              if (is_q4) {
-                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
-                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, moe_I + cb, moe_I + ce, gu_dst, 2 * moe_I);
-              } else {
-                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
-                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, moe_I + cb, moe_I + ce, gu_dst, 2 * moe_I);
-              }
+              runExpertMatmul(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, cb, ce, gu_dst, 2 * moe_I);
+              runExpertMatmul(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, moe_I + cb, moe_I + ce, gu_dst, 2 * moe_I);
             } else {
               const std::uint8_t* gate_q = e_base;
               const void* gate_s = gate_q + gate_q_bytes;
               const std::uint8_t* up_q = e_base + gate_bytes;
               const void* up_s = up_q + up_q_bytes;
-              if (is_q4) {
-                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
-                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, fp16_sc, nullptr, cb, ce, gu_dst + moe_I, 2 * moe_I);
-              } else {
-                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, fp16_sc, nullptr, cb, ce, gu_dst, 2 * moe_I);
-                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, fp16_sc, nullptr, cb, ce, gu_dst + moe_I, 2 * moe_I);
-              }
+              runExpertMatmul(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, cb, ce, gu_dst, 2 * moe_I);
+              runExpertMatmul(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, cb, ce, gu_dst + moe_I, 2 * moe_I);
             }
             for (std::size_t j = 0; j < Me; ++j) {
               const float* gj = gu_dst + j * 2 * moe_I + cb;
@@ -1654,54 +2802,48 @@ void DirectCpuLlmEngine::forwardTokens(
                     asum_dst + j * nb_mi + (cb / 64));
               }
             }
-          }
-        }, active_w);
+          });
+          team.barrier();
 
-        const std::size_t down_chunk = 512;
-        const std::size_t down_chunks_per_exp = (H + down_chunk - 1) / down_chunk;
-        pool_->parallelForDynamic(kActive * down_chunks_per_exp, 1, [&](int, std::size_t b, std::size_t e_end) {
-          for (std::size_t task = b; task < e_end; ++task) {
+          const std::size_t down_chunk = 512;
+          const std::size_t down_chunks_per_exp = (H + down_chunk - 1) / down_chunk;
+          team.dynamicTasks(kActive * down_chunks_per_exp, [&](std::size_t task) {
             const std::size_t idx = task / down_chunks_per_exp;
             const std::size_t ch = task % down_chunks_per_exp;
             const std::size_t rb = ch * down_chunk;
             const std::size_t re = std::min(H, rb + down_chunk);
-            const std::size_t e = active_experts_[idx];
-            const std::size_t Me = expert_counts_[e];
+            const std::size_t e = sc.active_experts[idx];
+            const std::size_t Me = sc.expert_counts[e];
             const std::uint8_t* e_base = layer_base + e * expert_stride;
             const std::uint8_t* down_q = e_base + gate_bytes + up_bytes;
             const void* down_s = down_q + down_q_bytes;
-            float* out_slice = moe_partials_.data() + expert_partial_offsets_[idx] * H;
-            const std::int8_t* aq_dst = moe_split_aq_.data() + idx * 2 * moe_I;
-            const float* as_dst = moe_split_as_.data() + idx * 2 * nb_mi;
-            const std::int32_t* asum_dst = moe_split_asum_.data() + idx * 2 * nb_mi;
-            if (is_q4) {
-              ops::matmulQ4Block64Range(aq_dst, as_dst, asum_dst, Me, moe_I, down_q, down_s, fp16_sc, nullptr, rb, re, out_slice, H);
-            } else {
-              ops::matmulQ2Block64Range(aq_dst, as_dst, asum_dst, Me, moe_I, down_q, down_s, fp16_sc, nullptr, rb, re, out_slice, H);
-            }
-          }
-        }, active_w);
-      } else {
-        pool_->parallelForDynamic(kActive, 1, [&](int tid, std::size_t b, std::size_t e_end) {
-          auto& ts = moe_thread_scratch_[static_cast<std::size_t>(tid)];
-          for (std::size_t idx = b; idx < e_end; ++idx) {
-            const std::size_t e = active_experts_[idx];
-            const std::size_t e_beg = expert_offsets_[e];
-            const std::size_t Me = expert_counts_[e];
+            float* out_slice = sc.moe_partials.data() + sc.expert_partial_offsets[idx] * H;
+            const std::int8_t* aq_dst = sc.moe_split_aq.data() + idx * 2 * moe_I;
+            const float* as_dst = sc.moe_split_as.data() + idx * 2 * nb_mi;
+            const std::int32_t* asum_dst = sc.moe_split_asum.data() + idx * 2 * nb_mi;
+            runExpertMatmul(aq_dst, as_dst, asum_dst, Me, moe_I, down_q, down_s, rb, re, out_slice, H);
+          });
+          team.barrier();
+        } else if (kActive > 0) {
+          team.dynamicTasks(kActive, [&](std::size_t idx) {
+            auto& ts = sc.moe_thread_scratch[static_cast<std::size_t>(tid)];
+            const std::size_t e = sc.active_experts[idx];
+            const std::size_t e_beg = sc.expert_offsets[e];
+            const std::size_t Me = sc.expert_counts[e];
             const std::uint8_t* e_base = layer_base + e * expert_stride;
-            float* out_slice = moe_partials_.data() + expert_partial_offsets_[idx] * H;
+            float* out_slice = sc.moe_partials.data() + sc.expert_partial_offsets[idx] * H;
 
             const std::int8_t* xq_ptr = ts.ex_q.data();
             const float* xs_ptr = ts.ex_s.data();
             const std::int32_t* xsum_ptr = ts.ex_sum.data();
             if (Me == 1) {
-              const std::size_t tok = moe_entries_[e_beg].token;
+              const std::size_t tok = sc.moe_entries[e_beg].token;
               xq_ptr = xq_src + tok * H;
               xs_ptr = xs_src + tok * nb_h;
               xsum_ptr = xsum_src + tok * nb_h;
             } else {
               for (std::size_t j = 0; j < Me; ++j) {
-                const std::size_t tok = moe_entries_[e_beg + j].token;
+                const std::size_t tok = sc.moe_entries[e_beg + j].token;
                 std::memcpy(ts.ex_q.data() + j * H, xq_src + tok * H, H);
                 std::memcpy(ts.ex_s.data() + j * nb_h, xs_src + tok * nb_h, nb_h * sizeof(float));
                 std::memcpy(ts.ex_sum.data() + j * nb_h, xsum_src + tok * nb_h, nb_h * sizeof(std::int32_t));
@@ -1711,23 +2853,14 @@ void DirectCpuLlmEngine::forwardTokens(
             if (fused_gu) {
               const std::uint8_t* gu_q = e_base;
               const void* gu_s = gu_q + gate_q_bytes;
-              if (is_q4) {
-                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, 0, 2 * moe_I, ts.e_gu.data(), 2 * moe_I);
-              } else {
-                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, fp16_sc, nullptr, 0, 2 * moe_I, ts.e_gu.data(), 2 * moe_I);
-              }
+              runExpertMatmul(xq_ptr, xs_ptr, xsum_ptr, Me, H, gu_q, gu_s, 0, 2 * moe_I, ts.e_gu.data(), 2 * moe_I);
             } else {
               const std::uint8_t* gate_q = e_base;
               const void* gate_s = gate_q + gate_q_bytes;
               const std::uint8_t* up_q = e_base + gate_bytes;
               const void* up_s = up_q + up_q_bytes;
-              if (is_q4) {
-                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, fp16_sc, nullptr, 0, moe_I, ts.e_gu.data(), 2 * moe_I);
-                ops::matmulQ4Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, fp16_sc, nullptr, 0, moe_I, ts.e_gu.data() + moe_I, 2 * moe_I);
-              } else {
-                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, fp16_sc, nullptr, 0, moe_I, ts.e_gu.data(), 2 * moe_I);
-                ops::matmulQ2Block64Range(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, fp16_sc, nullptr, 0, moe_I, ts.e_gu.data() + moe_I, 2 * moe_I);
-              }
+              runExpertMatmul(xq_ptr, xs_ptr, xsum_ptr, Me, H, gate_q, gate_s, 0, moe_I, ts.e_gu.data(), 2 * moe_I);
+              runExpertMatmul(xq_ptr, xs_ptr, xsum_ptr, Me, H, up_q, up_s, 0, moe_I, ts.e_gu.data() + moe_I, 2 * moe_I);
             }
 
             if (is_q4) {
@@ -1748,50 +2881,55 @@ void DirectCpuLlmEngine::forwardTokens(
 
             const std::uint8_t* down_q = e_base + gate_bytes + up_bytes;
             const void* down_s = down_q + down_q_bytes;
-            if (is_q4) {
-              ops::matmulQ4Block64Range(ts.ea_q.data(), ts.ea_s.data(), ts.ea_sum.data(), Me, moe_I, down_q, down_s, fp16_sc, nullptr, 0, H, out_slice, H);
-            } else {
-              ops::matmulQ2Block64Range(ts.ea_q.data(), ts.ea_s.data(), ts.ea_sum.data(), Me, moe_I, down_q, down_s, fp16_sc, nullptr, 0, H, out_slice, H);
-            }
+            runExpertMatmul(ts.ea_q.data(), ts.ea_s.data(), ts.ea_sum.data(), Me, moe_I, down_q, down_s, 0, H, out_slice, H);
+          });
+          team.barrier();
+        }
+
+        team.forRange(M_eff, [&](std::size_t t) {
+          float* dst = sc.branch + t * H;
+          const std::size_t rb = sc.tok_partial_offsets[t];
+          const std::size_t re = sc.tok_partial_offsets[t + 1];
+          for (std::size_t p = rb; p < re; ++p) {
+            const auto& ref = sc.tok_partial_refs[p];
+            ops::vecAccumScaled(dst, sc.moe_partials.data() + ref.partial_idx * H, ref.weight, H);
           }
-        }, active_w);
+        });
+        team.barrier();
+        markEnd(prof_.moe_ms);
       }
 
-      // Parallel lock-free accumulation into branch_.
-      pool_->parallelFor(M, [&](std::size_t t) {
-        float* dst = branch_.data() + t * H;
-        const std::size_t rb = tok_partial_offsets_[t];
-        const std::size_t re = tok_partial_offsets_[t + 1];
-        for (std::size_t p = rb; p < re; ++p) {
-          const auto& ref = tok_partial_refs_[p];
-          ops::vecAccumScaled(dst, moe_partials_.data() + ref.partial_idx * H, ref.weight, H);
-        }
-      }, active_w);
-
-      moe_archive_->recordLayerAccess(l, mem_limit_mb_);
+      // 2i. Fused Post-FFN SkipRMSNorm -> next layer ln1 (or final_ln_) + QuantizeQ8.
+      markStart();
+      if (!is_last) {
+        const auto& next_ly = layers_[l + 1];
+        team.forRange(M, [&](std::size_t t) {
+          float* nrm = sc.normed + t * H;
+          if (next_ly.qkv.kind == QuantKind::Q4) {
+            ops::skipRmsNormQuantizeBlock64EvenOdd(
+                sc.hidden + t * H, sc.branch + t * H, next_ly.ln1, H, eps, nrm,
+                sc.xq_eo.data() + t * H, sc.xs_eo.data() + t * nb_h, sc.xsum8.data() + t * nb_h);
+          } else {
+            ops::skipRmsNormRow(sc.hidden + t * H, sc.branch + t * H, next_ly.ln1, H, eps, nrm);
+            ops::quantizeRowBlock64Mod4(
+                nrm, H, sc.xq_m4.data() + t * H, sc.xs_m4.data() + t * nb_h, sc.xsum2.data() + t * nb_h);
+          }
+        });
+        team.barrier();
+      } else if (num_lm > 0) {
+        team.forRange(num_lm, [&](std::size_t i) {
+          const std::size_t t = prune_last ? i : lm_token_indices[i];
+          float* nrm = sc.normed + t * H;
+          ops::skipRmsNormQuantizeBlock64EvenOdd(
+              resid_ptr + t * H, sc.branch + t * H, final_ln_, H, eps, nrm,
+              sc.xq_eo.data() + t * H, sc.xs_eo.data() + t * nb_h, sc.xsum8.data() + t * nb_h);
+        });
+      }
+      markEnd(prof_.post_ln_ms);
     }
+  });
 
-    // 2i. Fused Post-FFN SkipRMSNorm -> next layer ln1 (or final_ln_) + QuantizeQ8.
-    if (l + 1 < L) {
-      const float* next_ln = layers_[l + 1].ln1;
-      pool_->parallelFor(M, [&](std::size_t t) {
-        float* nrm = normed_.data() + t * H;
-        ops::skipRmsNormQuantizeBlock64EvenOdd(
-            hidden_.data() + t * H, branch_.data() + t * H, next_ln, H, eps, nrm,
-            xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-      }, active_w);
-    } else if (num_lm > 0) {
-      pool_->parallelFor(num_lm, [&](std::size_t i) {
-        const std::size_t t = lm_token_indices[i];
-        float* nrm = normed_.data() + t * H;
-        ops::skipRmsNormQuantizeBlock64EvenOdd(
-            hidden_.data() + t * H, branch_.data() + t * H, final_ln_, H, eps, nrm,
-            xq_eo_.data() + t * H, xs_eo_.data() + t * nb_h, xsum8_.data() + t * nb_h);
-      }, active_w);
-    }
-  }
-
-  // 3. Contiguous Packed N8K8 Shortlist LM Head (grouped by per-token shortlist if mixed).
+  // 3. Contiguous Packed Shortlist LM Head (grouped by per-token shortlist if mixed).
   if (num_lm > 0 && out_next_tokens) {
     bool all_same_shortlist = true;
     for (std::size_t i = 1; i < num_lm; ++i) {
@@ -1809,61 +2947,81 @@ void DirectCpuLlmEngine::forwardTokens(
                             std::size_t sl_len,
                             std::uint64_t sl_hash) {
       const std::size_t gn = group_indices.size();
-      std::vector<const float*> row_fp32(gn);
-      std::vector<const std::int8_t*> row_q(gn);
-      std::vector<const float*> row_s(gn);
-      std::vector<const std::int32_t*> row_sum(gn);
-      std::vector<const std::uint64_t*> row_pen(gn);
-      std::vector<const std::int32_t*> row_extra(gn);
-      std::vector<std::size_t> row_extra_cnt(gn);
-      std::vector<std::int32_t> row_drafts(gn, -1);
-      std::vector<std::int32_t> grp_out(gn);
-      std::vector<float> grp_max(out_max_logits ? gn : 0);
-      std::vector<float> grp_tgt(out_target_logits ? gn : 0);
-      std::vector<float> grp_prob(out_max_probs ? gn : 0);
+      sc.lm_row_fp32.resize(gn);
+      sc.lm_row_q.resize(gn);
+      sc.lm_row_s.resize(gn);
+      sc.lm_row_sum.resize(gn);
+      sc.lm_row_pen.resize(gn);
+      sc.lm_row_extra.resize(gn);
+      sc.lm_row_extra_cnt.resize(gn);
+      sc.lm_row_drafts.assign(gn, -1);
+      sc.lm_grp_out.resize(gn);
+      if (out_max_logits) sc.lm_grp_max.resize(gn);
+      if (out_target_logits) sc.lm_grp_tgt.resize(gn);
+      if (out_max_probs) sc.lm_grp_prob.resize(gn);
 
       for (std::size_t i = 0; i < gn; ++i) {
         const std::size_t src_idx = group_indices[i];
-        const std::size_t tidx = lm_token_indices[src_idx];
-        row_fp32[i] = normed_.data() + tidx * H;
-        row_q[i] = xq_eo_.data() + tidx * H;
-        row_s[i] = xs_eo_.data() + tidx * nb_h;
-        row_sum[i] = xsum8_.data() + tidx * nb_h;
-        row_pen[i] = lm_pen_bits ? lm_pen_bits[src_idx] : nullptr;
-        row_extra[i] = lm_extra_pen ? lm_extra_pen[src_idx] : nullptr;
-        row_extra_cnt[i] = lm_extra_pen_count ? lm_extra_pen_count[src_idx] : 0;
-        if (lm_target_drafts) row_drafts[i] = lm_target_drafts[src_idx];
+        const std::size_t tidx = prune_last_layer ? src_idx : lm_token_indices[src_idx];
+        sc.lm_row_fp32[i] = sc.normed + tidx * H;
+        sc.lm_row_q[i] = sc.xq_eo.data() + tidx * H;
+        sc.lm_row_s[i] = sc.xs_eo.data() + tidx * nb_h;
+        sc.lm_row_sum[i] = sc.xsum8.data() + tidx * nb_h;
+        sc.lm_row_pen[i] = lm_pen_bits ? lm_pen_bits[src_idx] : nullptr;
+        sc.lm_row_extra[i] = lm_extra_pen ? lm_extra_pen[src_idx] : nullptr;
+        sc.lm_row_extra_cnt[i] = lm_extra_pen_count ? lm_extra_pen_count[src_idx] : 0;
+        if (lm_target_drafts) sc.lm_row_drafts[i] = lm_target_drafts[src_idx];
       }
 
-      auto packed_sl = getOrPackShortlist(sl_ptr, sl_len, sl_hash);
-      const auto lm_par = pool_->invoker(has_moe ? pcore_w : pool_->activeWorkersForTokens(gn));
+      const auto p_pack0 = prof ? ProfClk::now() : ProfClk::time_point{};
+      auto packed_sl = getOrPackShortlist(pool, sl_ptr, sl_len, sl_hash);
+      profAdd(prof_.lm_pack_ms, p_pack0);
+
+      const auto p_lm0 = prof ? ProfClk::now() : ProfClk::time_point{};
+      const auto lm_par = pool->invoker(has_moe ? pcore_w : pool->activeWorkersForTokens(gn));
       if (packed_sl) {
-        ops::shortlistLmHeadN8K8Quantized(
-            row_fp32.data(), row_q.data(), row_s.data(), row_sum.data(),
-            row_pen.data(), row_extra.data(), row_extra_cnt.data(), gn,
-            lm_q4_, lm_s_, packed_sl->w_n8k8.data(), packed_sl->w_scales_f16.data(),
-            H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), lm_par,
-            lm_target_drafts ? row_drafts.data() : nullptr,
-            out_max_logits ? grp_max.data() : nullptr,
-            out_target_logits ? grp_tgt.data() : nullptr,
-            out_max_probs ? grp_prob.data() : nullptr);
+#ifdef MTRAN_LLM_HAS_N16_OPS
+        if (packed_sl->is_n16) {
+          ops::shortlistLmHeadN16K8Quantized(
+              sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
+              sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
+              lm_q4_, lm_s_, packed_sl->w_packed_buf.data(), packed_sl->w_scales_f16.data(),
+              H, V, sl_ptr, sl_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
+              lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
+              out_max_logits ? sc.lm_grp_max.data() : nullptr,
+              out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
+              out_max_probs ? sc.lm_grp_prob.data() : nullptr);
+        } else
+#endif
+        {
+          ops::shortlistLmHeadN8K8Quantized(
+              sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
+              sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
+              lm_q4_, lm_s_, packed_sl->w_packed_buf.data(), packed_sl->w_scales_f16.data(),
+              H, V, sl_ptr, sl_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
+              lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
+              out_max_logits ? sc.lm_grp_max.data() : nullptr,
+              out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
+              out_max_probs ? sc.lm_grp_prob.data() : nullptr);
+        }
       } else {
         ops::shortlistLmHeadQ4Quantized(
-            row_fp32.data(), row_q.data(), row_s.data(), row_sum.data(),
-            row_pen.data(), row_extra.data(), row_extra_cnt.data(), gn,
-            lm_q4_, lm_s_, H, V, sl_ptr, sl_len, rep_penalty, grp_out.data(), lm_par,
-            lm_target_drafts ? row_drafts.data() : nullptr,
-            out_max_logits ? grp_max.data() : nullptr,
-            out_target_logits ? grp_tgt.data() : nullptr,
-            out_max_probs ? grp_prob.data() : nullptr);
+            sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
+            sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
+            lm_q4_, lm_s_, H, V, sl_ptr, sl_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
+            lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
+            out_max_logits ? sc.lm_grp_max.data() : nullptr,
+            out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
+            out_max_probs ? sc.lm_grp_prob.data() : nullptr);
       }
+      profAdd(prof_.lm_head_ms, p_lm0);
 
       for (std::size_t i = 0; i < gn; ++i) {
         const std::size_t src_idx = group_indices[i];
-        out_next_tokens[src_idx] = grp_out[i];
-        if (out_max_logits) out_max_logits[src_idx] = grp_max[i];
-        if (out_target_logits) out_target_logits[src_idx] = grp_tgt[i];
-        if (out_max_probs) out_max_probs[src_idx] = grp_prob[i];
+        out_next_tokens[src_idx] = sc.lm_grp_out[i];
+        if (out_max_logits) out_max_logits[src_idx] = sc.lm_grp_max[i];
+        if (out_target_logits) out_target_logits[src_idx] = sc.lm_grp_tgt[i];
+        if (out_max_probs) out_max_probs[src_idx] = sc.lm_grp_prob[i];
       }
     };
 
@@ -1892,23 +3050,30 @@ void DirectCpuLlmEngine::forwardTokens(
       }
     }
   }
+
+  if (prof) {
+    profAdd(prof_.fwd_total_ms, p_fwd0);
+    prof_.fwd_calls++;
+    prof_.total_tokens += M;
+  }
 }
 
-LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
+LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
+    SpinBarrierPool* pool,
+    EngineScratch& sc,
     const LlmBatchTranslateRequest& req,
+    const std::size_t* slot_indices,
+    std::size_t num_items,
     const std::vector<std::int32_t>* item0_penalized_ids) {
-  if (!initialized_) throw std::runtime_error("LLM session is closed");
-  if (req.items.empty()) throw std::invalid_argument("translateBatch requires non-empty items");
-
-  SpinBarrierPool::MainPinGuard pin_guard(pool_.get());
+  SpinBarrierPool::MainPinGuard pin_guard(pool);
   struct SpinGuard {
     SpinBarrierPool* p;
-    explicit SpinGuard(SpinBarrierPool* pool, bool ecores) : p(pool) { if (p) p->setSpinning(true, ecores); }
+    explicit SpinGuard(SpinBarrierPool* pl, bool ecores) : p(pl) { if (p) p->setSpinning(true, ecores); }
     ~SpinGuard() { if (p) p->setSpinning(false, false); }
-  } spin_guard(pool_.get(), (!moe_archive_) && req.items.size() >= 12);
+  } spin_guard(pool, (!moe_archive_) && num_items >= 12);
 
   const auto t_start = std::chrono::steady_clock::now();
-  const std::size_t B = req.items.size();
+  const std::size_t B = num_items;
   const std::size_t spec_k_max = std::clamp<std::size_t>(req.specDraftLen, 0, 64);
   const float rep_penalty = req.repetitionPenalty > 0.0f
       ? req.repetitionPenalty
@@ -1922,50 +3087,40 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   const float strict_m = (eff_strict_margin > 0.0f) ? eff_strict_margin : eff_judge_margin;
   const float uncertain_m = (eff_uncertain_margin > 0.0f) ? eff_uncertain_margin : eff_judge_margin;
   const bool use_judge = (eff_judge_margin > 0.0f) || use_adaptive;
+  const bool track_probs = use_adaptive || req.collectProbs;
   const float eff_moe_thresh = req.moeTopKThreshold < 1.0f ? req.moeTopKThreshold : moe_topk_threshold_;
   const int eff_moe_min_k = req.moeMinTopK > 0 ? req.moeMinTopK : moe_min_topk_;
+  const int eff_exit_layer = req.exitLayer > 0 ? req.exitLayer : default_exit_layer_;
 
-  // Resolve per-item prefixes, suffixes, and shortlists.
   std::vector<std::vector<std::int32_t>> eff_prefixes(B);
   std::vector<std::vector<std::int32_t>> eff_suffixes(B);
   std::vector<std::vector<std::int32_t>> eff_shortlists(B);
   std::vector<std::uint64_t> eff_shortlist_hashes(B, 0);
 
   for (std::size_t i = 0; i < B; ++i) {
-    const auto& src_pre = !req.items[i].prefixIds.empty() ? req.items[i].prefixIds : req.sharedPrefixIds;
+    const auto& item = req.items[slot_indices[i]];
+    const auto& src_pre = !item.prefixIds.empty() ? item.prefixIds : req.sharedPrefixIds;
     eff_prefixes[i].reserve(src_pre.size());
     for (auto v : src_pre) eff_prefixes[i].push_back(static_cast<std::int32_t>(v));
 
-    if (req.items[i].suffixIds.empty() && eff_prefixes[i].empty()) {
+    if (item.suffixIds.empty() && eff_prefixes[i].empty()) {
       throw std::invalid_argument("translateBatch item has empty suffixIds with empty prefixIds");
     }
-    eff_suffixes[i].reserve(req.items[i].suffixIds.size());
-    for (auto v : req.items[i].suffixIds) eff_suffixes[i].push_back(static_cast<std::int32_t>(v));
+    eff_suffixes[i].reserve(item.suffixIds.size());
+    for (auto v : item.suffixIds) eff_suffixes[i].push_back(static_cast<std::int32_t>(v));
 
     if (eff_suffixes[i].empty()) {
       eff_suffixes[i].push_back(eff_prefixes[i].back());
       eff_prefixes[i].pop_back();
     }
 
-    const auto& src_sl = !req.items[i].shortlistIds.empty() ? req.items[i].shortlistIds : req.shortlistIds;
+    const auto& src_sl = !item.shortlistIds.empty() ? item.shortlistIds : req.shortlistIds;
     eff_shortlists[i] = src_sl;
     eff_shortlist_hashes[i] = src_sl.empty() ? 0 : gpu::hashPrefix32(src_sl);
   }
 
-  std::size_t max_prefix_len = 0;
-  std::size_t max_suffix_decode = 0;
-  std::size_t total_prompt = 0;
-  for (std::size_t i = 0; i < B; ++i) {
-    total_prompt += eff_prefixes[i].size() + eff_suffixes[i].size();
-    max_prefix_len = std::max(max_prefix_len, eff_prefixes[i].size());
-    max_suffix_decode = std::max(max_suffix_decode,
-        eff_suffixes[i].size() + std::max<std::size_t>(1, req.items[i].maxNewTokens) + spec_k_max + 4);
-  }
-  ensureKvSlotsAndSeq(B, std::max(max_prefix_len, max_suffix_decode));
-
   LlmBatchTranslateResult res;
   res.tokens.resize(B);
-  res.stats.promptTokens = total_prompt;
 
   const std::size_t V = static_cast<std::size_t>(cfg_.vocabSize);
   const std::size_t bitset_words = (V + 63) / 64;
@@ -1975,45 +3130,49 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
       bits[static_cast<std::size_t>(tok) >> 6] |= (std::uint64_t{1} << (tok & 63));
     }
   };
-  if (item0_penalized_ids) {
+  if (item0_penalized_ids && B > 0) {
     for (std::int32_t tok : *item0_penalized_ids) markBit(slot_pen_bits[0], tok);
   }
 
-  // Deduplicate and resolve shared read-only prefix KV pages across all items (zero memcpy).
+  // Deduplicate and resolve shared read-only prefix KV pages across shard items.
   bool any_prefix = false;
   bool all_prefix_hit = true;
   for (std::size_t i = 0; i < B; ++i) {
-    slot_prefixes_[i].reset();
-    slot_prefix_lens_[i] = 0;
+    const std::size_t sl_id = slot_indices[i];
+    res.stats.promptTokens += eff_prefixes[i].size() + eff_suffixes[i].size();
+    slot_prefixes_[sl_id].reset();
+    slot_prefix_lens_[sl_id] = 0;
   }
   for (std::size_t i = 0; i < B; ++i) {
-    if (eff_prefixes[i].empty() || slot_prefixes_[i]) continue;
+    const std::size_t sl_id = slot_indices[i];
+    if (eff_prefixes[i].empty() || slot_prefixes_[sl_id]) continue;
     any_prefix = true;
     const std::uint64_t h = gpu::hashPrefix32(eff_prefixes[i]);
     auto entry = prefix_cache_capacity_ > 0 ? lookupPrefix(eff_prefixes[i], h) : nullptr;
     if (!entry) {
       all_prefix_hit = false;
       const std::size_t plen = eff_prefixes[i].size();
-      slot_prefixes_[0].reset();
-      slot_prefix_lens_[0] = 0;
+      slot_prefixes_[sl_id].reset();
+      slot_prefix_lens_[sl_id] = 0;
       std::vector<std::int64_t> ppos(plen);
-      std::vector<std::size_t> pslot(plen, 0);
+      std::vector<std::size_t> pslot(plen, sl_id);
       std::vector<std::size_t> pwpos(plen);
       for (std::size_t p = 0; p < plen; ++p) {
         ppos[p] = static_cast<std::int64_t>(p);
         pwpos[p] = p;
       }
-      forwardTokens(eff_prefixes[i].data(), ppos.data(), pslot.data(), pwpos.data(), plen,
+      forwardTokens(pool, sc, eff_prefixes[i].data(), ppos.data(), pslot.data(), pwpos.data(), plen,
                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-                    rep_penalty, eff_moe_thresh, eff_moe_min_k, nullptr, nullptr, nullptr);
+                    rep_penalty, eff_moe_thresh, eff_moe_min_k, eff_exit_layer, nullptr, nullptr, nullptr);
       res.stats.forwardCalls++;
-      entry = capturePrefixFromSlot(0, eff_prefixes[i], h);
+      entry = capturePrefixFromSlot(sl_id, eff_prefixes[i], h);
       if (prefix_cache_capacity_ > 0) insertPrefix(entry);
     }
     for (std::size_t j = i; j < B; ++j) {
       if (eff_prefixes[j] == eff_prefixes[i]) {
-        slot_prefixes_[j] = entry;
-        slot_prefix_lens_[j] = eff_prefixes[j].size();
+        const std::size_t j_sl = slot_indices[j];
+        slot_prefixes_[j_sl] = entry;
+        slot_prefix_lens_[j_sl] = eff_prefixes[j].size();
         for (std::int32_t tok : eff_prefixes[j]) markBit(slot_pen_bits[j], tok);
       }
     }
@@ -2026,11 +3185,11 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   auto is_stop = [&](std::int32_t tok) { return tok == eos_id || stop_set.count(tok) != 0; };
 
   std::vector<CpuDraftMatcher> matchers(B);
-  for (std::size_t i = 0; i < B; ++i) matchers[i].reset(req.items[i].draftIds);
+  for (std::size_t i = 0; i < B; ++i) matchers[i].reset(req.items[slot_indices[i]].draftIds);
 
-  // Packed multi-sequence suffix prefill (+ optional 1-shot Bergamot draft verification on step 0).
-  const std::size_t prefill_eff_k = (B >= 6) ? 0 : spec_k_max;
-  const bool do_oneshot = req.oneShotDraftPrefill && (B <= 4) && (prefill_eff_k > 0);
+  // All-batch 1-shot Bergamot draft verification controlled by request flags / TS.
+  const std::size_t prefill_eff_k = spec_k_max;
+  const bool do_oneshot = req.oneShotDraftPrefill && (prefill_eff_k > 0);
 
   std::vector<std::int32_t> pack_toks;
   std::vector<std::int64_t> pack_pos;
@@ -2049,41 +3208,45 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   std::vector<std::vector<std::int32_t>> item_oneshot_drafts(B);
 
   for (std::size_t i = 0; i < B; ++i) {
+    const auto& item = req.items[slot_indices[i]];
+    const std::size_t sl_id = slot_indices[i];
     const std::size_t plen = eff_prefixes[i].size();
     const auto& suf = eff_suffixes[i];
     const std::size_t item_pack_start = pack_toks.size();
     for (std::size_t j = 0; j < suf.size(); ++j) {
       pack_toks.push_back(suf[j]);
       pack_pos.push_back(static_cast<std::int64_t>(plen + j));
-      pack_slot.push_back(i);
+      pack_slot.push_back(sl_id);
       pack_wpos.push_back(plen + j);
     }
 
     std::size_t k0 = 0;
-    if (do_oneshot && !req.items[i].draftIds.empty() && req.items[i].maxNewTokens > 1) {
-      const std::size_t max_k0 = std::min({prefill_eff_k, req.items[i].draftIds.size(), req.items[i].maxNewTokens - 1});
+    if (do_oneshot && !item.draftIds.empty() && item.maxNewTokens > 1) {
+      const std::size_t max_k0 = std::min({prefill_eff_k, item.draftIds.size(), item.maxNewTokens - 1});
       for (std::size_t d = 0; d < max_k0; ++d) {
-        const std::int32_t dt = static_cast<std::int32_t>(req.items[i].draftIds[d]);
+        const std::int32_t dt = static_cast<std::int32_t>(item.draftIds[d]);
         if (is_stop(dt)) break;
         item_oneshot_drafts[i].push_back(dt);
         pack_toks.push_back(dt);
         pack_pos.push_back(static_cast<std::int64_t>(plen + suf.size() + d));
-        pack_slot.push_back(i);
+        pack_slot.push_back(sl_id);
         pack_wpos.push_back(plen + suf.size() + d);
       }
       k0 = item_oneshot_drafts[i].size();
     }
     item_k0[i] = k0;
     item_lm_off[i] = pack_lm_idx.size();
-    for (std::size_t m = 0; m < 1 + k0; ++m) {
-      pack_lm_idx.push_back(item_pack_start + suf.size() - 1 + m);
-      pack_lm_pens.push_back(slot_pen_bits[i].data());
-      pack_lm_extra_tok_offsets.push_back(item_pack_start);
-      pack_lm_extra_cnts.push_back(suf.size() + m);
-      pack_lm_sl.push_back(eff_shortlists[i].empty() ? nullptr : eff_shortlists[i].data());
-      pack_lm_sl_len.push_back(eff_shortlists[i].size());
-      pack_lm_sl_hash.push_back(eff_shortlist_hashes[i]);
-      pack_lm_target_draft.push_back(m < k0 ? item_oneshot_drafts[i][m] : -1);
+    if (item.maxNewTokens > 0) {
+      for (std::size_t m = 0; m < 1 + k0; ++m) {
+        pack_lm_idx.push_back(item_pack_start + suf.size() - 1 + m);
+        pack_lm_pens.push_back(slot_pen_bits[i].data());
+        pack_lm_extra_tok_offsets.push_back(item_pack_start);
+        pack_lm_extra_cnts.push_back(suf.size() + m);
+        pack_lm_sl.push_back(eff_shortlists[i].empty() ? nullptr : eff_shortlists[i].data());
+        pack_lm_sl_len.push_back(eff_shortlists[i].size());
+        pack_lm_sl_hash.push_back(eff_shortlist_hashes[i]);
+        pack_lm_target_draft.push_back(m < k0 ? item_oneshot_drafts[i][m] : -1);
+      }
     }
     past_lens[i] = plen + suf.size();
   }
@@ -2097,20 +3260,30 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   std::vector<std::int32_t> prefill_next(total_prefill_lm, 0);
   std::vector<float> prefill_max_logits(use_judge ? total_prefill_lm : 0, 0.0f);
   std::vector<float> prefill_tgt_logits(use_judge ? total_prefill_lm : 0, 0.0f);
-  std::vector<float> prefill_max_probs(use_adaptive ? total_prefill_lm : 0, 1.0f);
+  std::vector<float> prefill_max_probs(track_probs ? total_prefill_lm : 0, 1.0f);
 
   forwardTokens(
+      pool, sc,
       pack_toks.data(), pack_pos.data(), pack_slot.data(), pack_wpos.data(), pack_toks.size(),
       pack_lm_idx.data(), pack_lm_pens.data(), pack_lm_extras.data(), pack_lm_extra_cnts.data(),
       pack_lm_sl.data(), pack_lm_sl_len.data(), pack_lm_sl_hash.data(),
       use_judge ? pack_lm_target_draft.data() : nullptr,
-      total_prefill_lm, rep_penalty, eff_moe_thresh, eff_moe_min_k,
+      total_prefill_lm, rep_penalty, eff_moe_thresh, eff_moe_min_k, eff_exit_layer,
       prefill_next.data(),
       use_judge ? prefill_max_logits.data() : nullptr,
       use_judge ? prefill_tgt_logits.data() : nullptr,
-      use_adaptive ? prefill_max_probs.data() : nullptr);
+      track_probs ? prefill_max_probs.data() : nullptr);
   res.stats.forwardCalls++;
   res.stats.ttftMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+
+  double sum_max_prob = 0.0;
+  std::size_t cnt_max_prob = 0;
+  double min_max_prob = 1.0;
+  auto recordProb = [&](float p) {
+    sum_max_prob += static_cast<double>(p);
+    min_max_prob = std::min(min_max_prob, static_cast<double>(p));
+    ++cnt_max_prob;
+  };
 
   std::vector<std::int32_t> cur_toks(B, 0);
   std::vector<std::size_t> active_slots;
@@ -2122,27 +3295,31 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   };
 
   for (std::size_t i = 0; i < B; ++i) {
+    const auto& item = req.items[slot_indices[i]];
+    if (item.maxNewTokens == 0) continue;
     for (std::int32_t tok : eff_suffixes[i]) markBit(slot_pen_bits[i], tok);
     const std::size_t lm_off = item_lm_off[i];
     const std::size_t k0 = item_k0[i];
     std::size_t accepted = 0;
     std::int32_t bonus_tok = prefill_next[lm_off];
+    if (track_probs && lm_off < prefill_max_probs.size()) recordProb(prefill_max_probs[lm_off]);
     for (std::size_t j = 0; j < k0; ++j) {
       const std::int32_t dt = item_oneshot_drafts[i][j];
       const bool exact_ok = (prefill_next[lm_off + j] == dt);
-      const float eff_m = use_judge ? evalMargin(use_adaptive ? prefill_max_probs[lm_off + j] : 1.0f) : 0.0f;
+      const float eff_m = use_judge ? evalMargin(track_probs ? prefill_max_probs[lm_off + j] : 1.0f) : 0.0f;
       const bool judge_ok = !exact_ok && eff_m > 0.0f &&
                             prefill_tgt_logits[lm_off + j] >= prefill_max_logits[lm_off + j] - eff_m;
       if (exact_ok || judge_ok) {
         ++accepted;
         bonus_tok = prefill_next[lm_off + j + 1];
+        if (track_probs && lm_off + j + 1 < prefill_max_probs.size()) recordProb(prefill_max_probs[lm_off + j + 1]);
       } else {
         bonus_tok = prefill_next[lm_off + j];
         break;
       }
     }
     const bool full_pass_done =
-        eff_full_pass && k0 > 0 && accepted == k0 && k0 == req.items[i].draftIds.size();
+        eff_full_pass && k0 > 0 && accepted == k0 && k0 == item.draftIds.size();
     if (k0 > 0) {
       past_lens[i] += accepted;
       for (std::size_t j = 0; j < accepted; ++j) {
@@ -2154,7 +3331,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
     }
     if (!full_pass_done) {
       cur_toks[i] = bonus_tok;
-      if (!is_stop(bonus_tok) && res.tokens[i].size() < req.items[i].maxNewTokens) {
+      if (!is_stop(bonus_tok) && res.tokens[i].size() < item.maxNewTokens) {
         active_slots.push_back(i);
       }
     }
@@ -2162,6 +3339,8 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
 
   std::vector<std::vector<std::int32_t>> slot_drafts(B);
   std::vector<bool> slot_from_bergamot(B, false);
+  std::vector<std::size_t> run_slots;
+  run_slots.reserve(B);
   std::vector<std::int32_t> step_toks, step_next;
   std::vector<std::int64_t> step_pos;
   std::vector<std::size_t> step_slot, step_wpos, step_lm_idx, step_lm_extra_cnt;
@@ -2171,6 +3350,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   std::vector<std::size_t> step_lm_sl_len;
   std::vector<std::uint64_t> step_lm_sl_hash;
   std::vector<std::int32_t> step_lm_target_draft;
+  std::vector<const std::int32_t*> step_lm_extra;
   std::vector<std::size_t> slot_step_offset(B);
   std::vector<std::size_t> slot_step_len(B);
   std::vector<float> step_max_logits, step_tgt_logits, step_max_probs;
@@ -2188,20 +3368,19 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
     step_lm_sl_len.clear();
     step_lm_sl_hash.clear();
     step_lm_target_draft.clear();
+    run_slots.clear();
 
-    // Adaptive K(B): disable speculative drafting when active_slots >= 6 on CPU.
-    const std::size_t eff_k_max = (active_slots.size() >= 6) ? 0 : spec_k_max;
+    const std::size_t eff_k_max = spec_k_max;
 
-    std::vector<std::size_t> run_slots;
-    run_slots.reserve(active_slots.size());
     for (std::size_t s : active_slots) {
+      const auto& item = req.items[slot_indices[s]];
       const std::int32_t prev_tok = res.tokens[s].empty() ? 0 : res.tokens[s].back();
       const bool has_prev = !res.tokens[s].empty();
       res.tokens[s].push_back(cur_toks[s]);
-      if (res.tokens[s].size() >= req.items[s].maxNewTokens) continue;
+      if (res.tokens[s].size() >= item.maxNewTokens) continue;
       run_slots.push_back(s);
 
-      const std::size_t rem = req.items[s].maxNewTokens - res.tokens[s].size();
+      const std::size_t rem = item.maxNewTokens - res.tokens[s].size();
       const std::size_t k_budget = std::min(eff_k_max, rem);
       slot_drafts[s].clear();
       slot_from_bergamot[s] = false;
@@ -2210,7 +3389,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
         slot_from_bergamot[s] = matchers[s].propose(
             prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s], allow_skip1);
       }
-      if (slot_drafts[s].empty() && k_budget > 0 && req.ngramSpeculative && active_slots.size() <= 4) {
+      if (slot_drafts[s].empty() && k_budget > 0 && req.ngramSpeculative) {
         gpu::findNgramDraft32(eff_suffixes[s], res.tokens[s], k_budget, eos_id, stop_set, slot_drafts[s]);
       }
     }
@@ -2218,18 +3397,19 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
     if (run_slots.empty()) break;
 
     for (std::size_t s : run_slots) {
+      const std::size_t sl_id = slot_indices[s];
       const std::size_t K = slot_drafts[s].size();
       const std::size_t off = step_toks.size();
       slot_step_offset[s] = off;
       slot_step_len[s] = 1 + K;
       step_toks.push_back(cur_toks[s]);
       step_pos.push_back(static_cast<std::int64_t>(past_lens[s]));
-      step_slot.push_back(s);
+      step_slot.push_back(sl_id);
       step_wpos.push_back(past_lens[s]);
       for (std::size_t i = 0; i < K; ++i) {
         step_toks.push_back(slot_drafts[s][i]);
         step_pos.push_back(static_cast<std::int64_t>(past_lens[s] + 1 + i));
-        step_slot.push_back(s);
+        step_slot.push_back(sl_id);
         step_wpos.push_back(past_lens[s] + 1 + i);
       }
     }
@@ -2251,7 +3431,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
       }
     }
 
-    std::vector<const std::int32_t*> step_lm_extra(total_step_tokens);
+    step_lm_extra.resize(total_step_tokens);
     for (std::size_t i = 0; i < total_step_tokens; ++i) {
       step_lm_extra[i] = step_toks.data() + step_lm_extra_offs[i];
     }
@@ -2260,35 +3440,39 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
     if (use_judge) {
       step_max_logits.resize(total_step_tokens);
       step_tgt_logits.resize(total_step_tokens);
-      if (use_adaptive) step_max_probs.resize(total_step_tokens);
     }
+    if (track_probs) step_max_probs.resize(total_step_tokens);
 
     forwardTokens(
+        pool, sc,
         step_toks.data(), step_pos.data(), step_slot.data(), step_wpos.data(), total_step_tokens,
         step_lm_idx.data(), step_lm_pen.data(), step_lm_extra.data(), step_lm_extra_cnt.data(),
         step_lm_sl.data(), step_lm_sl_len.data(), step_lm_sl_hash.data(),
         use_judge ? step_lm_target_draft.data() : nullptr,
-        total_step_tokens, rep_penalty, eff_moe_thresh, eff_moe_min_k,
+        total_step_tokens, rep_penalty, eff_moe_thresh, eff_moe_min_k, eff_exit_layer,
         step_next.data(),
         use_judge ? step_max_logits.data() : nullptr,
         use_judge ? step_tgt_logits.data() : nullptr,
-        use_adaptive ? step_max_probs.data() : nullptr);
+        track_probs ? step_max_probs.data() : nullptr);
     res.stats.forwardCalls++;
 
     active_slots.clear();
     for (std::size_t s : run_slots) {
+      const auto& item = req.items[slot_indices[s]];
       const std::size_t off = slot_step_offset[s];
       const std::size_t K = slot_drafts[s].size();
       std::size_t accepted = 0;
       std::int32_t bonus_tok = step_next[off];
+      if (track_probs) recordProb(step_max_probs[off]);
       for (std::size_t i = 0; i < K; ++i) {
         const bool exact_ok = (step_next[off + i] == slot_drafts[s][i]);
-        const float eff_m = use_judge ? evalMargin(use_adaptive ? step_max_probs[off + i] : 1.0f) : 0.0f;
+        const float eff_m = use_judge ? evalMargin(track_probs ? step_max_probs[off + i] : 1.0f) : 0.0f;
         const bool judge_ok = !exact_ok && eff_m > 0.0f &&
                               step_tgt_logits[off + i] >= step_max_logits[off + i] - eff_m;
         if (exact_ok || judge_ok) {
           ++accepted;
           bonus_tok = step_next[off + i + 1];
+          if (track_probs) recordProb(step_max_probs[off + i + 1]);
         } else {
           bonus_tok = step_next[off + i];
           break;
@@ -2300,7 +3484,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
       res.stats.acceptedDraftTokens += accepted;
       if (slot_from_bergamot[s]) matchers[s].advance(accepted);
       cur_toks[s] = bonus_tok;
-      if (!is_stop(bonus_tok) && res.tokens[s].size() < req.items[s].maxNewTokens) {
+      if (!is_stop(bonus_tok) && res.tokens[s].size() < item.maxNewTokens) {
         active_slots.push_back(s);
       }
     }
@@ -2308,6 +3492,162 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
 
   for (std::size_t i = 0; i < B; ++i) res.stats.generatedTokens += res.tokens[i].size();
   res.stats.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  res.stats.meanMaxProb = cnt_max_prob > 0 ? (sum_max_prob / static_cast<double>(cnt_max_prob)) : 0.0;
+  res.stats.minMaxProb = cnt_max_prob > 0 ? min_max_prob : 1.0;
+  return res;
+}
+
+LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
+    const LlmBatchTranslateRequest& req,
+    const std::vector<std::int32_t>* item0_penalized_ids) {
+  if (!initialized_) throw std::runtime_error("LLM session is closed");
+  if (req.items.empty()) throw std::invalid_argument("translateBatch requires non-empty items");
+
+  const auto t_start = std::chrono::steady_clock::now();
+  if (profile_enabled_) prof_.reset();
+
+  const std::size_t B = req.items.size();
+  const std::size_t spec_k_max = std::clamp<std::size_t>(req.specDraftLen, 0, 64);
+
+  std::size_t max_prefix_len = 0;
+  std::size_t max_suffix_decode = 0;
+  for (std::size_t i = 0; i < B; ++i) {
+    const auto& src_pre = !req.items[i].prefixIds.empty() ? req.items[i].prefixIds : req.sharedPrefixIds;
+    max_prefix_len = std::max(max_prefix_len, src_pre.size());
+    max_suffix_decode = std::max(max_suffix_decode,
+        req.items[i].suffixIds.size() + std::max<std::size_t>(1, req.items[i].maxNewTokens) + spec_k_max + 4);
+  }
+  ensureKvSlotsAndSeq(B, std::max(max_prefix_len, max_suffix_decode));
+
+  const bool have_dual_ccd = (ccd_pools_.size() >= 2);
+  const bool use_ccd_shard = have_dual_ccd && (B >= 2) && (ccd_shard_mode_ != 0);
+
+  if (use_ccd_shard) {
+    const std::size_t S = ccd_pools_.size();
+    std::vector<std::size_t> order(B);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      const std::size_t la = req.items[a].suffixIds.size() + req.items[a].draftIds.size();
+      const std::size_t lb = req.items[b].suffixIds.size() + req.items[b].draftIds.size();
+      return la > lb;
+    });
+
+    std::vector<std::vector<std::size_t>> shard_slots(S);
+    std::vector<std::size_t> shard_load(S, 0);
+    for (std::size_t idx : order) {
+      std::size_t best_s = 0;
+      for (std::size_t s = 1; s < S; ++s) {
+        if (shard_load[s] < shard_load[best_s]) best_s = s;
+      }
+      shard_slots[best_s].push_back(idx);
+      shard_load[best_s] += req.items[idx].suffixIds.size() + req.items[idx].draftIds.size() + 1;
+    }
+
+    // Warm shared prefix on shard 0 first if all items share a single prefix and cache misses.
+    if (!req.sharedPrefixIds.empty() && prefix_cache_capacity_ > 0) {
+      std::vector<std::int32_t> shared_p;
+      shared_p.reserve(req.sharedPrefixIds.size());
+      for (auto v : req.sharedPrefixIds) shared_p.push_back(static_cast<std::int32_t>(v));
+      const std::uint64_t h = gpu::hashPrefix32(shared_p);
+      if (!lookupPrefix(shared_p, h)) {
+        const std::size_t plen = shared_p.size();
+        slot_prefixes_[0].reset();
+        slot_prefix_lens_[0] = 0;
+        std::vector<std::int64_t> ppos(plen);
+        std::vector<std::size_t> pslot(plen, 0);
+        std::vector<std::size_t> pwpos(plen);
+        for (std::size_t p = 0; p < plen; ++p) {
+          ppos[p] = static_cast<std::int64_t>(p);
+          pwpos[p] = p;
+        }
+        const float rp = req.repetitionPenalty > 0.0f
+            ? req.repetitionPenalty
+            : (cfg_.recommendedRepetitionPenalty > 0.0f ? cfg_.recommendedRepetitionPenalty : 1.0f);
+        const float emt = req.moeTopKThreshold < 1.0f ? req.moeTopKThreshold : moe_topk_threshold_;
+        const int emk = req.moeMinTopK > 0 ? req.moeMinTopK : moe_min_topk_;
+        const int exl = req.exitLayer > 0 ? req.exitLayer : default_exit_layer_;
+        forwardTokens(ccd_pools_[0].get(), scratches_[0], shared_p.data(), ppos.data(), pslot.data(), pwpos.data(), plen,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                      rp, emt, emk, exl, nullptr, nullptr, nullptr);
+        insertPrefix(capturePrefixFromSlot(0, shared_p, h));
+      }
+    }
+
+    std::vector<LlmBatchTranslateResult> shard_res(S);
+    std::vector<std::thread> shard_threads;
+    shard_threads.reserve(S - 1);
+    for (std::size_t s = 1; s < S; ++s) {
+      if (shard_slots[s].empty()) continue;
+      shard_threads.emplace_back([&, s] {
+        shard_res[s] = translateBatchShard(
+            ccd_pools_[s].get(), scratches_[s], req,
+            shard_slots[s].data(), shard_slots[s].size(), nullptr);
+      });
+    }
+    if (!shard_slots[0].empty()) {
+      const std::vector<std::int32_t>* p0 = nullptr;
+      for (std::size_t idx : shard_slots[0]) {
+        if (idx == 0) p0 = item0_penalized_ids;
+      }
+      shard_res[0] = translateBatchShard(
+          ccd_pools_[0].get(), scratches_[0], req,
+          shard_slots[0].data(), shard_slots[0].size(), p0);
+    }
+    for (auto& t : shard_threads) {
+      if (t.joinable()) t.join();
+    }
+
+    LlmBatchTranslateResult res;
+    res.tokens.resize(B);
+    res.stats.prefixHit = true;
+    bool any_hit = false;
+    double prob_w_sum = 0.0;
+    std::size_t prob_w_cnt = 0;
+    double min_p = 1.0;
+
+    for (std::size_t s = 0; s < S; ++s) {
+      if (shard_slots[s].empty()) continue;
+      const auto& sr = shard_res[s];
+      for (std::size_t j = 0; j < shard_slots[s].size(); ++j) {
+        res.tokens[shard_slots[s][j]] = std::move(sr.tokens[j]);
+      }
+      res.stats.prefixHit = res.stats.prefixHit && sr.stats.prefixHit;
+      any_hit = any_hit || sr.stats.prefixHit;
+      res.stats.forwardCalls = std::max(res.stats.forwardCalls, sr.stats.forwardCalls);
+      res.stats.promptTokens += sr.stats.promptTokens;
+      res.stats.generatedTokens += sr.stats.generatedTokens;
+      res.stats.acceptedDraftTokens += sr.stats.acceptedDraftTokens;
+      res.stats.ttftMs = std::max(res.stats.ttftMs, sr.stats.ttftMs);
+      if (sr.stats.meanMaxProb > 0.0) {
+        prob_w_sum += sr.stats.meanMaxProb * static_cast<double>(sr.stats.generatedTokens);
+        prob_w_cnt += sr.stats.generatedTokens;
+        min_p = std::min(min_p, sr.stats.minMaxProb);
+      }
+    }
+    res.stats.prefixHit = any_hit && res.stats.prefixHit;
+    res.stats.meanMaxProb = prob_w_cnt > 0 ? (prob_w_sum / static_cast<double>(prob_w_cnt)) : 0.0;
+    res.stats.minMaxProb = prob_w_cnt > 0 ? min_p : 1.0;
+    res.stats.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    return res;
+  }
+
+  std::vector<std::size_t> identity_slots(B);
+  std::iota(identity_slots.begin(), identity_slots.end(), 0);
+  SpinBarrierPool* active_pool = pool_.get();
+  if (have_dual_ccd && B == 1 && (b1_single_ccd_ == 1 || (b1_single_ccd_ < 0 && !moe_archive_))) {
+    active_pool = ccd_pools_[0].get();
+  }
+  auto res = translateBatchShard(active_pool, scratches_[0], req, identity_slots.data(), B, item0_penalized_ids);
+
+  if (profile_enabled_) {
+    std::fprintf(stderr,
+        "[CPU_PROF] B=%zu fwd=%zu toks=%zu total=%.2fms fwd_sum=%.2fms | "
+        "emb=%.2f qkv=%.2f rope=%.2f gqa=%.2f q_attn=%.2f o=%.2f ln2=%.2f gu=%.2f swi=%.2f d=%.2f moe=%.2f post_ln=%.2f lm_pack=%.2f lm_head=%.2f\n",
+        B, prof_.fwd_calls, prof_.total_tokens, res.stats.totalMs, prof_.fwd_total_ms,
+        prof_.emb_ms, prof_.qkv_ms, prof_.rope_ms, prof_.gqa_ms, prof_.q_attn_ms,
+        prof_.o_ms, prof_.ln2_ms, prof_.gu_ms, prof_.swiglu_ms, prof_.d_ms,
+        prof_.moe_ms, prof_.post_ln_ms, prof_.lm_pack_ms, prof_.lm_head_ms);
+  }
   return res;
 }
 
@@ -2330,6 +3670,8 @@ LlmTranslateResult DirectCpuLlmEngine::translate(const LlmTranslateRequest& req)
   breq.specJudgeStrictMargin = req.specJudgeStrictMargin;
   breq.specJudgeUncertainMargin = req.specJudgeUncertainMargin;
   breq.specFullPassAccept = req.specFullPassAccept;
+  breq.exitLayer = req.exitLayer;
+  breq.collectProbs = req.collectProbs;
   LlmBatchTranslateItem item;
   item.suffixIds = req.suffixIds;
   item.draftIds = req.draftIds;
@@ -2347,6 +3689,8 @@ LlmTranslateResult DirectCpuLlmEngine::translate(const LlmTranslateRequest& req)
   res.stats.speculativeSteps = bres.stats.forwardCalls > 0 ? bres.stats.forwardCalls - 1 : 0;
   res.stats.ttftMs = bres.stats.ttftMs;
   res.stats.totalMs = bres.stats.totalMs;
+  res.stats.meanMaxProb = bres.stats.meanMaxProb;
+  res.stats.minMaxProb = bres.stats.minMaxProb;
   return res;
 }
 
