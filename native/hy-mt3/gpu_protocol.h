@@ -767,15 +767,19 @@ inline void sendFrameErr(const std::string& msg) {
   if (!msg.empty()) writeExactFd(1, msg.data(), msg.size());
 }
 
-inline std::uint64_t hashPrefix32(const std::vector<std::int32_t>& ids) noexcept {
+inline std::uint64_t hashPrefix32(const std::int32_t* ids, std::size_t count) noexcept {
   std::uint64_t h = 14695981039346656037ULL;
-  for (std::int32_t id : ids) {
-    std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(id));
+  for (std::size_t i = 0; i < count; ++i) {
+    std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(ids[i]));
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     h ^= x;
     h *= 1099511628211ULL;
   }
   return h;
+}
+
+inline std::uint64_t hashPrefix32(const std::vector<std::int32_t>& ids) noexcept {
+  return hashPrefix32(ids.data(), ids.size());
 }
 
 inline void findNgramDraft32(

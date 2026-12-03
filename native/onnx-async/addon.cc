@@ -1474,6 +1474,19 @@ bool buildInt32TypedArray(Environment &context, const std::vector<int32_t> &toke
   return true;
 }
 
+bool buildFloat32TypedArray(Environment &context, const std::vector<float> &vals, napi_value *out) {
+  napi_value buffer = nullptr;
+  void *pointer = nullptr;
+  if (!completionStatus(context,
+                        napi_create_arraybuffer(context.env, vals.size() * sizeof(float),
+                                                &pointer, &buffer)))
+    return false;
+  if (!vals.empty())
+    std::memcpy(pointer, vals.data(), vals.size() * sizeof(float));
+  checkNapi(napi_create_typedarray(context.env, napi_float32_array, vals.size(), buffer, 0, out));
+  return true;
+}
+
 bool buildLlmResultObject(Environment &context, const mtran::hy_mt3::LlmTranslateResult &res, napi_value *out) {
   napi_env env = context.env;
   napi_value obj = nullptr;
@@ -1504,6 +1517,16 @@ bool buildLlmResultObject(Environment &context, const mtran::hy_mt3::LlmTranslat
   setNum("totalMs", res.stats.totalMs);
   setNum("meanMaxProb", res.stats.meanMaxProb);
   setNum("minMaxProb", res.stats.minMaxProb);
+  if (!res.stats.itemMeanMaxProbs.empty()) {
+    napi_value arr_f32 = nullptr;
+    if (!buildFloat32TypedArray(context, res.stats.itemMeanMaxProbs, &arr_f32)) return false;
+    checkNapi(napi_set_named_property(env, stats, "itemMeanMaxProbs", arr_f32));
+  }
+  if (!res.stats.itemMinMaxProbs.empty()) {
+    napi_value arr_f32 = nullptr;
+    if (!buildFloat32TypedArray(context, res.stats.itemMinMaxProbs, &arr_f32)) return false;
+    checkNapi(napi_set_named_property(env, stats, "itemMinMaxProbs", arr_f32));
+  }
   checkNapi(napi_set_named_property(env, obj, "stats", stats));
   *out = obj;
   return true;
@@ -1543,6 +1566,16 @@ bool buildLlmBatchResultObject(Environment &context, const mtran::hy_mt3::LlmBat
   setNum("totalMs", res.stats.totalMs);
   setNum("meanMaxProb", res.stats.meanMaxProb);
   setNum("minMaxProb", res.stats.minMaxProb);
+  if (!res.stats.itemMeanMaxProbs.empty()) {
+    napi_value arr_f32 = nullptr;
+    if (!buildFloat32TypedArray(context, res.stats.itemMeanMaxProbs, &arr_f32)) return false;
+    checkNapi(napi_set_named_property(env, stats, "itemMeanMaxProbs", arr_f32));
+  }
+  if (!res.stats.itemMinMaxProbs.empty()) {
+    napi_value arr_f32 = nullptr;
+    if (!buildFloat32TypedArray(context, res.stats.itemMinMaxProbs, &arr_f32)) return false;
+    checkNapi(napi_set_named_property(env, stats, "itemMinMaxProbs", arr_f32));
+  }
   checkNapi(napi_set_named_property(env, obj, "stats", stats));
   *out = obj;
   return true;

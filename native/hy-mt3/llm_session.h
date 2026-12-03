@@ -93,6 +93,8 @@ struct LlmBatchTranslateStats {
   double totalMs = 0.0;
   double meanMaxProb = 0.0;
   double minMaxProb = 1.0;
+  std::vector<float> itemMeanMaxProbs;
+  std::vector<float> itemMinMaxProbs;
 };
 
 struct LlmBatchTranslateResult {
@@ -111,6 +113,8 @@ struct LlmTranslateStats {
   double totalMs = 0.0;
   double meanMaxProb = 0.0;
   double minMaxProb = 1.0;
+  std::vector<float> itemMeanMaxProbs;
+  std::vector<float> itemMinMaxProbs;
 };
 
 struct LlmTranslateResult {

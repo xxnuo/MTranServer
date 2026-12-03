@@ -702,6 +702,7 @@ LlmBatchTranslateResult LlmSession::translateBatch(const LlmBatchTranslateReques
     single.specDraftLen = req.specDraftLen;
     single.specJudgeMargin = req.specJudgeMargin;
     single.oneShotDraftPrefill = req.oneShotDraftPrefill;
+    single.collectProbs = req.collectProbs;
     auto r = translateOrtLocked(single);
     if (i == 0) bres.stats.prefixHit = r.stats.prefixHit;
     bres.stats.forwardCalls += r.stats.forwardCalls;
@@ -709,6 +710,10 @@ LlmBatchTranslateResult LlmSession::translateBatch(const LlmBatchTranslateReques
     bres.stats.generatedTokens += r.stats.generatedTokens;
     bres.stats.acceptedDraftTokens += r.stats.acceptedDraftTokens;
     bres.tokens.push_back(std::move(r.tokens));
+  }
+  if (req.collectProbs) {
+    bres.stats.itemMeanMaxProbs.assign(req.items.size(), 0.0f);
+    bres.stats.itemMinMaxProbs.assign(req.items.size(), 1.0f);
   }
   bres.stats.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
   return bres;

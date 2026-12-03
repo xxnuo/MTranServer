@@ -156,11 +156,25 @@ class DirectCpuLlmEngine {
     std::vector<std::int8_t> ex_q;
     std::vector<float> ex_s;
     std::vector<std::int32_t> ex_sum;
+    std::vector<std::int32_t> ex_sum16;
     std::vector<float> e_gu;
     std::vector<float> e_act;
     std::vector<std::int8_t> ea_q;
     std::vector<float> ea_s;
     std::vector<std::int32_t> ea_sum;
+    std::vector<std::int32_t> ea_sum16;
+  };
+
+  struct EarlyExitLens {
+    std::uint32_t layer_k = 0;
+    std::uint32_t hidden_size = 0;
+    std::vector<std::uint16_t> proj_f16;
+    std::vector<float> norm_w;
+    bool loaded() const noexcept {
+      return layer_k > 0 && hidden_size > 0 &&
+             proj_f16.size() == static_cast<std::size_t>(hidden_size) * hidden_size &&
+             norm_w.size() == static_cast<std::size_t>(hidden_size);
+    }
   };
 
   struct SlotAttnGroup {
@@ -190,6 +204,7 @@ class DirectCpuLlmEngine {
     std::vector<std::int8_t> moe_xq;
     std::vector<float> moe_xs;
     std::vector<std::int32_t> moe_xsum;
+    std::vector<std::int32_t> moe_xsum16;
 
     std::vector<float> router_logits;
     std::vector<std::size_t> tok_route_exp;
@@ -208,6 +223,7 @@ class DirectCpuLlmEngine {
     std::vector<std::int8_t> moe_split_aq;
     std::vector<float> moe_split_as;
     std::vector<std::int32_t> moe_split_asum;
+    std::vector<std::int32_t> moe_split_asum16;
 
     std::vector<float> splitk_o;
     std::vector<float> splitk_m;
@@ -268,11 +284,72 @@ class DirectCpuLlmEngine {
       std::size_t slot,
       const std::vector<std::int32_t>& prefixIds,
       std::uint64_t hash) const;
+  std::shared_ptr<const LmShortlistEntry> findCachedShortlist(
+      const std::int32_t* shortlist_ids,
+      std::size_t N_short,
+      std::uint64_t hash);
   std::shared_ptr<const LmShortlistEntry> getOrPackShortlist(
       SpinBarrierPool* pool,
       const std::int32_t* shortlist_ids,
       std::size_t N_short,
       std::uint64_t hash);
+
+  void runShortlistLmHead(
+      SpinBarrierPool* pool,
+      EngineScratch& sc,
+      const std::size_t* tidx_list,
+      const std::uint64_t* const* lm_pen_bits,
+      const std::int32_t* const* lm_extra_pen,
+      const std::size_t* lm_extra_pen_count,
+      const std::int32_t* const* lm_shortlists,
+      const std::size_t* lm_shortlist_lens,
+      const std::uint64_t* lm_shortlist_hashes,
+      const std::int32_t* lm_target_drafts,
+      std::size_t num_lm,
+      std::size_t screen_limit,
+      bool skip_pack_on_miss,
+      float rep_penalty,
+      bool has_moe,
+      std::int32_t* out_next_tokens,
+      float* out_max_logits,
+      float* out_target_logits,
+      float* out_max_probs);
+
+  void refineLmHeadTailRows(
+      SpinBarrierPool* pool,
+      EngineScratch& sc,
+      const std::size_t* tidx_list,
+      const std::uint64_t* const* row_pen_bits,
+      const std::int32_t* const* row_extra_pen,
+      const std::size_t* row_extra_pen_count,
+      const std::int32_t* const* tail_shortlists,
+      const std::size_t* tail_lens,
+      std::size_t num_rows,
+      float rep_penalty,
+      bool has_moe,
+      std::int32_t* io_best_tokens,
+      float* io_best_logits,
+      float* io_max_probs);
+
+  void screenWithEarlyExitLens(
+      SpinBarrierPool* pool,
+      EngineScratch& sc,
+      const std::size_t* lm_token_indices,
+      const std::uint64_t* const* lm_pen_bits,
+      const std::int32_t* const* lm_extra_pen,
+      const std::size_t* lm_extra_pen_count,
+      const std::int32_t* const* lm_shortlists,
+      const std::size_t* lm_shortlist_lens,
+      const std::uint64_t* lm_shortlist_hashes,
+      const std::int32_t* lm_target_drafts,
+      std::size_t num_lm,
+      std::size_t screen_limit,
+      float rep_penalty,
+      bool has_moe,
+      std::int32_t* out_next_tokens,
+      float* out_max_logits,
+      float* out_target_logits,
+      float* out_max_probs);
 
   LlmBatchTranslateResult translateBatchImpl(
       const LlmBatchTranslateRequest& req,
@@ -310,7 +387,10 @@ class DirectCpuLlmEngine {
       std::int32_t* out_next_tokens,
       float* out_max_logits,
       float* out_target_logits,
-      float* out_max_probs = nullptr);
+      float* out_max_probs = nullptr,
+      std::size_t start_layer = 0,
+      std::size_t end_layer = 0,
+      std::size_t lm_screen_limit = 0);
 
   gpu::Manifest manifest_;
   gpu::ArchConfig cfg_;
@@ -329,6 +409,8 @@ class DirectCpuLlmEngine {
   std::vector<CpuLayer> layers_;
   int max_inter_ = 0;
   bool any_mod4_weights_ = false;
+  EarlyExitLens early_exit_lens_;
+  std::size_t early_exit_layer_ = 0;
 
   std::unique_ptr<SpinBarrierPool> pool_;
   std::vector<std::unique_ptr<SpinBarrierPool>> ccd_pools_;

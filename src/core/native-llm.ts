@@ -72,6 +72,8 @@ export type LlmBatchTranslateStats = {
   totalMs: number;
   meanMaxProb?: number;
   minMaxProb?: number;
+  itemMeanMaxProbs?: Float32Array;
+  itemMinMaxProbs?: Float32Array;
 };
 
 export type LlmBatchTranslateResult = {
@@ -90,6 +92,8 @@ export type LlmTranslateStats = {
   totalMs: number;
   meanMaxProb?: number;
   minMaxProb?: number;
+  itemMeanMaxProbs?: Float32Array;
+  itemMinMaxProbs?: Float32Array;
 };
 
 export type LlmTranslateResult = {
