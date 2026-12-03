@@ -427,6 +427,7 @@ class DirectCpuLlmEngine {
   bool use_packed_n8_ = false;
   bool use_packed_n16_ = false;
   bool use_int8_kv_ = false;
+  bool prefix_split_shortlist_ = true;
   bool profile_enabled_ = false;
   bool initialized_ = false;
 

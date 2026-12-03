@@ -1597,6 +1597,7 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
   const bool dim_ok = (cfg_.hiddenSize % 64 == 0);
   use_packed_n16_ = hasFastN16Backend() && dim_ok;
   use_packed_n8_ = !use_packed_n16_ && hasFastInt8Backend() && dim_ok;
+  prefix_split_shortlist_ = (readEnvInt("MTRAN_LLM_PREFIX_SPLIT_SHORTLIST", 1) > 0);
   profile_enabled_ = (readEnvInt("MTRAN_CPU_PROFILE", 0) > 0);
   pool_ = std::make_unique<SpinBarrierPool>(intra_op_threads_);
 
@@ -3359,12 +3360,29 @@ void DirectCpuLlmEngine::runShortlistLmHead(
 
     const auto p_pack0 = prof ? ProfClk::now() : ProfClk::time_point{};
     auto packed_sl = findCachedShortlist(sl_ptr, sl_len, sl_hash);
+    bool use_prefix_split = false;
+    std::size_t base_len = sl_len;
     if (!packed_sl && !skip_pack_on_miss) {
-      // Cache compact prefixes (<= 4096, e.g. 2048 invariant core) always; skip packing huge misses for tiny gn <= 8.
-      const bool should_pack = (sl_len > 0) ? (sl_len <= 4096 || gn > 8) : (gn > 8);
-      if (should_pack) {
-        packed_sl = getOrPackShortlist(pool, sl_ptr, sl_len, sl_hash);
+      if (prefix_split_shortlist_ && screen_limit == 0 && (use_packed_n8_ || use_packed_n16_) &&
+          sl_ptr != nullptr && sl_len > 8192) {
+        const std::size_t cand_base = (sl_len - 256) & ~std::size_t(2047);
+        if (cand_base >= 4096 && cand_base < sl_len) {
+          use_prefix_split = true;
+          base_len = cand_base;
+          const std::uint64_t base_hash = gpu::hashPrefix32(sl_ptr, base_len);
+          packed_sl = getOrPackShortlist(pool, sl_ptr, base_len, base_hash);
+        }
       }
+      if (!use_prefix_split) {
+        // Cache compact prefixes (<= 4096, e.g. 2048 invariant core) always; skip packing huge misses for tiny gn <= 8.
+        const bool should_pack = (sl_len > 0) ? (sl_len <= 4096 || gn > 8) : (gn > 8);
+        if (should_pack) {
+          packed_sl = getOrPackShortlist(pool, sl_ptr, sl_len, sl_hash);
+        }
+      }
+    }
+    if (use_prefix_split && !out_max_logits) {
+      sc.lm_grp_max.resize(gn);
     }
     if (prof) {
       prof_.lm_pack_ms += std::chrono::duration<double, std::milli>(ProfClk::now() - p_pack0).count();
@@ -3373,6 +3391,8 @@ void DirectCpuLlmEngine::runShortlistLmHead(
     const auto p_lm0 = prof ? ProfClk::now() : ProfClk::time_point{};
     const int lm_aw = has_moe ? pcore_w : pool->activeWorkersForTokens(gn);
     const auto lm_par = pool->invoker(lm_aw);
+    float* grp_max_ptr = (out_max_logits || use_prefix_split) ? sc.lm_grp_max.data() : nullptr;
+    const std::size_t head_len = use_prefix_split ? base_len : sl_len;
     if (packed_sl) {
 #ifdef MTRAN_LLM_HAS_N16_OPS
       if (packed_sl->is_n16) {
@@ -3380,9 +3400,9 @@ void DirectCpuLlmEngine::runShortlistLmHead(
             sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
             sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
             lm_q4_, lm_s_, packed_sl->w_packed_buf.data(), packed_sl->w_scales_f16.data(),
-            H, V, sl_ptr, sl_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
+            H, V, sl_ptr, head_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
             lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
-            out_max_logits ? sc.lm_grp_max.data() : nullptr,
+            grp_max_ptr,
             out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
             out_max_probs ? sc.lm_grp_prob.data() : nullptr);
       } else
@@ -3392,9 +3412,9 @@ void DirectCpuLlmEngine::runShortlistLmHead(
             sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
             sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
             lm_q4_, lm_s_, packed_sl->w_packed_buf.data(), packed_sl->w_scales_f16.data(),
-            H, V, sl_ptr, sl_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
+            H, V, sl_ptr, head_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
             lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
-            out_max_logits ? sc.lm_grp_max.data() : nullptr,
+            grp_max_ptr,
             out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
             out_max_probs ? sc.lm_grp_prob.data() : nullptr);
       }
@@ -3402,11 +3422,41 @@ void DirectCpuLlmEngine::runShortlistLmHead(
       ops::shortlistLmHeadQ4Quantized(
           sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
           sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
-          lm_q4_, lm_s_, H, V, sl_ptr, sl_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
+          lm_q4_, lm_s_, H, V, sl_ptr, head_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
           lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
-          out_max_logits ? sc.lm_grp_max.data() : nullptr,
+          grp_max_ptr,
           out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
           out_max_probs ? sc.lm_grp_prob.data() : nullptr);
+    }
+
+    if (use_prefix_split) {
+      const std::int32_t* tail_ptr = sl_ptr + base_len;
+      const std::size_t tail_len = sl_len - base_len;
+      std::vector<std::int32_t> tail_out(gn, 0);
+      std::vector<float> tail_max(gn, -std::numeric_limits<float>::infinity());
+      std::vector<float> tail_prob(out_max_probs ? gn : 0, 1.0f);
+      ops::shortlistLmHeadQ4Quantized(
+          sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
+          sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
+          lm_q4_, lm_s_, H, V, tail_ptr, tail_len, rep_penalty, tail_out.data(), lm_par,
+          nullptr, tail_max.data(), nullptr, out_max_probs ? tail_prob.data() : nullptr);
+      for (std::size_t i = 0; i < gn; ++i) {
+        const float m1 = sc.lm_grp_max[i];
+        const float m2 = tail_max[i];
+        if (out_max_probs) {
+          const float p1 = std::max(1e-30f, sc.lm_grp_prob[i]);
+          const float p2 = std::max(1e-30f, tail_prob[i]);
+          const float m_star = std::max(m1, m2);
+          const double z =
+              (m1 > -1e29f ? static_cast<double>(std::exp(m1 - m_star)) / static_cast<double>(p1) : 0.0) +
+              (m2 > -1e29f ? static_cast<double>(std::exp(m2 - m_star)) / static_cast<double>(p2) : 0.0);
+          sc.lm_grp_prob[i] = (z > 0.0) ? static_cast<float>(std::min(1.0, 1.0 / z)) : 1.0f;
+        }
+        if (m2 > m1) {
+          sc.lm_grp_max[i] = m2;
+          sc.lm_grp_out[i] = tail_out[i];
+        }
+      }
     }
     if (prof) {
       prof_.lm_head_ms += std::chrono::duration<double, std::milli>(ProfClk::now() - p_lm0).count();
@@ -3488,8 +3538,9 @@ void DirectCpuLlmEngine::refineLmHeadTailRows(
       const float p1 = std::max(1e-30f, io_max_probs[r]);
       const float p2 = std::max(1e-30f, tail_prob[r]);
       const float m_star = std::max(m1, m2);
-      const double z = static_cast<double>(std::exp(m1 - m_star)) / static_cast<double>(p1) +
-                       static_cast<double>(std::exp(m2 - m_star)) / static_cast<double>(p2);
+      const double z =
+          (m1 > -1e29f ? static_cast<double>(std::exp(m1 - m_star)) / static_cast<double>(p1) : 0.0) +
+          (m2 > -1e29f ? static_cast<double>(std::exp(m2 - m_star)) / static_cast<double>(p2) : 0.0);
       io_max_probs[r] = (z > 0.0) ? static_cast<float>(std::min(1.0, 1.0 / z)) : 1.0f;
     }
     if (m2 > m1) {
@@ -3595,7 +3646,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
   const int eff_exit_layer = req.exitLayer > 0 ? req.exitLayer : default_exit_layer_;
   const float eff_max_mean_gap = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MAX_MEAN_GAP", 1.65f));
   const float eff_min_tgt_prob = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MIN_TGT_PROB", 0.025f));
-  const std::size_t cfg_screen_len = static_cast<std::size_t>(std::max(0, readEnvInt("MTRAN_LLM_LM_SCREEN_LEN", 2048)));
+  const std::size_t cfg_screen_len = static_cast<std::size_t>(std::max(0, readEnvInt("MTRAN_LLM_LM_SCREEN_LEN", 0)));
 
   std::vector<std::vector<std::int32_t>> eff_prefixes(B);
   std::vector<std::vector<std::int32_t>> eff_suffixes(B);
