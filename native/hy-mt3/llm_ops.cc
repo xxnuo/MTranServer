@@ -2202,6 +2202,19 @@ void shortlistLmHeadQuantizedCore(
   const std::size_t row_qbytes = nb * 32;
   const bool do_rep = (repetition_penalty != 1.0f);
   const bool calc_prob = (out_max_probs != nullptr);
+  constexpr float kSoftmaxCutoff = -10.0f;
+  auto fastExpNeg10 = [](float x) noexcept -> float {
+    if (x >= 0.0f) return 1.0f;
+    if (x < -10.0f) return 0.0f;
+    const float t = x * 1.4426950408889634f;
+    const int ik = static_cast<int>(t - 0.5f);
+    const float r = (t - static_cast<float>(ik)) * 0.6931471805599453f;
+    const float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * 0.04166667f)));
+    const std::uint32_t bits = static_cast<std::uint32_t>((ik + 127) << 23);
+    float pow2k = 1.0f;
+    std::memcpy(&pow2k, &bits, sizeof(pow2k));
+    return p * pow2k;
+  };
 
   auto isPenalized = [&](std::size_t r_idx, std::size_t v) noexcept -> bool {
     if (!do_rep) return false;
@@ -2276,12 +2289,12 @@ void shortlistLmHeadQuantizedCore(
           if (calc_prob && score > -1e29f) {
             if (score > cm) {
               const float diff = cm - score;
-              cl = (diff >= -30.0f) ? (cl * std::exp(diff) + 1.0f) : 1.0f;
+              cl = (diff >= kSoftmaxCutoff) ? (cl * fastExpNeg10(diff) + 1.0f) : 1.0f;
               cm = score;
             } else {
               const float diff = score - cm;
-              if (diff >= -30.0f) {
-                cl += std::exp(diff);
+              if (diff >= kSoftmaxCutoff) {
+                cl += fastExpNeg10(diff);
               }
             }
           }
@@ -2365,8 +2378,8 @@ void shortlistLmHeadQuantizedCore(
           const auto& st = chunk_sm[(rt * num_chunks + c) * 16 + k];
           if (st.l > 0.0f) {
             const float diff = st.m - g_max;
-            if (diff >= -30.0f) {
-              g_sum += static_cast<double>(st.l) * std::exp(static_cast<double>(diff));
+            if (diff >= kSoftmaxCutoff) {
+              g_sum += static_cast<double>(st.l) * static_cast<double>(fastExpNeg10(diff));
             }
           }
         }
