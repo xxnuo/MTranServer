@@ -47,6 +47,12 @@ export interface HyMt3LanguageEntry {
   tier: 'core33' | 'minority5' | 'extended64';
 }
 
+export type HyMt3QuantFormat = 'q2_b64' | 'q3_b64' | 'q4_b64';
+
+export type HyMt3QuantMode = 'q4' | 'q3' | 'mixed' | 'compact';
+
+export type HyMt3ShortlistMode = 'safe' | 'tight' | 'lexical';
+
 export interface HyMt3ModelSpec {
   variant: string;
   packageDirName: string;
@@ -54,7 +60,7 @@ export interface HyMt3ModelSpec {
   ggufFilename?: string;
   localDir?: string;
   recommendedRepetitionPenalty: number;
-  defaultExpertBits: 2 | 4;
+  defaultExpertBits: 2 | 3 | 4;
 }
 
 export interface HyMt3ArchitectureConfig {
@@ -94,6 +100,8 @@ export interface HyMt3TensorManifestEntry {
   length: number;
   dims: number[];
   dtype: 'uint8' | 'float32' | 'float16';
+  bits?: 2 | 3 | 4;
+  qformat?: HyMt3QuantFormat;
 }
 
 export interface HyMt3ManifestFileEntry {
@@ -210,6 +218,19 @@ export type HyMt3DraftBatchProvider = (
   texts: string[]
 ) => Promise<(string | undefined)[]>;
 
+export interface HyMt3DraftTokenResult {
+  tokenIds: Int32Array | null;
+  text?: string;
+  meanMaxProb?: number;
+  minMaxProb?: number;
+}
+
+export type HyMt3DraftTokenBatchProvider = (
+  fromLang: string,
+  toLang: string,
+  texts: string[]
+) => Promise<(HyMt3DraftTokenResult | undefined)[]>;
+
 export interface HyMt3GlossaryEntry {
   source: string;
   target: string;
@@ -285,8 +306,13 @@ export interface GetSharedHyMt3EngineOptions {
   specFullPassAccept?: boolean;
   moeTopKThreshold?: number;
   moeMinTopK?: number;
+  kvQuant?: 'f16' | 'i8';
+  shortlistMode?: HyMt3ShortlistMode;
+  cascadeDraftSpec?: string | false;
+  cascadeConfidenceThreshold?: number;
   draftProvider?: HyMt3DraftProvider;
   draftBatchProvider?: HyMt3DraftBatchProvider;
+  draftTokenIdsBatchProvider?: HyMt3DraftTokenBatchProvider;
 }
 
 export interface HyMt3ServiceEngine {
@@ -309,5 +335,10 @@ export interface HyMt3ServiceEngine {
     messages: HyMt3ChatMessage[],
     options?: HyMt3ChatOptions
   ): Promise<HyMt3ChatResult>;
+  translateTokenBatchForCascade?(
+    fromLang: string,
+    toLang: string,
+    texts: readonly string[]
+  ): Promise<(HyMt3DraftTokenResult | undefined)[]>;
   destroy(): Promise<void>;
 }

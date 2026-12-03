@@ -7,7 +7,7 @@ import { VERSION } from '../version/index.js';
 import { GgufReader } from './gguf.js';
 import { convertGgufToOnnx } from './graph-builder.js';
 import { HyMt3Tokenizer } from './tokenizer.js';
-import type { HyMt3ManifestFileEntry, HyMt3PackageManifest } from './types.js';
+import type { HyMt3ManifestFileEntry, HyMt3PackageManifest, HyMt3QuantMode } from './types.js';
 
 interface ExportSourceSpec {
   variant: string;
@@ -15,7 +15,8 @@ interface ExportSourceSpec {
   filename?: string;
   localPath?: string;
   recommendedRepetitionPenalty: number;
-  defaultExpertBits: 2 | 4;
+  defaultExpertBits: 2 | 3 | 4;
+  defaultQuantMode?: HyMt3QuantMode;
 }
 
 const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
@@ -25,6 +26,7 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     filename: 'Hy-MT3-1.8B-Q8_0.gguf',
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
+    defaultQuantMode: 'q4',
   },
   '1.8b-q8': {
     variant: '1.8b-q8',
@@ -32,6 +34,7 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     filename: 'Hy-MT3-1.8B-Q8_0.gguf',
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
+    defaultQuantMode: 'q4',
   },
   '1.8b-q4': {
     variant: '1.8b-q4',
@@ -39,6 +42,31 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     filename: 'Hy-MT3-1.8B-Q4_K_M.gguf',
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
+    defaultQuantMode: 'q4',
+  },
+  '1.8b-q3': {
+    variant: '1.8b-q3',
+    repoId: 'tencent/Hy-MT3-1.8B-GGUF',
+    filename: 'Hy-MT3-1.8B-Q8_0.gguf',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+    defaultQuantMode: 'q3',
+  },
+  '1.8b-mixed': {
+    variant: '1.8b-mixed',
+    repoId: 'tencent/Hy-MT3-1.8B-GGUF',
+    filename: 'Hy-MT3-1.8B-Q8_0.gguf',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+    defaultQuantMode: 'mixed',
+  },
+  '1.8b-compact': {
+    variant: '1.8b-compact',
+    repoId: 'tencent/Hy-MT3-1.8B-GGUF',
+    filename: 'Hy-MT3-1.8B-Q8_0.gguf',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+    defaultQuantMode: 'compact',
   },
   '30b': {
     variant: '30b-a3b',
@@ -46,6 +74,7 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
     recommendedRepetitionPenalty: 1.0,
     defaultExpertBits: 4,
+    defaultQuantMode: 'q4',
   },
   '30b-a3b': {
     variant: '30b-a3b',
@@ -53,6 +82,7 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
     recommendedRepetitionPenalty: 1.0,
     defaultExpertBits: 4,
+    defaultQuantMode: 'q4',
   },
   '30b-q4': {
     variant: '30b-q4',
@@ -60,6 +90,31 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     filename: 'Hy-MT3-30B-A3B-Q4_K_M.gguf',
     recommendedRepetitionPenalty: 1.0,
     defaultExpertBits: 4,
+    defaultQuantMode: 'q4',
+  },
+  '30b-q3': {
+    variant: '30b-q3',
+    repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
+    filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 3,
+    defaultQuantMode: 'q3',
+  },
+  '30b-mixed': {
+    variant: '30b-mixed',
+    repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
+    filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 3,
+    defaultQuantMode: 'mixed',
+  },
+  '30b-compact': {
+    variant: '30b-compact',
+    repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
+    filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+    defaultQuantMode: 'compact',
   },
 };
 
@@ -298,12 +353,14 @@ export function resolveExportSource(input?: string, variant?: string): ExportSou
     }
     const resolved = path.resolve(rawInput);
     const stem = path.basename(resolved, path.extname(resolved)).toLowerCase();
-    const inferredVariant = rawVariant || (stem.includes('30b') ? '30b-a3b' : '1.8b');
+    const variantSpec = rawVariant ? EXPORT_VARIANTS[rawVariant] : undefined;
+    const inferredVariant = variantSpec?.variant || rawVariant || (stem.includes('30b') ? '30b-a3b' : '1.8b');
     return {
       variant: inferredVariant,
       localPath: resolved,
-      recommendedRepetitionPenalty: stem.includes('30b') ? 1.0 : 1.05,
-      defaultExpertBits: 4,
+      recommendedRepetitionPenalty: variantSpec?.recommendedRepetitionPenalty ?? (stem.includes('30b') ? 1.0 : 1.05),
+      defaultExpertBits: variantSpec?.defaultExpertBits ?? 4,
+      defaultQuantMode: variantSpec?.defaultQuantMode,
     };
   }
 
@@ -321,8 +378,18 @@ export interface ExportHyMt3ModelOptions {
   outputDir: string;
   expertBits?: 2 | 3 | 4;
   asymmetricMoe?: boolean;
+  quantMode?: HyMt3QuantMode;
+  fp16Scales?: boolean;
   cacheDir?: string;
   maxRopePositions?: number;
+}
+
+function parseEnvQuantMode(): HyMt3QuantMode | undefined {
+  const raw = process.env.MTRAN_EXPORT_QUANT?.trim().toLowerCase();
+  if (raw === 'q4' || raw === 'q3' || raw === 'mixed' || raw === 'compact') {
+    return raw;
+  }
+  return undefined;
 }
 
 export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promise<HyMt3PackageManifest> {
@@ -331,6 +398,11 @@ export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promis
   const envBits: 2 | 3 | 4 | undefined =
     envBitsRaw === '2' ? 2 : envBitsRaw === '3' ? 3 : envBitsRaw === '4' ? 4 : undefined;
   const expertBits = options.expertBits ?? envBits ?? spec.defaultExpertBits;
+  const quantMode = options.quantMode ?? parseEnvQuantMode() ?? spec.defaultQuantMode ?? 'q4';
+  const fp16Env = process.env.MTRAN_EXPORT_FP16_SCALES?.trim().toLowerCase();
+  const fp16Scales =
+    options.fp16Scales ??
+    (fp16Env === '1' || fp16Env === 'true' ? true : fp16Env === '0' || fp16Env === 'false' ? false : quantMode !== 'q4');
   const asymEnv = process.env.MTRAN_EXPORT_MOE_ASYM?.trim().toLowerCase();
   const asymmetricMoe = options.asymmetricMoe ?? (asymEnv === '1' || asymEnv === 'true' || asymEnv === 'yes');
   const outputDir = path.resolve(options.outputDir);
@@ -397,11 +469,13 @@ export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promis
       externalDataFilename: 'model.onnx.data',
       expertsPath: stagedExperts,
       customOps: true,
-      emitGpuOnnx: config.arch === 'hunyuan-dense',
+      emitGpuOnnx: config.arch === 'hunyuan-dense' && quantMode === 'q4' && !fp16Scales,
       maxRopePositions: options.maxRopePositions,
       repetitionPenalty: spec.recommendedRepetitionPenalty,
       expertBits,
       asymmetricMoe,
+      quantMode,
+      fp16Scales,
     });
 
     await fs.writeFile(stagedOnnx, converted.onnxBytes);

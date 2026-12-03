@@ -37,6 +37,24 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
   },
+  '1.8b-q3': {
+    variant: '1.8b-q3',
+    packageDirName: 'hy-mt3-1.8b-q3',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+  },
+  '1.8b-mixed': {
+    variant: '1.8b-mixed',
+    packageDirName: 'hy-mt3-1.8b-mixed',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+  },
+  '1.8b-compact': {
+    variant: '1.8b-compact',
+    packageDirName: 'hy-mt3-1.8b-compact',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+  },
   '30b': {
     variant: '30b-a3b',
     packageDirName: 'hy-mt3-30b-a3b',
@@ -54,6 +72,24 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     packageDirName: 'hy-mt3-30b-q4',
     recommendedRepetitionPenalty: 1.0,
     defaultExpertBits: 4,
+  },
+  '30b-q3': {
+    variant: '30b-q3',
+    packageDirName: 'hy-mt3-30b-q3',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 3,
+  },
+  '30b-mixed': {
+    variant: '30b-mixed',
+    packageDirName: 'hy-mt3-30b-mixed',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 3,
+  },
+  '30b-compact': {
+    variant: '30b-compact',
+    packageDirName: 'hy-mt3-30b-compact',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
   },
 };
 

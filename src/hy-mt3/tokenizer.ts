@@ -1,12 +1,24 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { parseFragment } from 'parse5';
+import protobuf from 'protobufjs';
+import { parseLexicon } from '../core/shortlist.js';
+import { Tokenizer as SpTokenizer } from '../core/tokenizer.js';
 import {
   buildHyMt3PromptParts,
   buildTargetShortlist,
   buildVocabShortlistIndex,
   normalizeGlossaryPairs,
+  resolveHyMt3Language,
+  type TargetShortlistOptions,
   type VocabShortlistIndex,
 } from './languages.js';
-import type { HyMt3ArchitectureConfig, HyMt3ChatMessage, HyMt3GlossaryInput } from './types.js';
+import type {
+  HyMt3ArchitectureConfig,
+  HyMt3ChatMessage,
+  HyMt3GlossaryInput,
+  HyMt3ShortlistMode,
+} from './types.js';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: false });
@@ -566,14 +578,20 @@ export class HyMt3Tokenizer {
 
     let prefixIds: Int32Array;
     if (!hasCustomPrompt) {
-      const { instruction, useChinesePrompt, targetEntry } = buildHyMt3PromptParts(fromLang, toLang);
-      const cacheKey = `${useChinesePrompt ? 'zh' : 'en'}:${targetEntry.code}`;
-      const cached = this.prefixCache.get(cacheKey);
-      if (cached) {
-        prefixIds = cached;
+      const pairKey = `${fromLang}\0${toLang}`;
+      const fastPrefix = this.pairPrefixCache.get(pairKey);
+      if (fastPrefix) {
+        prefixIds = fastPrefix;
       } else {
-        prefixIds = this.encode(`${this.templatePrefix}${instruction}`, { parseSpecial: true });
-        this.prefixCache.set(cacheKey, prefixIds);
+        const { instruction, useChinesePrompt, targetEntry } = buildHyMt3PromptParts(fromLang, toLang);
+        const cacheKey = `${useChinesePrompt ? 'zh' : 'en'}:${targetEntry.code}`;
+        let cached = this.prefixCache.get(cacheKey);
+        if (!cached) {
+          cached = this.encode(`${this.templatePrefix}${instruction}`, { parseSpecial: true });
+          this.prefixCache.set(cacheKey, cached);
+        }
+        prefixIds = cached;
+        this.pairPrefixCache.set(pairKey, prefixIds);
       }
     } else {
       const { instruction } = buildHyMt3PromptParts(fromLang, toLang, {
@@ -673,9 +691,357 @@ export class HyMt3Tokenizer {
     };
   }
 
-  buildShortlist(toLang: string, sourceIds?: ArrayLike<number>): Int32Array | null {
-    return buildTargetShortlist(this.shortlistIndex, toLang, sourceIds);
+  buildShortlist(
+    toLang: string,
+    sourceIds?: ArrayLike<number>,
+    options?: number | TargetShortlistOptions
+  ): Int32Array | null {
+    return buildTargetShortlist(this.shortlistIndex, toLang, sourceIds, options);
   }
+
+  private readonly lexPairCache = new Map<string, Promise<LoadedLexPair | null>>();
+  private readonly loadedLexPairs = new Map<string, LoadedLexPair | null>();
+  private readonly pairPrefixCache = new Map<string, Int32Array>();
+  private zhCharToMultiHan: Map<string, Int32Array> | null = null;
+
+  private getZhCharToMultiHanMap(): Map<string, Int32Array> {
+    if (this.zhCharToMultiHan) return this.zhCharToMultiHan;
+    const raw = new Map<string, number[]>();
+    const multi = this.shortlistIndex.cjkTieredTokens?.get('zh')?.multiHan;
+    if (multi) {
+      for (let i = 0; i < multi.length; i++) {
+        const id = multi[i];
+        const txt = this.decode([id], { skipSpecialTokens: false });
+        for (const ch of txt) {
+          let arr = raw.get(ch);
+          if (!arr) {
+            arr = [];
+            raw.set(ch, arr);
+          }
+          arr.push(id);
+        }
+      }
+    }
+    const packed = new Map<string, Int32Array>();
+    for (const [ch, arr] of raw) {
+      packed.set(ch, Int32Array.from(arr));
+    }
+    this.zhCharToMultiHan = packed;
+    return packed;
+  }
+
+  async preloadLexBridge(
+    fromLang: string,
+    toLang: string,
+    searchDirs?: readonly string[]
+  ): Promise<boolean> {
+    const key = `${fromLang}->${toLang}`;
+    const cached = this.loadedLexPairs.get(key);
+    if (cached !== undefined) return cached !== null;
+    let pending = this.lexPairCache.get(key);
+    if (!pending) {
+      pending = loadLexPairForTokenizer(this, fromLang, toLang, searchDirs).then(
+        entry => {
+          this.loadedLexPairs.set(key, entry);
+          return entry;
+        },
+        () => {
+          this.loadedLexPairs.set(key, null);
+          return null;
+        }
+      );
+      this.lexPairCache.set(key, pending);
+    }
+    return (await pending) !== null;
+  }
+
+  hasLexBridge(fromLang: string, toLang: string): boolean {
+    const entry = this.loadedLexPairs.get(`${fromLang}->${toLang}`);
+    return entry !== undefined && entry !== null;
+  }
+
+  buildDynamicShortlist(params: {
+    fromLang?: string;
+    toLang: string;
+    sourceTexts?: readonly string[];
+    sourceIds?: ArrayLike<number>;
+    draftTexts?: ReadonlyArray<string | null | undefined>;
+    shortlistMode?: HyMt3ShortlistMode;
+    cjkCap?: number;
+    lexTopK?: number;
+    maxFraction?: number;
+  }): Int32Array | null {
+    const { fromLang, toLang, sourceTexts, sourceIds, draftTexts, shortlistMode, cjkCap, lexTopK = 50, maxFraction } = params;
+    const lexEntry = fromLang ? this.loadedLexPairs.get(`${fromLang}->${toLang}`) ?? null : null;
+    let hasDraft = false;
+    if (draftTexts) {
+      for (let i = 0; i < draftTexts.length; i++) {
+        if (draftTexts[i]) {
+          hasDraft = true;
+          break;
+        }
+      }
+    }
+
+    const envRaw = process.env.MTRAN_LLM_CJK_SHORTLIST?.trim().toLowerCase();
+    const targetEntry = resolveHyMt3Language(toLang);
+    const resolvedMode: HyMt3ShortlistMode =
+      shortlistMode ??
+      (envRaw === 'safe' || envRaw === 'tight' || envRaw === 'lexical'
+        ? envRaw
+        : targetEntry?.script === 'hang'
+          ? 'lexical'
+          : 'safe');
+
+    const extraIds: number[] = [];
+    const expandChars = new Set<string>();
+    if (lexEntry && sourceTexts && sourceTexts.length > 0) {
+      lexEntry.collectTargetIds(sourceTexts, extraIds, lexTopK, resolvedMode === 'lexical' ? expandChars : undefined);
+    }
+    if (draftTexts && hasDraft) {
+      const seenChars = new Set<string>();
+      for (let i = 0; i < draftTexts.length; i++) {
+        const d = draftTexts[i];
+        if (!d) continue;
+        const draftIds = this.encodePlain(d);
+        for (let j = 0; j < draftIds.length; j++) extraIds.push(draftIds[j]);
+        for (const ch of d) {
+          if (ch.codePointAt(0)! >= 0x4e00 && resolvedMode === 'lexical') {
+            expandChars.add(ch);
+          }
+          if (seenChars.has(ch)) continue;
+          seenChars.add(ch);
+          const cids = this.encodePlain(ch);
+          for (let j = 0; j < cids.length; j++) extraIds.push(cids[j]);
+        }
+      }
+    }
+    if (resolvedMode === 'lexical' && targetEntry?.script === 'zh' && expandChars.size > 0 && this.vocabSize > 1000) {
+      const charMap = this.getZhCharToMultiHanMap();
+      for (const ch of expandChars) {
+        const multiList = charMap.get(ch);
+        if (!multiList) continue;
+        const lim = Math.min(40, multiList.length);
+        for (let i = 0; i < lim; i++) extraIds.push(multiList[i]);
+      }
+    }
+
+    return buildTargetShortlist(this.shortlistIndex, toLang, sourceIds, {
+      cjkMode: resolvedMode,
+      ...(maxFraction !== undefined ? { maxFraction } : {}),
+      ...(cjkCap !== undefined ? { cjkCap } : {}),
+      ...(extraIds.length > 0 ? { extraTargetIds: extraIds } : {}),
+    });
+  }
+}
+
+interface LoadedLexPair {
+  collectTargetIds(
+    sourceTexts: readonly string[],
+    out: number[],
+    topK: number,
+    expandChars?: Set<string>
+  ): void;
+  close(): void;
+}
+
+function extractSpPiecesFromBytes(bytes: Uint8Array): string[] {
+  const reader = protobuf.Reader.create(bytes);
+  const pieces: string[] = [];
+  while (reader.pos < reader.len) {
+    const tag = reader.uint32();
+    if (tag !== 10) {
+      reader.skipType(tag & 7);
+      continue;
+    }
+    const piece = protobuf.Reader.create(reader.bytes());
+    let text = '';
+    while (piece.pos < piece.len) {
+      const p = piece.uint32();
+      if (p === 10) text = piece.string();
+      else piece.skipType(p & 7);
+    }
+    pieces.push(text);
+  }
+  return pieces;
+}
+
+function getBergamotSearchDirs(extraDirs?: readonly string[]): string[] {
+  const dirs: string[] = [];
+  const push = (d?: string) => {
+    if (!d) return;
+    const trimmed = d.trim();
+    if (trimmed && !dirs.includes(trimmed)) dirs.push(trimmed);
+  };
+  if (extraDirs) {
+    for (const d of extraDirs) push(d);
+  }
+  push(process.env.MTRAN_BERGAMOT_MODEL_DIR);
+  push(process.env.MT_MODEL_DIR);
+  push(path.resolve('.tmp', 'bergamot-models'));
+  push(path.resolve('models'));
+  return dirs;
+}
+
+function getLangCodeAliases(code: string): string[] {
+  const out = [code];
+  const entry = resolveHyMt3Language(code);
+  if (entry) {
+    if (!out.includes(entry.code)) out.push(entry.code);
+    if (!out.includes(entry.hyMt3Code)) out.push(entry.hyMt3Code);
+  }
+  if (code === 'zh') out.push('zh-Hans');
+  if (code === 'zh-Hans') out.push('zh');
+  if (code === 'zh-TW' || code === 'zh-TR') out.push('zh-Hant');
+  return out;
+}
+
+function findBergamotPairFiles(
+  fromAliases: readonly string[],
+  toAliases: readonly string[],
+  dirs: readonly string[]
+): { lexPath: string; srcPath: string; trgPath: string } | null {
+  for (const base of dirs) {
+    for (const f of fromAliases) {
+      for (const t of toAliases) {
+        const pairDir = path.join(base, `${f}_${t}`);
+        if (!existsSync(pairDir)) continue;
+        let files: string[];
+        try {
+          files = readdirSync(pairDir);
+        } catch {
+          continue;
+        }
+        const lexFile = files.find(n => n.startsWith('lex.') && n.endsWith('.bin'));
+        const srcFile =
+          files.find(n => n.startsWith('srcvocab.') && n.endsWith('.spm')) ??
+          files.find(n => n.startsWith('vocab.') && n.endsWith('.spm'));
+        const trgFile =
+          files.find(n => n.startsWith('trgvocab.') && n.endsWith('.spm')) ??
+          files.find(n => n.startsWith('vocab.') && n.endsWith('.spm'));
+        if (lexFile && srcFile && trgFile) {
+          return {
+            lexPath: path.join(pairDir, lexFile),
+            srcPath: path.join(pairDir, srcFile),
+            trgPath: path.join(pairDir, trgFile),
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function mapPiecesToHyIds(tokenizer: HyMt3Tokenizer, pieces: readonly string[]): Int32Array[] {
+  const mapped: Int32Array[] = new Array(pieces.length);
+  for (let i = 0; i < pieces.length; i++) {
+    const spaced = pieces[i].replace(/\u2581/g, ' ');
+    const trimmed = spaced.trim();
+    const ids = new Set<number>();
+    if (trimmed) {
+      for (const id of tokenizer.encodePlain(trimmed)) ids.add(id);
+      for (const ch of trimmed) {
+        for (const cid of tokenizer.encodePlain(ch)) ids.add(cid);
+      }
+    }
+    if (spaced && spaced !== trimmed) {
+      for (const id of tokenizer.encodePlain(spaced)) ids.add(id);
+    }
+    mapped[i] = Int32Array.from(ids);
+  }
+  return mapped;
+}
+
+async function loadLexPairForTokenizer(
+  tokenizer: HyMt3Tokenizer,
+  fromLang: string,
+  toLang: string,
+  extraDirs?: readonly string[]
+): Promise<LoadedLexPair | null> {
+  const dirs = getBergamotSearchDirs(extraDirs);
+  const fromAliases = getLangCodeAliases(fromLang);
+  const toAliases = getLangCodeAliases(toLang);
+
+  const direct = findBergamotPairFiles(fromAliases, toAliases, dirs);
+  if (direct) {
+    const srcPieces = extractSpPiecesFromBytes(readFileSync(direct.srcPath));
+    const trgPieces = extractSpPiecesFromBytes(readFileSync(direct.trgPath));
+    const lex = parseLexicon(readFileSync(direct.lexPath), trgPieces.length, srcPieces.length);
+    const sp = await SpTokenizer.load(direct.srcPath);
+    const trgToHy = mapPiecesToHyIds(tokenizer, trgPieces);
+    const topCommon = Math.min(lex.first, trgToHy.length);
+    return {
+      collectTargetIds(sourceTexts: readonly string[], out: number[], topK: number, expandChars?: Set<string>) {
+        for (let i = 0; i < topCommon; i++) {
+          const hy = trgToHy[i];
+          for (let k = 0; k < hy.length; k++) out.push(hy[k]);
+        }
+        for (let t = 0; t < sourceTexts.length; t++) {
+          const spIds = sp.encode(sourceTexts[t]);
+          for (let i = 0; i < spIds.length; i++) {
+            const spId = spIds[i];
+            if (spId < 0 || spId >= lex.offsets.length - 1) continue;
+            const start = lex.offsets[spId];
+            const end = Math.min(lex.offsets[spId + 1], start + topK);
+            for (let j = start; j < end; j++) {
+              const tid = lex.targets[j];
+              const hy = trgToHy[tid];
+              if (!hy) continue;
+              for (let k = 0; k < hy.length; k++) out.push(hy[k]);
+              if (expandChars && j - start < 5) {
+                for (const ch of trgPieces[tid]) {
+                  if (ch.codePointAt(0)! >= 0x4e00) expandChars.add(ch);
+                }
+              }
+            }
+          }
+        }
+      },
+      close() {
+        sp.close();
+      },
+    };
+  }
+
+  const reverse = findBergamotPairFiles(toAliases, fromAliases, dirs);
+  if (reverse) {
+    const srcPieces = extractSpPiecesFromBytes(readFileSync(reverse.srcPath));
+    const trgPieces = extractSpPiecesFromBytes(readFileSync(reverse.trgPath));
+    const lex = parseLexicon(readFileSync(reverse.lexPath), trgPieces.length, srcPieces.length);
+    const sp = await SpTokenizer.load(reverse.trgPath);
+    const revMap: number[][] = Array.from({ length: trgPieces.length }, () => []);
+    for (let x = 0; x < srcPieces.length && x < lex.offsets.length - 1; x++) {
+      const s = lex.offsets[x];
+      const e = Math.min(lex.offsets[x + 1], s + 16);
+      for (let j = s; j < e; j++) {
+        const y = lex.targets[j];
+        if (y < revMap.length && revMap[y].length < 32) revMap[y].push(x);
+      }
+    }
+    const srcToHy = mapPiecesToHyIds(tokenizer, srcPieces);
+    return {
+      collectTargetIds(sourceTexts: readonly string[], out: number[]) {
+        for (let t = 0; t < sourceTexts.length; t++) {
+          const spIds = sp.encode(sourceTexts[t]);
+          for (let i = 0; i < spIds.length; i++) {
+            const spId = spIds[i];
+            const list = spId >= 0 && spId < revMap.length ? revMap[spId] : undefined;
+            if (!list) continue;
+            for (let j = 0; j < list.length; j++) {
+              const hy = srcToHy[list[j]];
+              if (!hy) continue;
+              for (let k = 0; k < hy.length; k++) out.push(hy[k]);
+            }
+          }
+        }
+      },
+      close() {
+        sp.close();
+      },
+    };
+  }
+
+  return null;
 }
 
 function escapeHtmlText(text: string): string {

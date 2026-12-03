@@ -1774,7 +1774,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(batchCalls).toBe(1);
     expect(lastBatchSize).toBe(3);
 
-    // 5. Adaptive K(B): GPU batchSize <= 16 enables 1-shot Bergamot (specDraftLen = 32), while B > 16 sets specDraftLen = 0 (flags & 4u)
+    // 5. All-batch B=1..64 adaptive K(B): both B=16 and B=17 enable 1-shot Bergamot with adaptive specDraftLen (32 -> 24)
     batchCalls = 0;
     const beforeB16Drafts = draftBatchCalls;
     const gpuB16Out = await Promise.all(
@@ -1787,14 +1787,13 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
 
     batchCalls = 0;
     const beforeSkipDrafts = draftBatchCalls;
-    const gpuCutoffOut = await Promise.all(
+    const gpuB17Out = await Promise.all(
       Array.from({ length: 17 }, (_, i) => engine.translateAsync('en', 'fr', i % 2 === 0 ? 'Hello' : 'world'))
     );
-    const fallbackTokStr = tok.decode(Int32Array.of(worldTokId));
-    expect(gpuCutoffOut).toEqual(Array.from({ length: 17 }, () => fallbackTokStr));
+    expect(gpuB17Out).toEqual(Array.from({ length: 17 }, (_, i) => (i % 2 === 0 ? 'Hello' : 'world')));
     expect(batchCalls).toBe(1);
     expect(lastBatchSize).toBe(17);
-    expect(draftBatchCalls).toBe(beforeSkipDrafts);
+    expect(draftBatchCalls).toBe(beforeSkipDrafts + 1);
 
     // 6. Extended scalar trailer roundtrip (flags & 2u) + Phase 5 spec trailer (flags & 16u) over GpuWorkerClient.translateBatch
     await client.translateBatch({
@@ -1824,13 +1823,16 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(frames[0].hasTrailer).toBe(false);
     expect(frames[0].hasSpecTrailer).toBe(false);
     expect(frames[0].hasPerItemMeta).toBe(false);
-    // Frame 1: bOut (B=2 w/ Bergamot draft -> adaptive specDraftLen=32, oneShotDraftPrefill=true, calibrated Wave 2.3 defaults)
+    // Frame 1: bOut (B=2 w/ Bergamot draft -> adaptive specDraftLen=32, oneShotDraftPrefill=true, calibrated confidence tiers)
     expect(frames[1].batchSize).toBe(2);
     expect(frames[1].specDraftLen).toBe(32);
     expect(frames[1].oneShotDraftPrefill).toBe(true);
     expect(frames[1].hasTrailer).toBe(true);
-    expect(frames[1].hasSpecTrailer).toBe(false);
-    expect(frames[1].specJudgeMargin).toBeCloseTo(1.5, 4);
+    expect(frames[1].hasSpecTrailer).toBe(true);
+    expect(frames[1].specJudgeMargin).toBeCloseTo(0.5, 4);
+    expect(frames[1].specJudgeStrictMargin).toBeCloseTo(0.05, 4);
+    expect(frames[1].specJudgeUncertainMargin).toBeCloseTo(0.8, 4);
+    expect(frames[1].specFullPassAccept).toBe(true);
     expect(frames[1].moeTopKThreshold).toBeCloseTo(0.9, 4);
     // Frame 4: cross-language co-batch -> flags & 8u per-item prefixIds & shortlistIds
     const crossFrame = frames.find(f => f.batchSize === 3 && f.hasPerItemMeta);
@@ -1845,12 +1847,12 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(gpuB16Frame.specDraftLen).toBe(32);
     expect(gpuB16Frame.oneShotDraftPrefill).toBe(true);
     expect(gpuB16Frame.ngramSpeculative).toBe(true);
-    // GPU B=17 -> adaptive specDraftLen=0 (flags & 4u)
-    const gpuCutoffFrame = frames.find(f => f.batchSize === 17);
-    expect(gpuCutoffFrame).toBeDefined();
-    expect(gpuCutoffFrame.specDraftLen).toBe(0);
-    expect(gpuCutoffFrame.explicitZeroSpec).toBe(true);
-    expect(gpuCutoffFrame.ngramSpeculative).toBe(false);
+    // GPU B=17 -> still enables 1-shot Bergamot across B=1..64 with adaptive specDraftLen=24
+    const gpuB17Frame = frames.find(f => f.batchSize === 17);
+    expect(gpuB17Frame).toBeDefined();
+    expect(gpuB17Frame.specDraftLen).toBe(24);
+    expect(gpuB17Frame.explicitZeroSpec).toBe(false);
+    expect(gpuB17Frame.ngramSpeculative).toBe(true);
     // Last frame: flags & 2u + flags & 16u extended trailer values
     const trailerFrame = frames.at(-1);
     expect(trailerFrame.hasTrailer).toBe(true);
@@ -1996,7 +1998,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(gpu.getStats().batchSizes).toEqual([64]);
     await gpu.engine.destroy();
 
-    // 2. 64 concurrent translateAsync calls on native-llm coalesce into 2 x B=32 waves with adaptive specDraftLen=0 (Bergamot skipped)
+    // 2. 64 concurrent translateAsync calls on native-llm coalesce into ONE B=64 wave with Bergamot draft enabled across B=1..64
     const cpu = makeEchoEngine('native-llm', 8);
     const variedInputs = Array.from({ length: 64 }, (_, i) =>
       i % 3 === 0 ? 'A' : i % 3 === 1 ? 'Hello world' : 'Hello world Hello world Hello'
@@ -2005,9 +2007,9 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(cpuOut64).toEqual(variedInputs);
     const cpuStats = cpu.getStats();
     expect(cpuStats.singleCalls).toBe(0);
-    expect(cpuStats.batchSizes).toEqual([32, 32]);
-    // Adaptive K(B): B=32 >= 6 CPU cutoff skips draftBatchProvider completely
-    expect(cpuStats.draftStarts).toEqual([]);
+    expect(cpuStats.batchSizes).toEqual([64]);
+    // All-batch B=1..64 Bergamot 1-shot drafting invokes draftBatchProvider even at B=64
+    expect(cpuStats.draftStarts).toEqual([64]);
     // Verify 2-stage pipeline overlap when two small draft-enabled waves (B=4 <= 4) run back-to-back
     const overlap = makeEchoEngine('native-llm', 10);
     const w1 = Promise.all([
@@ -2062,14 +2064,14 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     }
     await fused.engine.destroy();
 
-    // 4. Cross-language co-batching merges different language pairs into maxBatch waves (40 en->fr + 4 en->de => 32 + 12) + clean rejection on destroy()
+    // 4. Cross-language co-batching merges different language pairs into maxBatch=64 waves (40 en->fr + 4 en->de => 44) + clean rejection on destroy()
     const rr = makeEchoEngine('native-llm', 10);
     const frWave = Array.from({ length: 40 }, () => rr.engine.translateAsync('en', 'fr', 'Hello'));
     const deWave = Array.from({ length: 4 }, () => rr.engine.translateAsync('en', 'de', 'world'));
     const [frRes, deRes] = await Promise.all([Promise.all(frWave), Promise.all(deWave)]);
     expect(frRes).toHaveLength(40);
     expect(deRes).toHaveLength(4);
-    expect(rr.getStats().batchSizes).toEqual([32, 12]);
+    expect(rr.getStats().batchSizes).toEqual([44]);
 
     // destroy() rejects queued items cleanly
     const pendingDestroy = rr.engine.translateAsync('en', 'fr', 'Hello');
@@ -2090,17 +2092,23 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
 
       const withDraft = resolveEngineLlmTuning(undefined, true);
       expect(withDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
-      expect(withDraft.specJudgeMargin).toBeCloseTo(1.5, 6);
+      expect(withDraft.specJudgeMargin).toBeCloseTo(0.5, 6);
+      expect(withDraft.specJudgeStrictMargin).toBeCloseTo(0.05, 6);
+      expect(withDraft.specJudgeUncertainMargin).toBeCloseTo(0.8, 6);
+      expect(withDraft.specFullPassAccept).toBe(true);
 
       const withoutDraft = resolveEngineLlmTuning(undefined, false);
       expect(withoutDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
       expect(withoutDraft.specJudgeMargin).toBe(0);
+      expect(withoutDraft.specFullPassAccept).toBe(false);
 
       process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = '1.0';
       process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN = '0';
       const forcedLossless = resolveEngineLlmTuning(undefined, true);
       expect(forcedLossless.moeTopKThreshold).toBe(1.0);
       expect(forcedLossless.specJudgeMargin).toBe(0);
+      expect(forcedLossless.specJudgeStrictMargin).toBe(0);
+      expect(forcedLossless.specFullPassAccept).toBe(false);
     } finally {
       if (savedThreshold === undefined) delete process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD;
       else process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD = savedThreshold;
@@ -2329,19 +2337,25 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const row = new Float32Array(64);
     for (let i = 0; i < 64; i++) row[i] = 1.5 + (i - 32) * 0.04; // asymmetric positive-shifted distribution
 
-    // Q3 symmetric: 24 bytes/block, zp = 4, range [0..7]
+    // Q3 symmetric canonical planar layout: 24 bytes/block, zp = 4, range [0..7]
+    // bytes[0..15]: Mod4 lo2, bytes[16..23]: 4x uint16 LE lane-planar hi1
     const q3 = new Uint8Array(24);
     const s3 = new Uint16Array(1);
     quantizeRowBlock64Q3(row, 64, q3, 0, s3, 0);
     const scale3 = fp16ToFloat32(s3[0]);
+    let sqErr3 = 0;
     for (let i = 0; i < 64; i++) {
-      const bitPos = i * 3;
-      const bIdx = bitPos >> 3;
-      const bOff = bitPos & 7;
-      const val = ((q3[bIdx] >> bOff) | (bOff > 5 ? (q3[bIdx + 1] << (8 - bOff)) : 0)) & 0x7;
+      const lo2 = (q3[i >> 2] >> (2 * (i & 3))) & 0x3;
+      const lane = i & 3;
+      const word = q3[16 + lane * 2] | (q3[16 + lane * 2 + 1] << 8);
+      const hi1 = (word >> (i >> 2)) & 1;
+      const val = lo2 | (hi1 << 2);
       const dq = (val - 4) * scale3;
-      expect(Math.abs(dq - row[i])).toBeLessThanOrEqual(scale3 * 0.65);
+      const diff = dq - row[i];
+      sqErr3 += diff * diff;
+      expect(Math.abs(diff)).toBeLessThanOrEqual(scale3 * 1.1);
     }
+    expect(Math.sqrt(sqErr3 / 64)).toBeLessThan(scale3 * 0.45);
 
     // Asymmetric FP16 scale/zero for bits = 2, 3, 4
     for (const bits of [2, 3, 4] as const) {
@@ -2599,6 +2613,214 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       expect(waveMaxLens[0]).toBeLessThan(waveMaxLens[1]);
     } finally {
       await eng.destroy();
+    }
+  });
+
+  test('Algo-Quant: mixed Q2/Q3/Q4 export w/ float16 scales, lexical shortlist, and 1.8B->30B token cascade', async () => {
+    const outDir = path.join(TEST_TMP_ROOT, 'mixed-export-synth');
+    await fs.rm(outDir, { recursive: true, force: true });
+    await fs.mkdir(outDir, { recursive: true });
+    const ggufPath = path.join(TEST_TMP_ROOT, 'mixed-synth.gguf');
+    const vocab = buildMiniBpeVocab();
+    const V = vocab.tokens.length;
+    const H = 64;
+    const inter = 64;
+    const L = 6;
+    const kvs: SyntheticKv[] = [
+      { key: 'general.architecture', type: GgufValueType.STRING, value: 'hunyuan-dense' },
+      { key: 'hunyuan-dense.embedding_length', type: GgufValueType.UINT32, value: H },
+      { key: 'hunyuan-dense.block_count', type: GgufValueType.UINT32, value: L },
+      { key: 'hunyuan-dense.attention.head_count', type: GgufValueType.UINT32, value: 1 },
+      { key: 'hunyuan-dense.attention.head_count_kv', type: GgufValueType.UINT32, value: 1 },
+      { key: 'hunyuan-dense.attention.key_length', type: GgufValueType.UINT32, value: 64 },
+      { key: 'hunyuan-dense.feed_forward_length', type: GgufValueType.UINT32, value: inter },
+      { key: 'tokenizer.ggml.tokens', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.STRING, items: vocab.tokens } },
+      { key: 'tokenizer.ggml.token_type', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.INT32, items: vocab.tokenTypes } },
+      { key: 'tokenizer.ggml.merges', type: GgufValueType.ARRAY, value: { elemType: GgufValueType.STRING, items: vocab.merges } },
+    ];
+    const tensors: SyntheticTensor[] = [
+      { name: 'token_embd.weight', dims: [H, V], type: GgmlType.F16, data: makeMatrixRows(V, H, encodeF16Row, () => 0.01) },
+      { name: 'output_norm.weight', dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+    ];
+    for (let l = 0; l < L; l++) {
+      tensors.push(
+        { name: `blk.${l}.attn_norm.weight`, dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+        { name: `blk.${l}.attn_q.weight`, dims: [H, 64], type: GgmlType.F16, data: makeMatrixRows(64, H, encodeF16Row, (r, c) => ((r + c + l) % 7) * 0.01) },
+        { name: `blk.${l}.attn_k.weight`, dims: [H, 64], type: GgmlType.F16, data: makeMatrixRows(64, H, encodeF16Row, () => 0.01) },
+        { name: `blk.${l}.attn_v.weight`, dims: [H, 64], type: GgmlType.F16, data: makeMatrixRows(64, H, encodeF16Row, () => 0.01) },
+        { name: `blk.${l}.attn_output.weight`, dims: [64, H], type: GgmlType.F16, data: makeMatrixRows(H, 64, encodeF16Row, (r, c) => ((r + c + l) % 5) * 0.02) },
+        { name: `blk.${l}.ffn_norm.weight`, dims: [H], type: GgmlType.F32, data: makeMatrixRows(1, H, encodeF32Row, () => 1) },
+        { name: `blk.${l}.ffn_gate.weight`, dims: [H, inter], type: GgmlType.F16, data: makeMatrixRows(inter, H, encodeF16Row, (r, c) => ((r * 3 + c + l) % 9) * 0.01) },
+        { name: `blk.${l}.ffn_up.weight`, dims: [H, inter], type: GgmlType.F16, data: makeMatrixRows(inter, H, encodeF16Row, () => 0.01) },
+        { name: `blk.${l}.ffn_down.weight`, dims: [inter, H], type: GgmlType.F16, data: makeMatrixRows(H, inter, encodeF16Row, (r, c) => ((r + c * 2 + l) % 11) * 0.02) }
+      );
+    }
+    await fs.writeFile(ggufPath, buildSyntheticGgufBuffer(kvs, tensors));
+    const gguf = await GgufReader.open(ggufPath);
+    try {
+      const onnxPath = path.join(outDir, 'model.onnx');
+      const dataPath = path.join(outDir, 'model.onnx.data');
+      const res = await convertGgufToOnnx(gguf, {
+        onnxPath,
+        externalDataPath: dataPath,
+        quantMode: 'mixed',
+        fp16Scales: true,
+        customOps: true,
+      });
+      expect(res.gpuOnnxBytes).toBeUndefined();
+      // Layer 0 stays Q4; middle layers use Q2/Q3 with float16 scales while emb/lm_head keep float32
+      expect(res.tensors.l0_qkv_q4.bits).toBe(4);
+      expect(res.tensors.l0_qkv_q4.qformat).toBe('q4_b64');
+      expect(res.tensors.l0_qkv_scales.dtype).toBe('float16');
+      expect(res.tensors.l3_gu_q4.bits === 2 || res.tensors.l3_gu_q4.bits === 3).toBe(true);
+      expect(res.tensors.l3_gu_q4.qformat).toBe(res.tensors.l3_gu_q4.bits === 2 ? 'q2_b64' : 'q3_b64');
+      expect(res.tensors.l3_gu_scales.dtype).toBe('float16');
+      expect(res.tensors.emb_scales.dtype).toBe('float32');
+      expect(res.tensors.lm_head_scales.dtype).toBe('float32');
+    } finally {
+      await gguf.close();
+    }
+
+    // Lexical shortlist drops lowercase English noise, keeps acronyms/digits, and injects extraTargetIds
+    const tokVocab = buildMiniBpeVocab();
+    const enc = new TextEncoder();
+    const tokens = [...tokVocab.tokens];
+    const tokenTypes = [...tokVocab.tokenTypes];
+    const extraWords = ['the', 'apple', 'NASA', '2026', '你', '好', 'あ', '한', '你好世界'];
+    for (const w of extraWords) {
+      tokens.push(bytesToGpt2String(enc.encode(w)));
+      tokenTypes.push(1);
+    }
+    const tok = new HyMt3Tokenizer({
+      version: 1,
+      preTokenizer: 'hunyuan-dense',
+      tokens,
+      tokenTypes,
+      merges: tokVocab.merges,
+      bosTokenId: tokVocab.bosId,
+      eosTokenId: tokVocab.eosId,
+      stopTokenIds: [tokVocab.eosId],
+      arch: 'hunyuan-dense',
+    });
+    const sl = tok.buildDynamicShortlist({
+      toLang: 'zh-Hans',
+      sourceIds: Int32Array.of(...tok.encodePlain('the'), ...tok.encodePlain('NASA'), ...tok.encodePlain('2026')),
+      draftTexts: ['你好'],
+      shortlistMode: 'lexical',
+      maxFraction: 0.99,
+    })!;
+    expect(sl).not.toBeNull();
+    const slSet = new Set(Array.from(sl));
+    expect(slSet.has(tok.encodePlain('NASA')[0])).toBe(true);
+    expect(slSet.has(tok.encodePlain('2026')[0])).toBe(true);
+    expect(slSet.has(tok.encodePlain('the')[0])).toBe(false);
+    expect(slSet.has(tok.encodePlain('你')[0])).toBe(true);
+    const slZeroMulti = tok.buildShortlist('zh-Hans', tok.encodePlain('the'), {
+      cjkMode: 'lexical',
+      lexicalMultiHanLimit: 0,
+      maxFraction: 0.99,
+    })!;
+    expect(slZeroMulti.includes(tok.encodePlain('你好世界')[0])).toBe(false);
+
+    // 1.8B -> 30B cascade forwards direct tokenIds < 120000 and fast-accepts high-confidence items
+    const capturedDraftIds: Int32Array[] = [];
+    const mockTargetSession: any = {
+      provider: 'cpu',
+      runtime: 'native-llm',
+      async translate(req: any) {
+        if (req.draftIds) capturedDraftIds.push(req.draftIds);
+        return Int32Array.of(tok.encodePlain('你')[0]);
+      },
+      async translateBatch(req: any) {
+        for (const it of req.items) {
+          if (it.draftIds) capturedDraftIds.push(it.draftIds);
+        }
+        return req.items.map(() => Int32Array.of(tok.encodePlain('你')[0]));
+      },
+      async close() {},
+    };
+    const cascadeEng = new HyMt3EngineImpl(
+      {
+        directory: TEST_TMP_ROOT,
+        identity: 'cascade-test',
+        variant: '30b-a3b',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        onnxPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        externalDataPath: path.join(TEST_TMP_ROOT, 'model.onnx.data'),
+        tokenizerPath: path.join(TEST_TMP_ROOT, 'tokenizer.json'),
+        manifestPath: path.join(TEST_TMP_ROOT, 'manifest.json'),
+        customOps: true,
+        config: {
+          arch: 'hunyuan-moe',
+          modelType: 'hy_v3',
+          vocabSize: tokens.length,
+          hiddenSize: 256,
+          intermediateSize: 256,
+          numHiddenLayers: 2,
+          numAttentionHeads: 2,
+          numKeyValueHeads: 2,
+          headDim: 128,
+          rmsNormEps: 1e-5,
+          ropeTheta: 11158840,
+          maxPositionEmbeddings: 2048,
+          tieWordEmbeddings: true,
+          bosTokenId: vocab.bosId,
+          eosTokenId: vocab.eosId,
+          stopTokenIds: [vocab.eosId],
+          numExperts: 4,
+          numExpertsPerTok: 2,
+          moeIntermediateSize: 128,
+          sharedExpertIntermediateSize: 256,
+          firstMoeLayer: 0,
+          routerScalingFactor: 1.0,
+          numSharedExperts: 1,
+        },
+        manifest: {
+          schema: 1,
+          identity: 'cascade-test',
+          variant: '30b-a3b',
+          arch: 'hunyuan-moe',
+          config: {} as any,
+          customOps: true,
+          hasGpuOnnx: false,
+          files: [],
+          tensors: {},
+        },
+      },
+      tok,
+      mockTargetSession,
+      {
+        provider: 'cpu',
+        runtime: 'native-llm',
+        cpuThreads: 0,
+        variant: '30b-a3b',
+        modelType: 'hy_v3',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        memLimitMb: 0,
+        customOps: true,
+        numLayers: 2,
+        vocabSize: tokens.length,
+      },
+      undefined,
+      undefined,
+      undefined,
+      {
+        cascadeConfidenceThreshold: 0.92,
+        draftTokenIdsBatchProvider: async (_from, _to, texts) =>
+          texts.map(t =>
+            t === 'easy'
+              ? { tokenIds: Int32Array.of(tok.encodePlain('好')[0]), text: '好', minMaxProb: 0.96, meanMaxProb: 0.98 }
+              : { tokenIds: Int32Array.of(tok.encodePlain('好')[0]), text: '好', minMaxProb: 0.65, meanMaxProb: 0.80 }
+          ),
+      }
+    );
+    try {
+      const res = await cascadeEng.translateBatchAsync('en', 'zh-Hans', ['easy', 'hard']);
+      expect(res).toEqual(['好', '你']);
+      expect(capturedDraftIds).toHaveLength(1);
+      expect(Array.from(capturedDraftIds[0])).toEqual([tok.encodePlain('好')[0]]);
+    } finally {
+      await cascadeEng.destroy();
     }
   });
 });

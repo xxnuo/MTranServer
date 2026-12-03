@@ -1,4 +1,4 @@
-import type { HyMt3GlossaryInput, HyMt3LanguageEntry, HyMt3ScriptFamily } from './types.js';
+import type { HyMt3GlossaryInput, HyMt3LanguageEntry, HyMt3ScriptFamily, HyMt3ShortlistMode } from './types.js';
 
 export const HY_MT3_LANGUAGES: readonly HyMt3LanguageEntry[] = [
   // 33 core languages (supported since Hy-MT2)
@@ -358,17 +358,26 @@ export interface VocabShortlistIndex {
   readonly vocabSize: number;
   readonly baseIds: Int32Array;
   readonly tightBaseIds?: Int32Array;
+  readonly compactBaseIds?: Int32Array;
   readonly scriptTokens: Map<HyMt3ScriptFamily, Int32Array>;
-  readonly cjkTieredTokens?: Map<HyMt3ScriptFamily, { priority: Int32Array; multiHan: Int32Array }>;
+  readonly cjkTieredTokens?: Map<
+    HyMt3ScriptFamily,
+    { priority: Int32Array; pureScript: Int32Array; multiHan: Int32Array }
+  >;
   readonly wordCount: number;
   readonly sourceVariantTokens?: Map<number, Int32Array>;
+  readonly highSignalSourceWords?: Uint32Array;
   readonly targetBitsetCache?: Map<string, { words: Uint32Array; count: number; baseIds?: Int32Array | null }>;
 }
 
 export interface TargetShortlistOptions {
   maxFraction?: number;
-  cjkMode?: 'safe' | 'tight';
+  cjkMode?: HyMt3ShortlistMode;
   cjkCap?: number;
+  extraTargetIds?: ArrayLike<number>;
+  lexicalSingleHanLimit?: number;
+  lexicalMultiHanLimit?: number;
+  filterSourceNoise?: boolean;
 }
 
 function isKanaOrHangulCp(cp: number): boolean {
@@ -383,15 +392,38 @@ function isKanaOrHangulCp(cp: number): boolean {
   );
 }
 
+function isHanCp(cp: number): boolean {
+  return (
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x20000 && cp <= 0x2a6df) ||
+    (cp >= 0xf900 && cp <= 0xfaff)
+  );
+}
+
+const EN_FUNCTION_STOPWORDS = new Set([
+  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am',
+  'of', 'in', 'to', 'for', 'with', 'on', 'at', 'by', 'from', 'as', 'and', 'or',
+  'but', 'if', 'that', 'this', 'these', 'those', 'it', 'its', 'they', 'them',
+  'their', 'he', 'she', 'his', 'her', 'we', 'our', 'you', 'your', 'who', 'which',
+  'what', 'when', 'where', 'why', 'how', 'will', 'would', 'can', 'could', 'should',
+  'may', 'might', 'have', 'has', 'had', 'do', 'does', 'did', 'not',
+]);
+
 function resolveCjkShortlistConfig(options?: number | TargetShortlistOptions): {
   maxFraction: number;
-  cjkMode: 'safe' | 'tight';
+  cjkMode: HyMt3ShortlistMode;
   cjkCap: number;
+  lexicalSingleHanLimit: number;
+  lexicalMultiHanLimit: number;
+  extraTargetIds?: ArrayLike<number>;
+  filterSourceNoise?: boolean;
 } {
   const opts = typeof options === 'number' ? { maxFraction: options } : (options ?? {});
   const maxFraction = opts.maxFraction ?? 0.6;
   const rawMode = process.env.MTRAN_LLM_CJK_SHORTLIST?.trim().toLowerCase();
-  const cjkMode: 'safe' | 'tight' = opts.cjkMode ?? (rawMode === 'tight' ? 'tight' : 'safe');
+  const cjkMode: HyMt3ShortlistMode =
+    opts.cjkMode ?? (rawMode === 'lexical' ? 'lexical' : rawMode === 'tight' ? 'tight' : 'safe');
   let cjkCap = opts.cjkCap ?? 18000;
   if (opts.cjkCap === undefined) {
     const rawCap = process.env.MTRAN_LLM_CJK_SHORTLIST_CAP?.trim();
@@ -402,7 +434,15 @@ function resolveCjkShortlistConfig(options?: number | TargetShortlistOptions): {
       }
     }
   }
-  return { maxFraction, cjkMode, cjkCap };
+  return {
+    maxFraction,
+    cjkMode,
+    cjkCap,
+    lexicalSingleHanLimit: opts.lexicalSingleHanLimit ?? 3000,
+    lexicalMultiHanLimit: opts.lexicalMultiHanLimit ?? 1500,
+    extraTargetIds: opts.extraTargetIds,
+    filterSourceNoise: opts.filterSourceNoise,
+  };
 }
 
 export function buildVocabShortlistIndex(
@@ -413,6 +453,9 @@ export function buildVocabShortlistIndex(
 ): VocabShortlistIndex {
   const baseList: number[] = [];
   const tightBaseList: number[] = [];
+  const compactBaseList: number[] = [];
+  const wordCount = (vocabSize + 31) >>> 5;
+  const highSignalSourceWords = new Uint32Array(wordCount);
   const baseSet = new Set<number>();
   for (const id of extraBaseIds) {
     if (id >= 0 && id < vocabSize) baseSet.add(id);
@@ -422,6 +465,11 @@ export function buildVocabShortlistIndex(
   const scriptFamilies = Object.keys(SCRIPT_RANGES) as Array<Exclude<HyMt3ScriptFamily, 'other'>>;
   for (const s of scriptFamilies) scriptBuckets.set(s, []);
   const cjkPriorityBuckets = new Map<HyMt3ScriptFamily, number[]>([
+    ['zh', []],
+    ['jpan', []],
+    ['hang', []],
+  ]);
+  const cjkPureScriptBuckets = new Map<HyMt3ScriptFamily, number[]>([
     ['zh', []],
     ['jpan', []],
     ['hang', []],
@@ -438,13 +486,16 @@ export function buildVocabShortlistIndex(
     if (isSpecial || baseSet.has(id)) {
       baseList.push(id);
       tightBaseList.push(id);
+      if (baseSet.has(id)) {
+        compactBaseList.push(id);
+      }
       continue;
     }
     const text = decodeTokenText(id);
     if (text === null || text.length === 0) {
-      // Raw byte-level partial UTF-8 sequence or empty token: keep in base set so BPE never fails
+      // Raw byte-level partial UTF-8 sequence or empty token: keep in all base sets so BPE Hangul/Katakana splits never fail
       baseList.push(id);
-      // Preserve single-byte tokens (id < 256) in tightBaseList as universal byte fallback.
+      compactBaseList.push(id);
       if (id < 256) {
         tightBaseList.push(id);
       }
@@ -455,6 +506,7 @@ export function buildVocabShortlistIndex(
     let nonCommonCount = 0;
     let charCount = 0;
     let hasKanaOrHangul = false;
+    let hasHan = false;
     const matchedScripts = new Set<HyMt3ScriptFamily>();
     for (const ch of text) {
       charCount++;
@@ -466,6 +518,7 @@ export function buildVocabShortlistIndex(
       if (isCommonPunctOrSymbol(cp)) continue;
       nonCommonCount++;
       if (isKanaOrHangulCp(cp)) hasKanaOrHangul = true;
+      if (isHanCp(cp)) hasHan = true;
       for (const s of scriptFamilies) {
         if (matchesRanges(cp, SCRIPT_RANGES[s])) {
           matchedScripts.add(s);
@@ -473,17 +526,23 @@ export function buildVocabShortlistIndex(
       }
     }
 
+    if (nonCommonCount > 0 || asciiLetters === 0 || !EN_FUNCTION_STOPWORDS.has(text.trim().toLowerCase())) {
+      highSignalSourceWords[id >>> 5] |= 1 << (id & 31);
+    }
+
     if (nonCommonCount === 0) {
       if (asciiLetters === 0) {
         baseList.push(id);
-        // Keep byte-fallback tokens (<0x..> / single bytes) and 1-2 char punct/digits in tightBaseList.
+        // Keep byte-fallback tokens (<0x..> / single bytes) and 1-2 char punct/digits in tight & compact bases.
         if (id < 256 || charCount <= 2 || /^<0x[0-9a-fA-F]{2}>$/.test(text)) {
           tightBaseList.push(id);
+          compactBaseList.push(id);
         }
       } else if (asciiLetters === 1 && text.trim().length === 1) {
         // Keep single ASCII letters in base set as safe fallback while excluding 62k+ multi-char English/Latin words
         baseList.push(id);
         tightBaseList.push(id);
+        compactBaseList.push(id);
       } else {
         scriptBuckets.get('latn')!.push(id);
         const norm = text.trim().toLowerCase();
@@ -500,6 +559,9 @@ export function buildVocabShortlistIndex(
       for (const s of matchedScripts) {
         scriptBuckets.get(s)!.push(id);
         if (s === 'zh' || s === 'jpan' || s === 'hang') {
+          if (hasKanaOrHangul && !hasHan && (s === 'jpan' || s === 'hang')) {
+            cjkPureScriptBuckets.get(s)!.push(id);
+          }
           if (charCount <= 1 || hasKanaOrHangul) {
             cjkPriorityBuckets.get(s)!.push(id);
           } else {
@@ -514,10 +576,14 @@ export function buildVocabShortlistIndex(
   for (const [s, arr] of scriptBuckets) {
     scriptTokens.set(s, Int32Array.from(arr));
   }
-  const cjkTieredTokens = new Map<HyMt3ScriptFamily, { priority: Int32Array; multiHan: Int32Array }>();
+  const cjkTieredTokens = new Map<
+    HyMt3ScriptFamily,
+    { priority: Int32Array; pureScript: Int32Array; multiHan: Int32Array }
+  >();
   for (const s of ['zh', 'jpan', 'hang'] as const) {
     cjkTieredTokens.set(s, {
       priority: Int32Array.from(cjkPriorityBuckets.get(s)!),
+      pureScript: Int32Array.from(cjkPureScriptBuckets.get(s)!),
       multiHan: Int32Array.from(cjkMultiHanBuckets.get(s)!),
     });
   }
@@ -535,10 +601,12 @@ export function buildVocabShortlistIndex(
     vocabSize,
     baseIds: Int32Array.from(baseList),
     tightBaseIds: Int32Array.from(tightBaseList),
+    compactBaseIds: Int32Array.from(compactBaseList),
     scriptTokens,
     cjkTieredTokens,
-    wordCount: (vocabSize + 31) >>> 5,
+    wordCount,
     sourceVariantTokens,
+    highSignalSourceWords,
     targetBitsetCache: new Map(),
   };
 }
@@ -546,12 +614,19 @@ export function buildVocabShortlistIndex(
 function getBaseTargetBitset(
   index: VocabShortlistIndex,
   entry: HyMt3LanguageEntry,
-  cjkMode: 'safe' | 'tight' = 'safe',
-  cjkCap = 18000
+  cjkMode: HyMt3ShortlistMode = 'safe',
+  cjkCap = 18000,
+  lexicalSingleHanLimit = 2500,
+  lexicalMultiHanLimit = 0
 ): { words: Uint32Array; count: number; baseIds?: Int32Array | null; cachedFraction?: number } | null {
   const isCjk = entry.script === 'zh' || entry.script === 'jpan' || entry.script === 'hang';
-  const useTightCjk = isCjk && cjkMode === 'tight' && index.cjkTieredTokens?.has(entry.script);
-  const cacheKey = useTightCjk ? `${entry.code}:tight:${cjkCap}` : entry.code;
+  const useLexicalCjk = isCjk && cjkMode === 'lexical' && index.cjkTieredTokens?.has(entry.script);
+  const useTightCjk = !useLexicalCjk && isCjk && cjkMode === 'tight' && index.cjkTieredTokens?.has(entry.script);
+  const cacheKey = useLexicalCjk
+    ? `${entry.code}:lexical:${lexicalSingleHanLimit}:${lexicalMultiHanLimit}`
+    : useTightCjk
+      ? `${entry.code}:tight:${cjkCap}`
+      : entry.code;
   const cached = index.targetBitsetCache?.get(cacheKey);
   if (cached) return cached;
 
@@ -570,7 +645,24 @@ function getBaseTargetBitset(
     }
   };
 
-  if (useTightCjk) {
+  if (useLexicalCjk) {
+    const base = index.compactBaseIds ?? index.tightBaseIds ?? index.baseIds;
+    for (let i = 0; i < base.length; i++) addId(base[i]);
+    const tiered = index.cjkTieredTokens!.get(entry.script)!;
+    if (entry.script === 'zh') {
+      const singleLim = Math.min(lexicalSingleHanLimit, tiered.priority.length);
+      for (let i = 0; i < singleLim; i++) addId(tiered.priority[i]);
+      const multiLim = Math.min(lexicalMultiHanLimit, tiered.multiHan.length);
+      for (let i = 0; i < multiLim; i++) addId(tiered.multiHan[i]);
+    } else if (entry.script === 'jpan') {
+      for (let i = 0; i < tiered.pureScript.length; i++) addId(tiered.pureScript[i]);
+      for (let i = 0; i < tiered.priority.length; i++) addId(tiered.priority[i]);
+      const jaMultiLim = Math.min(Math.min(500, lexicalMultiHanLimit), tiered.multiHan.length);
+      for (let i = 0; i < jaMultiLim; i++) addId(tiered.multiHan[i]);
+    } else {
+      for (let i = 0; i < tiered.pureScript.length; i++) addId(tiered.pureScript[i]);
+    }
+  } else if (useTightCjk) {
     const base = index.tightBaseIds ?? index.baseIds;
     for (let i = 0; i < base.length; i++) addId(base[i]);
     const tiered = index.cjkTieredTokens!.get(entry.script)!;
@@ -715,34 +807,71 @@ export function buildTargetShortlist(
     return null;
   }
 
-  const { maxFraction, cjkMode, cjkCap } = resolveCjkShortlistConfig(maxFractionOrOptions);
-  const baseTarget = getBaseTargetBitset(index, entry, cjkMode, cjkCap);
+  const {
+    maxFraction,
+    cjkMode,
+    cjkCap,
+    lexicalSingleHanLimit,
+    lexicalMultiHanLimit,
+    extraTargetIds,
+    filterSourceNoise,
+  } = resolveCjkShortlistConfig(maxFractionOrOptions);
+  const baseTarget = getBaseTargetBitset(
+    index,
+    entry,
+    cjkMode,
+    cjkCap,
+    lexicalSingleHanLimit,
+    lexicalMultiHanLimit
+  );
   if (!baseTarget) {
     return null;
   }
 
-  if (!sourceIds || sourceIds.length === 0) {
+  const hasExtra = extraTargetIds !== undefined && extraTargetIds.length > 0;
+  const hasSource = sourceIds !== undefined && sourceIds.length > 0;
+  if (!hasSource && !hasExtra) {
     return getCachedBaseShortlist(index, baseTarget, maxFraction);
   }
 
+  const applyNoiseFilter = filterSourceNoise ?? (cjkMode === 'lexical' && entry.script !== 'latn');
+  const highSignal = applyNoiseFilter ? index.highSignalSourceWords : undefined;
+  const isKeepSourceId = (sid: number): boolean => {
+    if (sid < 0 || sid >= index.vocabSize) return false;
+    if (!highSignal) return true;
+    return (highSignal[sid >>> 5] & (1 << (sid & 31))) !== 0;
+  };
+
   const baseWords = baseTarget.words;
   let hasMissing = false;
-  for (let i = 0; i < sourceIds.length; i++) {
-    const sid = sourceIds[i];
-    if (sid >= 0 && sid < index.vocabSize && (baseWords[sid >>> 5] & (1 << (sid & 31))) === 0) {
-      hasMissing = true;
-      break;
-    }
-    const variants = index.sourceVariantTokens?.get(sid);
-    if (variants) {
-      for (let j = 0; j < variants.length; j++) {
-        const vid = variants[j];
-        if (vid >= 0 && vid < index.vocabSize && (baseWords[vid >>> 5] & (1 << (vid & 31))) === 0) {
-          hasMissing = true;
-          break;
-        }
+  if (hasExtra) {
+    for (let i = 0; i < extraTargetIds!.length; i++) {
+      const tid = extraTargetIds![i];
+      if (tid >= 0 && tid < index.vocabSize && (baseWords[tid >>> 5] & (1 << (tid & 31))) === 0) {
+        hasMissing = true;
+        break;
       }
-      if (hasMissing) break;
+    }
+  }
+  if (!hasMissing && hasSource) {
+    for (let i = 0; i < sourceIds!.length; i++) {
+      const sid = sourceIds![i];
+      if (!isKeepSourceId(sid)) continue;
+      if ((baseWords[sid >>> 5] & (1 << (sid & 31))) === 0) {
+        hasMissing = true;
+        break;
+      }
+      const variants = index.sourceVariantTokens?.get(sid);
+      if (variants) {
+        for (let j = 0; j < variants.length; j++) {
+          const vid = variants[j];
+          if (vid >= 0 && vid < index.vocabSize && (baseWords[vid >>> 5] & (1 << (vid & 31))) === 0) {
+            hasMissing = true;
+            break;
+          }
+        }
+        if (hasMissing) break;
+      }
     }
   }
   if (!hasMissing) {
@@ -761,12 +890,21 @@ export function buildTargetShortlist(
     }
   };
 
-  for (let i = 0; i < sourceIds.length; i++) {
-    const sid = sourceIds[i];
-    addId(sid);
-    const variants = index.sourceVariantTokens?.get(sid);
-    if (variants) {
-      for (let j = 0; j < variants.length; j++) addId(variants[j]);
+  if (hasExtra) {
+    for (let i = 0; i < extraTargetIds!.length; i++) {
+      addId(extraTargetIds![i]);
+    }
+  }
+
+  if (hasSource) {
+    for (let i = 0; i < sourceIds!.length; i++) {
+      const sid = sourceIds![i];
+      if (!isKeepSourceId(sid)) continue;
+      addId(sid);
+      const variants = index.sourceVariantTokens?.get(sid);
+      if (variants) {
+        for (let j = 0; j < variants.length; j++) addId(variants[j]);
+      }
     }
   }
 

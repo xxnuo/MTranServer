@@ -14,6 +14,7 @@ export type LlmInitOptions = {
   provider?: 'cpu' | 'webgpu' | 'cuda' | 'dml' | 'coreml';
   moeTopKThreshold?: number;
   moeMinTopK?: number;
+  kvQuant?: 'f16' | 'i8';
 };
 
 export type LlmTranslateRequest = {
@@ -68,6 +69,8 @@ export type LlmBatchTranslateStats = {
   generatedTokens: number;
   acceptedDraftTokens: number;
   totalMs: number;
+  meanMaxProb?: number;
+  minMaxProb?: number;
 };
 
 export type LlmBatchTranslateResult = {
@@ -84,6 +87,8 @@ export type LlmTranslateStats = {
   speculativeSteps: number;
   ttftMs: number;
   totalMs: number;
+  meanMaxProb?: number;
+  minMaxProb?: number;
 };
 
 export type LlmTranslateResult = {
@@ -114,6 +119,7 @@ export type NativeLlmEnvDefaults = {
   specJudgeStrictMargin: number;
   specJudgeUncertainMargin: number;
   specFullPassAccept: boolean;
+  kvQuant?: 'f16' | 'i8';
 };
 
 function parseNonNegIntEnv(raw: string | undefined, fallback: number, minVal = 0): number {
@@ -140,6 +146,8 @@ function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
 
 /** Read Hy-MT3 performance tuning env vars with safe lossless defaults. */
 export function resolveNativeLlmEnvDefaults(): NativeLlmEnvDefaults {
+  const rawKv = process.env.MTRAN_LLM_KV_QUANT?.trim().toLowerCase();
+  const kvQuant: 'f16' | 'i8' | undefined = rawKv === 'i8' || rawKv === 'int8' ? 'i8' : rawKv === 'f16' || rawKv === 'fp16' ? 'f16' : undefined;
   return {
     prefixCacheCapacity: parseNonNegIntEnv(process.env.MTRAN_LLM_PREFIX_CACHE_CAPACITY, 128, 0),
     specJudgeMargin: parseFloatEnv(process.env.MTRAN_LLM_SPEC_JUDGE_MARGIN, 0.0, false, 0.0),
@@ -148,6 +156,7 @@ export function resolveNativeLlmEnvDefaults(): NativeLlmEnvDefaults {
     specJudgeStrictMargin: parseFloatEnv(process.env.MTRAN_LLM_SPEC_STRICT_MARGIN, 0.0, false, 0.0),
     specJudgeUncertainMargin: parseFloatEnv(process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN, 0.0, false, 0.0),
     specFullPassAccept: parseBoolEnv(process.env.MTRAN_LLM_SPEC_FULL_PASS, false),
+    ...(kvQuant ? { kvQuant } : {}),
   };
 }
 
@@ -168,6 +177,7 @@ export async function createNativeLlmSession(
       prefixCacheCapacity: options.prefixCacheCapacity ?? envDefaults.prefixCacheCapacity,
       moeTopKThreshold: options.moeTopKThreshold ?? envDefaults.moeTopKThreshold,
       moeMinTopK: options.moeMinTopK ?? envDefaults.moeMinTopK,
+      ...(options.kvQuant ?? envDefaults.kvQuant ? { kvQuant: options.kvQuant ?? envDefaults.kvQuant } : {}),
     };
     const handle = await binding.llmInit(model, library, resolvedOptions);
     let closed: Promise<void> | undefined;

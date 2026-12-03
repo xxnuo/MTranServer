@@ -2,8 +2,13 @@ import { open, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import protobuf from 'protobufjs';
 import schema from '../converter/schema.json';
-import { GgufReader, float32ToFp16Bits, fp16ToFloat32, quantizeRowBlock64Q4 } from './gguf.js';
-import type { HyMt3ArchitectureConfig, HyMt3TensorManifestEntry } from './types.js';
+import { GgufReader, float32ToFp16Bits, fp16ToFloat32, quantizeRowBlock64Q2, quantizeRowBlock64Q4 } from './gguf.js';
+import type {
+  HyMt3ArchitectureConfig,
+  HyMt3QuantFormat,
+  HyMt3QuantMode,
+  HyMt3TensorManifestEntry,
+} from './types.js';
 
 const modelType = protobuf.Root.fromJSON(schema).lookupType('onnx.ModelProto');
 
@@ -11,6 +16,7 @@ const ONNX_FLOAT = 1;
 const ONNX_UINT8 = 2;
 const ONNX_INT32 = 6;
 const ONNX_INT64 = 7;
+const ONNX_FLOAT16 = 10;
 const DATA_LOCATION_EXTERNAL = 1;
 
 interface OnnxAttribute {
@@ -147,18 +153,63 @@ class ExternalDataWriter {
   }
 }
 
-async function streamQ4MatrixToExternal(
+function quantizeRowSymmetric(
+  bits: 2 | 3 | 4,
+  row: Float32Array,
+  cols: number,
+  qOut: Uint8Array,
+  qOutOffset: number,
+  sOut: Float32Array | Uint16Array,
+  sOutOffset: number
+): void {
+  if (bits === 4) {
+    if (sOut instanceof Uint16Array) {
+      const nb = Math.ceil(cols / 64);
+      const tmpS = new Float32Array(nb);
+      quantizeRowBlock64Q4(row, cols, qOut, qOutOffset, tmpS, 0);
+      for (let b = 0; b < nb; b++) sOut[sOutOffset + b] = float32ToFp16Bits(tmpS[b]);
+    } else {
+      quantizeRowBlock64Q4(row, cols, qOut, qOutOffset, sOut, sOutOffset);
+    }
+    return;
+  }
+  if (bits === 3) {
+    if (sOut instanceof Uint16Array) {
+      quantizeRowBlock64Q3(row, cols, qOut, qOutOffset, sOut, sOutOffset);
+    } else {
+      const nb = Math.ceil(cols / 64);
+      const tmpS = new Uint16Array(nb);
+      quantizeRowBlock64Q3(row, cols, qOut, qOutOffset, tmpS, 0);
+      for (let b = 0; b < nb; b++) sOut[sOutOffset + b] = fp16ToFloat32(tmpS[b]);
+    }
+    return;
+  }
+  if (sOut instanceof Uint16Array) {
+    quantizeRowBlock64Q2Mse(row, cols, qOut, qOutOffset, sOut, sOutOffset);
+  } else {
+    const nb = Math.ceil(cols / 64);
+    const tmpS = new Uint16Array(nb);
+    quantizeRowBlock64Q2Mse(row, cols, qOut, qOutOffset, tmpS, 0);
+    for (let b = 0; b < nb; b++) sOut[sOutOffset + b] = fp16ToFloat32(tmpS[b]);
+  }
+}
+
+async function streamQuantizedMatrixToExternal(
   writer: ExternalDataWriter,
   gguf: GgufReader,
   tensorNames: string[],
-  cols: number
+  cols: number,
+  bits: 2 | 3 | 4 = 4,
+  fp16Scales = false,
+  transformRow?: (name: string, localRow: number, row: Float32Array) => void
 ): Promise<{
   totalRows: number;
   qRef: { offset: number; length: number };
   sRef: { offset: number; length: number };
 }> {
   const nb = Math.ceil(cols / 64);
-  const qRowBytes = nb * 32;
+  const bpb = bits === 4 ? 32 : bits === 3 ? 24 : 16;
+  const qRowBytes = nb * bpb;
 
   let totalRows = 0;
   for (const name of tensorNames) {
@@ -170,7 +221,7 @@ async function streamQ4MatrixToExternal(
     totalRows += info.dims.slice(1).reduce((a, b) => a * b, 1);
   }
 
-  const allScales = new Float32Array(totalRows * nb);
+  const allScales = fp16Scales ? new Uint16Array(totalRows * nb) : new Float32Array(totalRows * nb);
   const chunkCap = Math.max(1, Math.min(256, Math.floor((2 * 1024 * 1024) / Math.max(1, qRowBytes))));
   const qChunkBuf = new Uint8Array(chunkCap * qRowBytes);
   let qChunkRows = 0;
@@ -178,8 +229,9 @@ async function streamQ4MatrixToExternal(
 
   const qRef = await writer.writeStreamed(async append => {
     for (const name of tensorNames) {
-      await gguf.streamTensorRows(name, (_r, rowF32) => {
-        quantizeRowBlock64Q4(rowF32, cols, qChunkBuf, qChunkRows * qRowBytes, allScales, rowCursor * nb);
+      await gguf.streamTensorRows(name, (r, rowF32) => {
+        if (transformRow) transformRow(name, r, rowF32);
+        quantizeRowSymmetric(bits, rowF32, cols, qChunkBuf, qChunkRows * qRowBytes, allScales, rowCursor * nb);
         qChunkRows++;
         rowCursor++;
         if (qChunkRows === chunkCap) {
@@ -197,6 +249,19 @@ async function streamQ4MatrixToExternal(
   const sRef = await writer.writeBlob(scalesBytes);
 
   return { totalRows, qRef, sRef };
+}
+
+async function streamQ4MatrixToExternal(
+  writer: ExternalDataWriter,
+  gguf: GgufReader,
+  tensorNames: string[],
+  cols: number
+): Promise<{
+  totalRows: number;
+  qRef: { offset: number; length: number };
+  sRef: { offset: number; length: number };
+}> {
+  return streamQuantizedMatrixToExternal(writer, gguf, tensorNames, cols, 4, false);
 }
 
 function buildCosSinCache(ropeTheta: number, headDim: number, maxPos: number): {
@@ -245,9 +310,39 @@ function packBlock64Bits3(qOut: Uint8Array, qBase: number, vals: Uint8Array): vo
   }
 }
 
+function packBlock64Q3Planar(qOut: Uint8Array, qBase: number, vals: Uint8Array): void {
+  // Canonical Q3_Block64 (24B/64 weights):
+  //   bytes[0..15]: Mod4 lo2 (vals[4*j + 0..3] & 3 packed at bits 0,2,4,6)
+  //   bytes[16..23]: 4x uint16_t LE lane-planar hi1 ((vals[4*j + lane] >> 2) & 1 at bit j)
+  let hi0 = 0;
+  let hi1 = 0;
+  let hi2 = 0;
+  let hi3 = 0;
+  for (let j = 0; j < 16; j++) {
+    const p = j << 2;
+    const v0 = vals[p];
+    const v1 = vals[p + 1];
+    const v2 = vals[p + 2];
+    const v3 = vals[p + 3];
+    qOut[qBase + j] = (v0 & 3) | ((v1 & 3) << 2) | ((v2 & 3) << 4) | ((v3 & 3) << 6);
+    if ((v0 & 4) !== 0) hi0 |= 1 << j;
+    if ((v1 & 4) !== 0) hi1 |= 1 << j;
+    if ((v2 & 4) !== 0) hi2 |= 1 << j;
+    if ((v3 & 4) !== 0) hi3 |= 1 << j;
+  }
+  qOut[qBase + 16] = hi0 & 0xff;
+  qOut[qBase + 17] = (hi0 >>> 8) & 0xff;
+  qOut[qBase + 18] = hi1 & 0xff;
+  qOut[qBase + 19] = (hi1 >>> 8) & 0xff;
+  qOut[qBase + 20] = hi2 & 0xff;
+  qOut[qBase + 21] = (hi2 >>> 8) & 0xff;
+  qOut[qBase + 22] = hi3 & 0xff;
+  qOut[qBase + 23] = (hi3 >>> 8) & 0xff;
+}
+
 const Q3_BLOCK64_BUF = new Uint8Array(64);
 
-/** Quantize a float32 row into symmetric 3-bit block64 (zp = 4, 24B/block, FP16 scales). */
+/** Quantize a float32 row into canonical symmetric 3-bit block64 (zp = 4, 24B/block, FP16 MSE-optimal scales). */
 export function quantizeRowBlock64Q3(
   row: Float32Array,
   cols: number,
@@ -267,17 +362,31 @@ export function quantizeRowBlock64Q3(
       if (v < lo) lo = v;
       if (v > hi) hi = v;
     }
-    const rawScale = -lo / 4 > hi / 3 ? -lo / 4 : hi / 3;
-    const sBits = float32ToFp16Bits(rawScale);
+    let s = -lo / 4 > hi / 3 ? -lo / 4 : hi / 3;
+    if (s > 0) {
+      for (let it = 0; it < 4 && s > 0; it++) {
+        let num = 0;
+        let den = 0;
+        const inv = 1 / s;
+        for (let j = start; j < end; j++) {
+          const v = row[j];
+          let q = Math.round(v * inv) + 4;
+          if (q < 0) q = 0;
+          else if (q > 7) q = 7;
+          const c = q - 4;
+          num += v * c;
+          den += c * c;
+        }
+        if (den > 0 && num > 0) s = num / den;
+      }
+    }
+    const sBits = float32ToFp16Bits(s);
     sOut[sOutOffset + b] = sBits;
     const scale = fp16ToFloat32(sBits);
     const qBase = qOutOffset + b * 24;
     if (scale === 0) {
-      for (let g = 0; g < 8; g++) {
-        qOut[qBase + g * 3] = 0x24;
-        qOut[qBase + g * 3 + 1] = 0x49;
-        qOut[qBase + g * 3 + 2] = 0x92;
-      }
+      qOut.fill(0, qBase, qBase + 16);
+      qOut.fill(0xff, qBase + 16, qBase + 24);
       continue;
     }
     const inv = 1 / scale;
@@ -289,7 +398,7 @@ export function quantizeRowBlock64Q3(
       else if (q > 7) q = 7;
       Q3_BLOCK64_BUF[j] = q;
     }
-    packBlock64Bits3(qOut, qBase, Q3_BLOCK64_BUF);
+    packBlock64Q3Planar(qOut, qBase, Q3_BLOCK64_BUF);
   }
 }
 
@@ -722,6 +831,8 @@ export interface ConvertGgufToOnnxOptions {
   expertBits?: 2 | 3 | 4;
   asymmetricMoe?: boolean;
   qkNormBeforeRope?: boolean;
+  quantMode?: HyMt3QuantMode;
+  fp16Scales?: boolean;
 }
 
 export interface ConvertGgufResult {
@@ -765,13 +876,256 @@ function encodeModelProto(
   return modelType.encode(modelType.create(model)).finish();
 }
 
+interface LayerQuantBits {
+  qkv: 2 | 3 | 4;
+  o: 2 | 3 | 4;
+  gu: 2 | 3 | 4;
+  d: 2 | 3 | 4;
+}
+
+interface LayerEqualizationScales {
+  ln1Scale: Float32Array;
+  ln2Scale?: Float32Array;
+  vScale: Float32Array;
+  oInvScale: Float32Array;
+  upScale: Float32Array;
+  downInvScale: Float32Array;
+}
+
+function quantFormatForBits(bits: 2 | 3 | 4): 'q2_b64' | 'q3_b64' | 'q4_b64' {
+  return bits === 4 ? 'q4_b64' : bits === 3 ? 'q3_b64' : 'q2_b64';
+}
+
+function bytesPerBlockForBits(bits: 2 | 3 | 4): number {
+  return bits === 4 ? 32 : bits === 3 ? 24 : 16;
+}
+
+async function measureSampledQ2Sensitivity(gguf: GgufReader, tensorName: string): Promise<number> {
+  const info = gguf.tensors.get(tensorName);
+  if (!info) return 1.0;
+  const cols = info.dims[0];
+  const rows = info.dims.slice(1).reduce((a, b) => a * b, 1);
+  if (cols === 0 || rows === 0) return 1.0;
+  const step = Math.max(1, Math.floor(rows / 48));
+  const nb = (cols + 63) >> 6;
+  const qBuf = new Uint8Array(nb * 16);
+  const sBuf = new Uint16Array(nb);
+  let errSum = 0;
+  let normSum = 0;
+  let maxAbs = 0;
+  let count = 0;
+  for (let r = 0; r < rows; r += step) {
+    await gguf.streamTensorRows(
+      tensorName,
+      (_idx, row) => {
+        quantizeRowBlock64Q2Mse(row, cols, qBuf, 0, sBuf, 0);
+        for (let b = 0; b < nb; b++) {
+          const scale = fp16ToFloat32(sBuf[b]);
+          const qBase = b * 16;
+          for (let j = 0; j < 16; j++) {
+            const p = qBuf[qBase + j];
+            const cBase = b * 64 + j * 4;
+            for (let k = 0; k < 4; k++) {
+              const col = cBase + k;
+              if (col >= cols) break;
+              const orig = row[col];
+              const abs = Math.abs(orig);
+              if (abs > maxAbs) maxAbs = abs;
+              const dq = (((p >>> (k * 2)) & 3) - 2) * scale;
+              const d = dq - orig;
+              errSum += d * d;
+              normSum += orig * orig;
+              count++;
+            }
+          }
+        }
+      },
+      { startRow: r, rowCount: 1, chunkRows: 1 }
+    );
+  }
+  const relRmse = Math.sqrt(errSum / Math.max(1e-12, normSum));
+  const rms = Math.sqrt(normSum / Math.max(1, count));
+  const outlierFactor = 1.0 + 0.05 * Math.min(10.0, maxAbs / Math.max(1e-6, rms));
+  return relRmse * outlierFactor;
+}
+
+async function buildLayerQuantPlan(
+  gguf: GgufReader,
+  config: HyMt3ArchitectureConfig,
+  quantMode: HyMt3QuantMode
+): Promise<LayerQuantBits[]> {
+  const L = config.numHiddenLayers;
+  if (quantMode === 'q4' || L <= 2) {
+    return Array.from({ length: L }, () => ({ qkv: 4, o: 4, gu: 4, d: 4 }));
+  }
+  if (quantMode === 'q3') {
+    return Array.from({ length: L }, (_v, l) => {
+      const isEdge = l === 0 || l === L - 1;
+      return { qkv: isEdge ? 4 : 3, o: isEdge ? 4 : 3, gu: isEdge ? 4 : 3, d: isEdge ? 4 : 3 };
+    });
+  }
+
+  const middle: Array<{ l: number; ffnScore: number; attnScore: number }> = [];
+  for (let l = 1; l < L - 1; l++) {
+    const lp = `blk.${l}`;
+    const useShared = !gguf.tensors.has(`${lp}.ffn_gate.weight`) && gguf.tensors.has(`${lp}.ffn_gate_shexp.weight`);
+    const downName = useShared ? `${lp}.ffn_down_shexp.weight` : `${lp}.ffn_down.weight`;
+    const gateName = useShared ? `${lp}.ffn_gate_shexp.weight` : `${lp}.ffn_gate.weight`;
+    const oName = `${lp}.attn_output.weight`;
+    const edgeBonus = (l === 1 || l === L - 2) ? 1.25 : 1.0;
+    const ffnScore =
+      edgeBonus * (0.65 * (await measureSampledQ2Sensitivity(gguf, downName)) + 0.35 * (await measureSampledQ2Sensitivity(gguf, gateName)));
+    const attnScore = edgeBonus * (await measureSampledQ2Sensitivity(gguf, oName));
+    middle.push({ l, ffnScore, attnScore });
+  }
+
+  const byFfn = [...middle].sort((a, b) => b.ffnScore - a.ffnScore);
+  const byAttn = [...middle].sort((a, b) => b.attnScore - a.attnScore);
+  const ffnQ3Count = quantMode === 'compact'
+    ? Math.max(2, Math.round(middle.length * 0.22))
+    : Math.max(2, Math.round(middle.length * 0.4));
+  const attnQ4Count = quantMode === 'compact'
+    ? Math.min(2, middle.length)
+    : Math.max(2, Math.round(middle.length * 0.25));
+
+  const ffnQ3Set = new Set(byFfn.slice(0, ffnQ3Count).map(x => x.l));
+  const attnQ4Set = new Set(byAttn.slice(0, attnQ4Count).map(x => x.l));
+
+  const plan: LayerQuantBits[] = new Array(L);
+  for (let l = 0; l < L; l++) {
+    if (l === 0 || l === L - 1) {
+      plan[l] = quantMode === 'compact'
+        ? { qkv: 4, o: 4, gu: 3, d: 3 }
+        : { qkv: 4, o: 4, gu: 4, d: 4 };
+    } else if (l === 1 || l === L - 2) {
+      plan[l] = quantMode === 'compact'
+        ? { qkv: 3, o: 3, gu: 3, d: 3 }
+        : { qkv: 4, o: 4, gu: 3, d: 3 };
+    } else {
+      const ffnB: 2 | 3 = ffnQ3Set.has(l) ? 3 : 2;
+      const attnB: 3 | 4 = attnQ4Set.has(l) ? 4 : 3;
+      plan[l] = { qkv: attnB, o: attnB, gu: ffnB, d: ffnB };
+    }
+  }
+  return plan;
+}
+
+async function computeColMax(gguf: GgufReader, tensorNames: string[], cols: number): Promise<Float32Array> {
+  const colMax = new Float32Array(cols);
+  for (const name of tensorNames) {
+    await gguf.streamTensorRows(name, (_r, row) => {
+      for (let c = 0; c < cols; c++) {
+        const a = Math.abs(row[c]);
+        if (a > colMax[c]) colMax[c] = a;
+      }
+    });
+  }
+  return colMax;
+}
+
+async function computeRowMax(gguf: GgufReader, tensorName: string): Promise<Float32Array> {
+  const info = gguf.tensors.get(tensorName);
+  if (!info) throw new Error(`Missing GGUF tensor: ${tensorName}`);
+  const rows = info.dims.slice(1).reduce((a, b) => a * b, 1);
+  const rowMax = new Float32Array(rows);
+  await gguf.streamTensorRows(tensorName, (r, row) => {
+    let mx = 0;
+    for (let c = 0; c < row.length; c++) {
+      const a = Math.abs(row[c]);
+      if (a > mx) mx = a;
+    }
+    rowMax[r] = mx;
+  });
+  return rowMax;
+}
+
+async function computeLayerEqualization(
+  gguf: GgufReader,
+  l: number,
+  config: HyMt3ArchitectureConfig,
+  isMoeLayer: boolean,
+  gateTensor: string,
+  upTensor: string,
+  downTensor: string
+): Promise<LayerEqualizationScales> {
+  const lp = `blk.${l}`;
+  const H = config.hiddenSize;
+  const qHeads = config.numAttentionHeads;
+  const kvHeads = config.numKeyValueHeads;
+  const headDim = config.headDim;
+  const qDim = qHeads * headDim;
+  const kvDim = kvHeads * headDim;
+  const groupSize = Math.max(1, Math.floor(qHeads / kvHeads));
+
+  // 1. ln1 <-> qkv equalization (exact: ln1 * s, qkv / s)
+  const ln1W = await gguf.readTensorFloat32(`${lp}.attn_norm.weight`);
+  const qkvColMax = await computeColMax(gguf, [`${lp}.attn_q.weight`, `${lp}.attn_k.weight`, `${lp}.attn_v.weight`], H);
+  const ln1Scale = new Float32Array(H);
+  for (let c = 0; c < H; c++) {
+    const s = Math.sqrt(Math.max(1e-6, qkvColMax[c]) / Math.max(1e-6, Math.abs(ln1W[c])));
+    ln1Scale[c] = Math.min(2.0, Math.max(0.5, s));
+  }
+
+  // 2. v <-> o equalization (exact: v_row * s, o_col / s across GQA group)
+  const vRowMax = await computeRowMax(gguf, `${lp}.attn_v.weight`);
+  const oColMax = await computeColMax(gguf, [`${lp}.attn_output.weight`], qDim);
+  const vScale = new Float32Array(kvDim);
+  const oInvScale = new Float32Array(qDim);
+  for (let kvh = 0; kvh < kvHeads; kvh++) {
+    for (let d = 0; d < headDim; d++) {
+      let oGrpMax = 0;
+      for (let g = 0; g < groupSize; g++) {
+        const qIdx = (kvh * groupSize + g) * headDim + d;
+        if (oColMax[qIdx] > oGrpMax) oGrpMax = oColMax[qIdx];
+      }
+      const vIdx = kvh * headDim + d;
+      const s = Math.min(3.0, Math.max(0.35, Math.sqrt(Math.max(1e-6, oGrpMax) / Math.max(1e-6, vRowMax[vIdx]))));
+      vScale[vIdx] = s;
+      const invS = 1 / s;
+      for (let g = 0; g < groupSize; g++) {
+        oInvScale[(kvh * groupSize + g) * headDim + d] = invS;
+      }
+    }
+  }
+
+  // 3. ln2 <-> gu equalization (only for non-MoE layers so MmapMoE stays unmodified)
+  let ln2Scale: Float32Array | undefined;
+  if (!isMoeLayer) {
+    const ln2W = await gguf.readTensorFloat32(`${lp}.ffn_norm.weight`);
+    const guColMax = await computeColMax(gguf, [gateTensor, upTensor], H);
+    ln2Scale = new Float32Array(H);
+    for (let c = 0; c < H; c++) {
+      const s = Math.sqrt(Math.max(1e-6, guColMax[c]) / Math.max(1e-6, Math.abs(ln2W[c])));
+      ln2Scale[c] = Math.min(2.0, Math.max(0.5, s));
+    }
+  }
+
+  // 4. up <-> down equalization (exact: up_row * s, down_col / s)
+  const upRowMax = await computeRowMax(gguf, upTensor);
+  const inter = upRowMax.length;
+  const downColMax = await computeColMax(gguf, [downTensor], inter);
+  const upScale = new Float32Array(inter);
+  const downInvScale = new Float32Array(inter);
+  for (let i = 0; i < inter; i++) {
+    const s = Math.min(3.5, Math.max(0.3, Math.sqrt(Math.max(1e-6, downColMax[i]) / Math.max(1e-6, upRowMax[i]))));
+    upScale[i] = s;
+    downInvScale[i] = 1 / s;
+  }
+
+  return { ln1Scale, ln2Scale, vScale, oInvScale, upScale, downInvScale };
+}
+
 export async function convertGgufToOnnx(
   gguf: GgufReader,
   options: ConvertGgufToOnnxOptions
 ): Promise<ConvertGgufResult> {
   const config = gguf.getArchitectureConfig();
   const customOps = options.customOps ?? true;
-  const emitGpuOnnx = (options.emitGpuOnnx ?? (customOps && config.arch === 'hunyuan-dense'));
+  const quantMode: HyMt3QuantMode = options.quantMode ?? 'q4';
+  const fp16Scales = options.fp16Scales ?? quantMode !== 'q4';
+  const useMixedQuant = quantMode !== 'q4';
+  const emitGpuOnnx =
+    (options.emitGpuOnnx ?? (customOps && config.arch === 'hunyuan-dense')) && !useMixedQuant && !fp16Scales;
   const maxRopePos = Math.min(config.maxPositionEmbeddings, options.maxRopePositions ?? 8192);
   const repPenalty = options.repetitionPenalty ?? (config.arch === 'hunyuan-moe' ? 1.0 : 1.05);
   config.recommendedRepetitionPenalty = repPenalty;
@@ -816,14 +1170,18 @@ export async function convertGgufToOnnx(
     const recordManifest = (
       manifestKey: string,
       dims: number[],
-      dtype: 'uint8' | 'float32',
-      ref: { offset: number; length: number }
+      dtype: 'uint8' | 'float32' | 'float16',
+      ref: { offset: number; length: number },
+      bits?: 2 | 3 | 4,
+      qformat?: HyMt3QuantFormat
     ) => {
       tensorManifest[manifestKey] = {
         offset: ref.offset,
         length: ref.length,
         dims,
         dtype,
+        ...(bits !== undefined ? { bits } : {}),
+        ...(qformat !== undefined ? { qformat } : {}),
       };
     };
 
@@ -951,13 +1309,37 @@ export async function convertGgufToOnnx(
       );
     }
 
-    // 4. Layer 0 input norm
-    const l0AttnNormW = await addFloatExternal(
-      'blk_0_attn_norm',
-      'l0_ln1',
-      [H],
-      await gguf.readTensorFloat32('blk.0.attn_norm.weight')
-    );
+    // 4. Layer 0 input norm + mixed-quant plan
+    const quantPlan = await buildLayerQuantPlan(gguf, config, quantMode);
+    const resolveLayerFfnTensors = (layerIdx: number) => {
+      const lp = `blk.${layerIdx}`;
+      const isMoeLayer =
+        config.arch === 'hunyuan-moe' &&
+        layerIdx >= config.firstMoeLayer &&
+        gguf.tensors.has(`${lp}.ffn_gate_exps.weight`);
+      const useSharedNames = !gguf.tensors.has(`${lp}.ffn_gate.weight`) && gguf.tensors.has(`${lp}.ffn_gate_shexp.weight`);
+      return {
+        isMoeLayer,
+        gateTensor: useSharedNames ? `${lp}.ffn_gate_shexp.weight` : `${lp}.ffn_gate.weight`,
+        upTensor: useSharedNames ? `${lp}.ffn_up_shexp.weight` : `${lp}.ffn_up.weight`,
+        downTensor: useSharedNames ? `${lp}.ffn_down_shexp.weight` : `${lp}.ffn_down.weight`,
+      };
+    };
+    const qFormatOf = (bits: 2 | 3 | 4): HyMt3QuantFormat =>
+      bits === 4 ? 'q4_b64' : bits === 3 ? 'q3_b64' : 'q2_b64';
+    const qBytesOf = (bits: 2 | 3 | 4): number => (bits === 4 ? 32 : bits === 3 ? 24 : 16);
+    const scaleOnnxType = fp16Scales ? ONNX_FLOAT16 : ONNX_FLOAT;
+    const scaleDtype = fp16Scales ? 'float16' : 'float32';
+
+    const l0Meta = resolveLayerFfnTensors(0);
+    let currentEq = useMixedQuant
+      ? await computeLayerEqualization(gguf, 0, config, l0Meta.isMoeLayer, l0Meta.gateTensor, l0Meta.upTensor, l0Meta.downTensor)
+      : undefined;
+    const l0AttnNormData = await gguf.readTensorFloat32('blk.0.attn_norm.weight');
+    if (currentEq) {
+      for (let c = 0; c < H; c++) l0AttnNormData[c] *= currentEq.ln1Scale[c];
+    }
+    const l0AttnNormW = await addFloatExternal('blk_0_attn_norm', 'l0_ln1', [H], l0AttnNormData);
     let cpuNormed = nextCpuName('l0_attn_in');
     let cpuResidual = cpuEmbOut;
     addCpuNode('RMSNormalization', '', [cpuEmbOut, l0AttnNormW], [cpuNormed], ia('axis', -1), fa('epsilon', eps));
@@ -1143,20 +1525,45 @@ export async function convertGgufToOnnx(
     // 5. Transformer layers
     for (let l = 0; l < L; l++) {
       const lp = `blk.${l}`;
-      const qkvPacked = await streamQ4MatrixToExternal(
+      const layerBits = quantPlan[l];
+      const layerMeta = resolveLayerFfnTensors(l);
+      const eq = currentEq;
+
+      const qkvBits = layerBits.qkv;
+      const qkvQBytes = qBytesOf(qkvBits);
+      const qkvPacked = await streamQuantizedMatrixToExternal(
         writer,
         gguf,
         [`${lp}.attn_q.weight`, `${lp}.attn_k.weight`, `${lp}.attn_v.weight`],
-        H
+        H,
+        qkvBits,
+        fp16Scales,
+        eq
+          ? (name, r, rowF32) => {
+              if (name === `${lp}.attn_v.weight`) {
+                const vs = eq.vScale[r];
+                for (let c = 0; c < H; c++) rowF32[c] = (rowF32[c] * vs) / eq.ln1Scale[c];
+              } else {
+                for (let c = 0; c < H; c++) rowF32[c] /= eq.ln1Scale[c];
+              }
+            }
+          : undefined
       );
       const qkvQ4 = `l${l}_qkv_q4`;
       const qkvScales = `l${l}_qkv_scales`;
       sharedInitializers.push(
-        writer.makeExternalTensor(qkvQ4, [qDim + 2 * kvDim, nbH, 32], ONNX_UINT8, qkvPacked.qRef),
-        writer.makeExternalTensor(qkvScales, [qDim + 2 * kvDim, nbH], ONNX_FLOAT, qkvPacked.sRef)
+        writer.makeExternalTensor(qkvQ4, [qDim + 2 * kvDim, nbH, qkvQBytes], ONNX_UINT8, qkvPacked.qRef),
+        writer.makeExternalTensor(qkvScales, [qDim + 2 * kvDim, nbH], scaleOnnxType, qkvPacked.sRef)
       );
-      recordManifest(qkvQ4, [qDim + 2 * kvDim, nbH, 32], 'uint8', qkvPacked.qRef);
-      recordManifest(qkvScales, [qDim + 2 * kvDim, nbH], 'float32', qkvPacked.sRef);
+      recordManifest(
+        qkvQ4,
+        [qDim + 2 * kvDim, nbH, qkvQBytes],
+        'uint8',
+        qkvPacked.qRef,
+        useMixedQuant || qkvBits !== 4 ? qkvBits : undefined,
+        useMixedQuant || qkvBits !== 4 ? qFormatOf(qkvBits) : undefined
+      );
+      recordManifest(qkvScales, [qDim + 2 * kvDim, nbH], scaleDtype, qkvPacked.sRef);
 
       let qkvBiasName: string | undefined;
       if (
@@ -1167,6 +1574,9 @@ export async function convertGgufToOnnx(
         const bq = await gguf.readTensorFloat32(`${lp}.attn_q.bias`);
         const bk = await gguf.readTensorFloat32(`${lp}.attn_k.bias`);
         const bv = await gguf.readTensorFloat32(`${lp}.attn_v.bias`);
+        if (eq) {
+          for (let r = 0; r < kvDim; r++) bv[r] *= eq.vScale[r];
+        }
         const bAll = new Float32Array(qDim + 2 * kvDim);
         bAll.set(bq, 0);
         bAll.set(bk, qDim);
@@ -1183,66 +1593,143 @@ export async function convertGgufToOnnx(
       const qNormW = await addFloatExternal(`l${l}_q_norm_w`, `l${l}_qn`, [headDim], qNormData);
       const kNormW = await addFloatExternal(`l${l}_k_norm_w`, `l${l}_kn`, [headDim], kNormData);
 
-      const woPacked = await streamQ4MatrixToExternal(writer, gguf, [`${lp}.attn_output.weight`], qDim);
+      const woBits = layerBits.o;
+      const woQBytes = qBytesOf(woBits);
+      const woPacked = await streamQuantizedMatrixToExternal(
+        writer,
+        gguf,
+        [`${lp}.attn_output.weight`],
+        qDim,
+        woBits,
+        fp16Scales,
+        eq
+          ? (_name, _r, rowF32) => {
+              for (let c = 0; c < qDim; c++) rowF32[c] *= eq.oInvScale[c];
+            }
+          : undefined
+      );
       const nbQ = Math.ceil(qDim / 64);
       const woQ4 = `l${l}_wo_q4`;
       const woScales = `l${l}_wo_scales`;
       sharedInitializers.push(
-        writer.makeExternalTensor(woQ4, [H, nbQ, 32], ONNX_UINT8, woPacked.qRef),
-        writer.makeExternalTensor(woScales, [H, nbQ], ONNX_FLOAT, woPacked.sRef)
+        writer.makeExternalTensor(woQ4, [H, nbQ, woQBytes], ONNX_UINT8, woPacked.qRef),
+        writer.makeExternalTensor(woScales, [H, nbQ], scaleOnnxType, woPacked.sRef)
       );
-      recordManifest(`l${l}_o_q4`, [H, nbQ, 32], 'uint8', woPacked.qRef);
-      recordManifest(`l${l}_o_scales`, [H, nbQ], 'float32', woPacked.sRef);
-
-      const ffnNormW = await addFloatExternal(
-        `l${l}_ffn_norm_w`,
-        `l${l}_ln2`,
-        [H],
-        await gguf.readTensorFloat32(`${lp}.ffn_norm.weight`)
+      recordManifest(
+        `l${l}_o_q4`,
+        [H, nbQ, woQBytes],
+        'uint8',
+        woPacked.qRef,
+        useMixedQuant || woBits !== 4 ? woBits : undefined,
+        useMixedQuant || woBits !== 4 ? qFormatOf(woBits) : undefined
       );
+      recordManifest(`l${l}_o_scales`, [H, nbQ], scaleDtype, woPacked.sRef);
 
-      const isMoeLayer =
-        config.arch === 'hunyuan-moe' &&
-        l >= config.firstMoeLayer &&
-        gguf.tensors.has(`${lp}.ffn_gate_exps.weight`);
+      const ffnNormData = await gguf.readTensorFloat32(`${lp}.ffn_norm.weight`);
+      if (eq?.ln2Scale) {
+        for (let c = 0; c < H; c++) ffnNormData[c] *= eq.ln2Scale[c];
+      }
+      const ffnNormW = await addFloatExternal(`l${l}_ffn_norm_w`, `l${l}_ln2`, [H], ffnNormData);
 
-      const useSharedNames = !gguf.tensors.has(`${lp}.ffn_gate.weight`) && gguf.tensors.has(`${lp}.ffn_gate_shexp.weight`);
-      const gateTensor = useSharedNames ? `${lp}.ffn_gate_shexp.weight` : `${lp}.ffn_gate.weight`;
-      const upTensor = useSharedNames ? `${lp}.ffn_up_shexp.weight` : `${lp}.ffn_up.weight`;
-      const downTensor = useSharedNames ? `${lp}.ffn_down_shexp.weight` : `${lp}.ffn_down.weight`;
+      const { isMoeLayer, gateTensor, upTensor, downTensor } = layerMeta;
 
       const gateInfo = gguf.tensors.get(gateTensor);
       if (!gateInfo) throw new Error(`Missing FFN gate tensor for layer ${l}`);
       const inter = gateInfo.dims[1];
       const nbInter = Math.ceil(inter / 64);
 
-      const gateUpPacked = await streamQ4MatrixToExternal(writer, gguf, [gateTensor, upTensor], H);
+      const guBits = layerBits.gu;
+      const guQBytes = qBytesOf(guBits);
+      const gateUpPacked = await streamQuantizedMatrixToExternal(
+        writer,
+        gguf,
+        [gateTensor, upTensor],
+        H,
+        guBits,
+        fp16Scales,
+        eq
+          ? (name, r, rowF32) => {
+              const ln2 = eq.ln2Scale;
+              if (name === upTensor) {
+                const us = eq.upScale[r];
+                if (ln2) {
+                  for (let c = 0; c < H; c++) rowF32[c] = (rowF32[c] * us) / ln2[c];
+                } else {
+                  for (let c = 0; c < H; c++) rowF32[c] *= us;
+                }
+              } else if (ln2) {
+                for (let c = 0; c < H; c++) rowF32[c] /= ln2[c];
+              }
+            }
+          : undefined
+      );
       const gateUpQ4 = `l${l}_gate_up_q4`;
       const gateUpScales = `l${l}_gate_up_scales`;
       sharedInitializers.push(
-        writer.makeExternalTensor(gateUpQ4, [2 * inter, nbH, 32], ONNX_UINT8, gateUpPacked.qRef),
-        writer.makeExternalTensor(gateUpScales, [2 * inter, nbH], ONNX_FLOAT, gateUpPacked.sRef)
+        writer.makeExternalTensor(gateUpQ4, [2 * inter, nbH, guQBytes], ONNX_UINT8, gateUpPacked.qRef),
+        writer.makeExternalTensor(gateUpScales, [2 * inter, nbH], scaleOnnxType, gateUpPacked.sRef)
       );
-      recordManifest(`l${l}_gu_q4`, [2 * inter, nbH, 32], 'uint8', gateUpPacked.qRef);
-      recordManifest(`l${l}_gu_scales`, [2 * inter, nbH], 'float32', gateUpPacked.sRef);
+      recordManifest(
+        `l${l}_gu_q4`,
+        [2 * inter, nbH, guQBytes],
+        'uint8',
+        gateUpPacked.qRef,
+        useMixedQuant || guBits !== 4 ? guBits : undefined,
+        useMixedQuant || guBits !== 4 ? qFormatOf(guBits) : undefined
+      );
+      recordManifest(`l${l}_gu_scales`, [2 * inter, nbH], scaleDtype, gateUpPacked.sRef);
 
-      const downPacked = await streamQ4MatrixToExternal(writer, gguf, [downTensor], inter);
+      const downBits = layerBits.d;
+      const downQBytes = qBytesOf(downBits);
+      const downPacked = await streamQuantizedMatrixToExternal(
+        writer,
+        gguf,
+        [downTensor],
+        inter,
+        downBits,
+        fp16Scales,
+        eq
+          ? (_name, _r, rowF32) => {
+              for (let c = 0; c < inter; c++) rowF32[c] *= eq.downInvScale[c];
+            }
+          : undefined
+      );
       const downQ4 = `l${l}_down_q4`;
       const downScales = `l${l}_down_scales`;
       sharedInitializers.push(
-        writer.makeExternalTensor(downQ4, [H, nbInter, 32], ONNX_UINT8, downPacked.qRef),
-        writer.makeExternalTensor(downScales, [H, nbInter], ONNX_FLOAT, downPacked.sRef)
+        writer.makeExternalTensor(downQ4, [H, nbInter, downQBytes], ONNX_UINT8, downPacked.qRef),
+        writer.makeExternalTensor(downScales, [H, nbInter], scaleOnnxType, downPacked.sRef)
       );
-      recordManifest(`l${l}_d_q4`, [H, nbInter, 32], 'uint8', downPacked.qRef);
-      recordManifest(`l${l}_d_scales`, [H, nbInter], 'float32', downPacked.sRef);
+      recordManifest(
+        `l${l}_d_q4`,
+        [H, nbInter, downQBytes],
+        'uint8',
+        downPacked.qRef,
+        useMixedQuant || downBits !== 4 ? downBits : undefined,
+        useMixedQuant || downBits !== 4 ? qFormatOf(downBits) : undefined
+      );
+      recordManifest(`l${l}_d_scales`, [H, nbInter], scaleDtype, downPacked.sRef);
 
       if (l < L - 1) {
-        nextAttnNormW = await addFloatExternal(
-          `blk_${l + 1}_attn_norm`,
-          `l${l + 1}_ln1`,
-          [H],
-          await gguf.readTensorFloat32(`blk.${l + 1}.attn_norm.weight`)
-        );
+        const nextMeta = resolveLayerFfnTensors(l + 1);
+        currentEq = useMixedQuant
+          ? await computeLayerEqualization(
+              gguf,
+              l + 1,
+              config,
+              nextMeta.isMoeLayer,
+              nextMeta.gateTensor,
+              nextMeta.upTensor,
+              nextMeta.downTensor
+            )
+          : undefined;
+        const nextLn1Data = await gguf.readTensorFloat32(`blk.${l + 1}.attn_norm.weight`);
+        if (currentEq) {
+          for (let c = 0; c < H; c++) nextLn1Data[c] *= currentEq.ln1Scale[c];
+        }
+        nextAttnNormW = await addFloatExternal(`blk_${l + 1}_attn_norm`, `l${l + 1}_ln1`, [H], nextLn1Data);
+      } else {
+        currentEq = undefined;
       }
       const nextNormW = l < L - 1 ? nextAttnNormW : outputNormW;
 
@@ -1255,7 +1742,7 @@ export async function convertGgufToOnnx(
           [qkvOut],
           ia('K', H),
           ia('N', qDim + 2 * kvDim),
-          ia('bits', 4),
+          ia('bits', qkvBits),
           ia('block_size', 64),
           ia('accuracy_level', 4)
         );
@@ -1296,7 +1783,7 @@ export async function convertGgufToOnnx(
           [attnOut],
           ia('K', qDim),
           ia('N', H),
-          ia('bits', 4),
+          ia('bits', woBits),
           ia('block_size', 64),
           ia('accuracy_level', 4)
         );
@@ -1317,7 +1804,7 @@ export async function convertGgufToOnnx(
           [gateUpOut],
           ia('K', H),
           ia('N', 2 * inter),
-          ia('bits', 4),
+          ia('bits', guBits),
           ia('block_size', 64),
           ia('accuracy_level', 4)
         );
@@ -1331,7 +1818,7 @@ export async function convertGgufToOnnx(
           [denseOut],
           ia('K', inter),
           ia('N', H),
-          ia('bits', 4),
+          ia('bits', downBits),
           ia('block_size', 64),
           ia('accuracy_level', 4)
         );
