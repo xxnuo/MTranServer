@@ -1656,6 +1656,369 @@ inline void dispatchM6(std::size_t tm, MicroFn&& fn) noexcept {
   }
 }
 
+// --- BLIS-Style L2 Panel Packing (Kc=256 = 4 blocks x 64, Nr=32 = 2x16 rows, Mr=6/12) ---
+
+constexpr std::size_t kAvx512BlisKcBlk = 4;
+
+struct Avx512BlisScratch {
+  alignas(64) std::uint8_t w_panel[kAvx512BlisKcBlk][16][2][64];
+  alignas(64) std::int32_t w_sum128[kAvx512BlisKcBlk][2][16];
+  alignas(64) float w_sc[kAvx512BlisKcBlk][2][16];
+  std::vector<std::uint8_t> x_u8;
+  std::vector<float> acc_buf;
+};
+
+inline Avx512BlisScratch& avx512BlisScratch() {
+  thread_local Avx512BlisScratch s;
+  return s;
+}
+
+inline void prepareXu8BlisAvx512(
+    const std::int8_t* x_q_m4, std::size_t M, std::size_t K, std::size_t b0, std::size_t kb_cnt,
+    Avx512BlisScratch& sc) {
+  const std::size_t need = M * kb_cnt * 64;
+  if (sc.x_u8.size() < need) sc.x_u8.resize(need);
+  const __m512i v80 = _mm512_set1_epi8(-128);
+  for (std::size_t m = 0; m < M; ++m) {
+    const std::int8_t* src = x_q_m4 + m * K + b0 * 64;
+    std::uint8_t* dst = sc.x_u8.data() + m * kb_cnt * 64;
+    for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+      const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + bi * 64));
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst + bi * 64), _mm512_xor_si512(v, v80));
+    }
+  }
+}
+
+inline void unpackQ4N16K8BlisAvx512(
+    const std::uint8_t* wp0, const std::uint8_t* wp1,
+    const std::uint16_t* ws0, const std::uint16_t* ws1,
+    std::size_t b0, std::size_t kb_cnt, bool dual, Avx512BlisScratch& sc) noexcept {
+  const __m512i mask_lo = _mm512_set1_epi8(0x0F);
+  for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+    const std::size_t b = b0 + bi;
+    const std::uint8_t* p0 = wp0 + b * 512;
+    for (std::size_t g = 0; g < 8; ++g) {
+      const __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p0 + g * 64));
+      _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][g][0]), _mm512_and_si512(q0, mask_lo));
+      _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][8 + g][0]), _mm512_and_si512(_mm512_srli_epi16(q0, 4), mask_lo));
+    }
+    _mm512_store_ps(sc.w_sc[bi][0], _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws0 + b * 16))));
+    if (dual) {
+      const std::uint8_t* p1 = wp1 + b * 512;
+      for (std::size_t g = 0; g < 8; ++g) {
+        const __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p1 + g * 64));
+        _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][g][1]), _mm512_and_si512(q1, mask_lo));
+        _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][8 + g][1]), _mm512_and_si512(_mm512_srli_epi16(q1, 4), mask_lo));
+      }
+      _mm512_store_ps(sc.w_sc[bi][1], _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws1 + b * 16))));
+    }
+  }
+}
+
+template <int Bits>
+inline void unpackQ2OrQ3N16K16BlisAvx512(
+    const std::uint8_t* wp0, const std::uint8_t* wp1,
+    const std::uint16_t* ws0, const std::uint16_t* ws1,
+    std::size_t b0, std::size_t kb_cnt, bool dual, Avx512BlisScratch& sc) noexcept {
+  constexpr std::size_t blk_bytes = (Bits == 3) ? 384 : 256;
+  const __m512i mask2 = _mm512_set1_epi8(0x03);
+  const __m512i vfour = _mm512_set1_epi8(0x04);
+  for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+    const std::size_t b = b0 + bi;
+    auto unpack_one = [&](const std::uint8_t* p, const std::uint16_t* ws, std::size_t panel_idx) noexcept {
+      const std::uint8_t* hi_ptr = p + 256;
+      for (std::size_t g = 0; g < 4; ++g) {
+        const __m512i q = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p + g * 64));
+        auto do_lane = [&]<int Lane>() noexcept {
+          __m512i w = (Lane == 0) ? _mm512_and_si512(q, mask2)
+                                  : _mm512_and_si512(_mm512_srli_epi16(q, Lane * 2), mask2);
+          if constexpr (Bits == 3) {
+            __mmask64 km = 0;
+            std::memcpy(&km, hi_ptr + g * 32 + Lane * 8, 8);
+            w = _mm512_mask_add_epi8(w, km, w, vfour);
+          }
+          _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][Lane * 4 + g][panel_idx]), w);
+        };
+        do_lane.template operator()<0>();
+        do_lane.template operator()<1>();
+        do_lane.template operator()<2>();
+        do_lane.template operator()<3>();
+      }
+      _mm512_store_ps(sc.w_sc[bi][panel_idx], _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws))));
+    };
+    unpack_one(wp0 + b * blk_bytes, ws0 + b * 16, 0);
+    if (dual) unpack_one(wp1 + b * blk_bytes, ws1 + b * 16, 1);
+  }
+}
+
+inline void unpackQ2G16N16K16BlisAvx512(
+    const std::uint8_t* wp0, const std::uint8_t* wp1,
+    const std::uint16_t* ws0, const std::uint16_t* ws1,
+    std::size_t b0, std::size_t kb_cnt, bool dual, Avx512BlisScratch& sc) noexcept {
+  const __m512i mask2 = _mm512_set1_epi8(0x03);
+  const __m512i ones = _mm512_set1_epi8(1);
+  const __m512i twos = _mm512_set1_epi8(2);
+  const __m512i rep4 = _mm512_set1_epi32(0x01010101);
+  const __m512i zero = _mm512_setzero_si512();
+  for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+    const std::size_t b = b0 + bi;
+    auto unpack_one = [&](const std::uint8_t* p, const std::uint16_t* ws, std::size_t panel_idx) noexcept {
+      const std::uint8_t* sub_ptr = p + 256;
+      __m512i wsum = _mm512_setzero_si512();
+      for (std::size_t g = 0; g < 4; ++g) {
+        const __m512i sub_u32 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sub_ptr + g * 16)));
+        const __m512i sub_rep = _mm512_mullo_epi32(sub_u32, rep4);
+        const __m512i neg2s = _mm512_sub_epi8(zero, _mm512_add_epi8(sub_rep, sub_rep));
+        const __m512i q = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p + g * 64));
+        auto do_lane = [&]<int Lane>() noexcept {
+          const __m512i w = (Lane == 0) ? _mm512_and_si512(q, mask2)
+                                        : _mm512_and_si512(_mm512_srli_epi16(q, Lane * 2), mask2);
+          const __mmask64 m0 = _mm512_test_epi8_mask(w, ones);
+          const __mmask64 m1 = _mm512_testn_epi8_mask(w, twos);
+          __m512i wi8 = _mm512_maskz_mov_epi8(m0, sub_rep);
+          wi8 = _mm512_mask_add_epi8(wi8, m1, wi8, neg2s);
+          wsum = _mm512_dpbusd_epi32(wsum, ones, wi8);
+          _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][Lane * 4 + g][panel_idx]), wi8);
+        };
+        do_lane.template operator()<0>();
+        do_lane.template operator()<1>();
+        do_lane.template operator()<2>();
+        do_lane.template operator()<3>();
+      }
+      _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_sum128[bi][panel_idx]), _mm512_slli_epi32(wsum, 7));
+      _mm512_store_ps(sc.w_sc[bi][panel_idx], _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws))));
+    };
+    unpack_one(wp0 + b * 320, ws0 + b * 16, 0);
+    if (dual) unpack_one(wp1 + b * 320, ws1 + b * 16, 1);
+  }
+}
+
+template <bool SignedWeight, int SumShift, std::size_t Tm, bool FirstK, bool LastK>
+inline void runBlisNr32MicroAvx512(
+    const Avx512BlisScratch& sc,
+    const std::int8_t* x_q_base,
+    const float* x_scales,
+    const std::int32_t* x_sums,
+    std::size_t K,
+    std::size_t nb,
+    std::size_t m0,
+    std::size_t b0,
+    std::size_t kb_cnt,
+    float* acc_buf,
+    std::size_t r,
+    std::size_t row_end,
+    const float* bias,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  __m512 af0[Tm], af1[Tm];
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (FirstK) {
+      af0[k] = _mm512_setzero_ps();
+      af1[k] = _mm512_setzero_ps();
+    } else {
+      af0[k] = _mm512_loadu_ps(acc_buf + (m0 + k) * 32 + 0);
+      af1[k] = _mm512_loadu_ps(acc_buf + (m0 + k) * 32 + 16);
+    }
+  }
+  for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+    const std::size_t b = b0 + bi;
+    __m512i a0[Tm], a1[Tm];
+    for (std::size_t k = 0; k < Tm; ++k) {
+      a0[k] = _mm512_setzero_si512();
+      a1[k] = _mm512_setzero_si512();
+    }
+    for (std::size_t s = 0; s < 16; ++s) {
+      const __m512i w0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_panel[bi][s][0]));
+      const __m512i w1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_panel[bi][s][1]));
+      for (std::size_t k = 0; k < Tm; ++k) {
+        std::int32_t vx = 0;
+        if constexpr (SignedWeight) {
+          std::memcpy(&vx, sc.x_u8.data() + ((m0 + k) * kb_cnt + bi) * 64 + s * 4, 4);
+          const __m512i xvb = _mm512_set1_epi32(vx);
+          a0[k] = _mm512_dpbusd_epi32(a0[k], xvb, w0);
+          a1[k] = _mm512_dpbusd_epi32(a1[k], xvb, w1);
+        } else {
+          std::memcpy(&vx, x_q_base + (m0 + k) * K + b * 64 + s * 4, 4);
+          const __m512i xvb = _mm512_set1_epi32(vx);
+          a0[k] = _mm512_dpbusd_epi32(a0[k], w0, xvb);
+          a1[k] = _mm512_dpbusd_epi32(a1[k], w1, xvb);
+        }
+      }
+    }
+    const __m512 vws0 = _mm512_load_ps(sc.w_sc[bi][0]);
+    const __m512 vws1 = _mm512_load_ps(sc.w_sc[bi][1]);
+    if constexpr (SignedWeight) {
+      const __m512i wsum0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_sum128[bi][0]));
+      const __m512i wsum1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_sum128[bi][1]));
+      for (std::size_t k = 0; k < Tm; ++k) {
+        const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
+        const __m512 f0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(a0[k], wsum0));
+        const __m512 f1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(a1[k], wsum1));
+        af0[k] = _mm512_fmadd_ps(f0, _mm512_mul_ps(vws0, vxs), af0[k]);
+        af1[k] = _mm512_fmadd_ps(f1, _mm512_mul_ps(vws1, vxs), af1[k]);
+      }
+    } else {
+      for (std::size_t k = 0; k < Tm; ++k) {
+        __m512i vxsum = _mm512_set1_epi32(x_sums[(m0 + k) * nb + b]);
+        if constexpr (SumShift > 0) vxsum = _mm512_slli_epi32(vxsum, SumShift);
+        const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
+        const __m512 f0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(a0[k], vxsum));
+        const __m512 f1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(a1[k], vxsum));
+        af0[k] = _mm512_fmadd_ps(f0, _mm512_mul_ps(vws0, vxs), af0[k]);
+        af1[k] = _mm512_fmadd_ps(f1, _mm512_mul_ps(vws1, vxs), af1[k]);
+      }
+    }
+  }
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (LastK) {
+      store16Avx512(m0 + k, r + 0, row_end, bias, out, out_stride, accum_weight, accum, af0[k]);
+      store16Avx512(m0 + k, r + 16, row_end, bias, out, out_stride, accum_weight, accum, af1[k]);
+    } else {
+      _mm512_storeu_ps(acc_buf + (m0 + k) * 32 + 0, af0[k]);
+      _mm512_storeu_ps(acc_buf + (m0 + k) * 32 + 16, af1[k]);
+    }
+  }
+}
+
+template <bool SignedWeight, int SumShift, std::size_t Tm, bool FirstK, bool LastK>
+inline void runBlisNr16MicroAvx512(
+    const Avx512BlisScratch& sc,
+    const std::int8_t* x_q_base,
+    const float* x_scales,
+    const std::int32_t* x_sums,
+    std::size_t K,
+    std::size_t nb,
+    std::size_t m0,
+    std::size_t b0,
+    std::size_t kb_cnt,
+    float* acc_buf,
+    std::size_t r,
+    std::size_t row_end,
+    const float* bias,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  __m512 af[Tm];
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (FirstK) af[k] = _mm512_setzero_ps();
+    else af[k] = _mm512_loadu_ps(acc_buf + (m0 + k) * 16);
+  }
+  for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+    const std::size_t b = b0 + bi;
+    __m512i a[Tm];
+    for (std::size_t k = 0; k < Tm; ++k) a[k] = _mm512_setzero_si512();
+    for (std::size_t s = 0; s < 16; ++s) {
+      const __m512i w0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_panel[bi][s][0]));
+      for (std::size_t k = 0; k < Tm; ++k) {
+        std::int32_t vx = 0;
+        if constexpr (SignedWeight) {
+          std::memcpy(&vx, sc.x_u8.data() + ((m0 + k) * kb_cnt + bi) * 64 + s * 4, 4);
+          a[k] = _mm512_dpbusd_epi32(a[k], _mm512_set1_epi32(vx), w0);
+        } else {
+          std::memcpy(&vx, x_q_base + (m0 + k) * K + b * 64 + s * 4, 4);
+          a[k] = _mm512_dpbusd_epi32(a[k], w0, _mm512_set1_epi32(vx));
+        }
+      }
+    }
+    const __m512 vws = _mm512_load_ps(sc.w_sc[bi][0]);
+    if constexpr (SignedWeight) {
+      const __m512i wsum0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_sum128[bi][0]));
+      for (std::size_t k = 0; k < Tm; ++k) {
+        const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
+        const __m512 f = _mm512_cvtepi32_ps(_mm512_sub_epi32(a[k], wsum0));
+        af[k] = _mm512_fmadd_ps(f, _mm512_mul_ps(vws, vxs), af[k]);
+      }
+    } else {
+      for (std::size_t k = 0; k < Tm; ++k) {
+        __m512i vxsum = _mm512_set1_epi32(x_sums[(m0 + k) * nb + b]);
+        if constexpr (SumShift > 0) vxsum = _mm512_slli_epi32(vxsum, SumShift);
+        const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
+        const __m512 f = _mm512_cvtepi32_ps(_mm512_sub_epi32(a[k], vxsum));
+        af[k] = _mm512_fmadd_ps(f, _mm512_mul_ps(vws, vxs), af[k]);
+      }
+    }
+  }
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (LastK) store16Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+    else _mm512_storeu_ps(acc_buf + (m0 + k) * 16, af[k]);
+  }
+}
+
+template <bool SignedWeight, int SumShift, typename PackPanelFn>
+inline void runBlisN16LoopAvx512(
+    const std::int8_t* x_q_base,
+    const float* x_scales,
+    const std::int32_t* x_sums,
+    std::size_t M,
+    std::size_t K,
+    std::size_t nb,
+    std::size_t w_stride_blk,
+    std::size_t s_stride_blk,
+    const std::uint8_t* w_base,
+    const std::uint16_t* ws_base,
+    std::size_t row_begin,
+    std::size_t row_end,
+    const float* bias,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum,
+    PackPanelFn&& pack_fn) noexcept {
+  Avx512BlisScratch& sc = avx512BlisScratch();
+  if (sc.acc_buf.size() < M * 32) sc.acc_buf.resize(M * 32);
+
+  std::size_t r = row_begin;
+  for (; r + 32 <= row_end; r += 32) {
+    const std::size_t rn = r / 16;
+    const std::uint8_t* wp0 = w_base + rn * nb * w_stride_blk;
+    const std::uint8_t* wp1 = wp0 + nb * w_stride_blk;
+    const std::uint16_t* ws0 = ws_base + rn * nb * s_stride_blk;
+    const std::uint16_t* ws1 = ws0 + nb * s_stride_blk;
+    for (std::size_t b0 = 0; b0 < nb; b0 += kAvx512BlisKcBlk) {
+      const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
+      const std::size_t kb_cnt = b_end - b0;
+      const bool first_k = (b0 == 0);
+      const bool last_k = (b_end == nb);
+      if constexpr (SignedWeight) prepareXu8BlisAvx512(x_q_base, M, K, b0, kb_cnt, sc);
+      pack_fn(wp0, wp1, ws0, ws1, b0, kb_cnt, true, sc);
+      for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+        const std::size_t tm = std::min<std::size_t>(6, M - m0);
+        dispatchM6(tm, [&]<std::size_t Tm>() {
+          if (first_k && last_k) runBlisNr32MicroAvx512<SignedWeight, SumShift, Tm, true, true>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          else if (first_k) runBlisNr32MicroAvx512<SignedWeight, SumShift, Tm, true, false>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          else if (last_k) runBlisNr32MicroAvx512<SignedWeight, SumShift, Tm, false, true>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          else runBlisNr32MicroAvx512<SignedWeight, SumShift, Tm, false, false>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+        });
+      }
+    }
+  }
+  for (; r < row_end; r += 16) {
+    const std::size_t rn = r / 16;
+    const std::uint8_t* wp0 = w_base + rn * nb * w_stride_blk;
+    const std::uint16_t* ws0 = ws_base + rn * nb * s_stride_blk;
+    for (std::size_t b0 = 0; b0 < nb; b0 += kAvx512BlisKcBlk) {
+      const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
+      const std::size_t kb_cnt = b_end - b0;
+      const bool first_k = (b0 == 0);
+      const bool last_k = (b_end == nb);
+      if constexpr (SignedWeight) prepareXu8BlisAvx512(x_q_base, M, K, b0, kb_cnt, sc);
+      pack_fn(wp0, wp0, ws0, ws0, b0, kb_cnt, false, sc);
+      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+        const std::size_t tm = std::min<std::size_t>(12, M - m0);
+        dispatchM12(tm, [&]<std::size_t Tm>() {
+          if (first_k && last_k) runBlisNr16MicroAvx512<SignedWeight, SumShift, Tm, true, true>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          else if (first_k) runBlisNr16MicroAvx512<SignedWeight, SumShift, Tm, true, false>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          else if (last_k) runBlisNr16MicroAvx512<SignedWeight, SumShift, Tm, false, true>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          else runBlisNr16MicroAvx512<SignedWeight, SumShift, Tm, false, false>(sc, x_q_base, x_scales, x_sums, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+        });
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void matmulQ4N16K8RangeAvx512(
@@ -1717,36 +2080,27 @@ void matmulQ4N16K8RangeAvx512(
     return;
   }
 
-  constexpr std::size_t kMBlk = 36;
-  constexpr std::size_t kKb = 16;
+  if (M >= 16) {
+    runBlisN16LoopAvx512<false, 0>(
+        x_q_eo, x_scales, x_sums8, M, K, nb, 512, 16, w_n16k8, w_scales_t,
+        row_begin, row_end, bias, out, out_stride, accum_weight, accum,
+        [](const std::uint8_t* wp0, const std::uint8_t* wp1,
+           const std::uint16_t* ws0, const std::uint16_t* ws1,
+           std::size_t b0, std::size_t kb_cnt, bool dual, Avx512BlisScratch& sc) noexcept {
+          unpackQ4N16K8BlisAvx512(wp0, wp1, ws0, ws1, b0, kb_cnt, dual, sc);
+        });
+    return;
+  }
+
   for (std::size_t r = row_begin; r < row_end; r += 16) {
     const std::size_t rn = r / 16;
     const std::uint8_t* wp = w_n16k8 + rn * nb * 512;
     const std::uint16_t* ws = w_scales_t + rn * nb * 16;
-    if (nb > kKb) {
-      for (std::size_t m_outer = 0; m_outer < M; m_outer += kMBlk) {
-        const std::size_t m_cnt = std::min<std::size_t>(kMBlk, M - m_outer);
-        alignas(64) float acc_buf[kMBlk][16] = {};
-        for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
-          const std::size_t b_end = std::min<std::size_t>(nb, b0 + kKb);
-          for (std::size_t mk = 0; mk < m_cnt; mk += 12) {
-            const std::size_t tm = std::min<std::size_t>(12, m_cnt - mk);
-            dispatchM12(tm, [&]<std::size_t Tm>() {
-              runQ4N16K8Micro<Tm, false>(x_q_eo, x_scales, x_sums8, K, nb, m_outer + mk, b0, b_end, wp, ws, acc_buf, mk, r, row_end, bias, out, out_stride, accum_weight, accum);
-            });
-          }
-        }
-        for (std::size_t mk = 0; mk < m_cnt; ++mk) {
-          store16Avx512(m_outer + mk, r, row_end, bias, out, out_stride, accum_weight, accum, _mm512_load_ps(acc_buf[mk]));
-        }
-      }
-    } else {
-      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-        const std::size_t tm = std::min<std::size_t>(12, M - m0);
-        dispatchM12(tm, [&]<std::size_t Tm>() {
-          runQ4N16K8Micro<Tm, true>(x_q_eo, x_scales, x_sums8, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
-        });
-      }
+    for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+      const std::size_t tm = std::min<std::size_t>(12, M - m0);
+      dispatchM12(tm, [&]<std::size_t Tm>() {
+        runQ4N16K8Micro<Tm, true>(x_q_eo, x_scales, x_sums8, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
+      });
     }
   }
 }
@@ -1812,36 +2166,27 @@ inline void matmulQ2OrQ3N16K16RangeAvx512Impl(
     return;
   }
 
-  constexpr std::size_t kMBlk = 36;
-  constexpr std::size_t kKb = 16;
+  if (M >= 16) {
+    runBlisN16LoopAvx512<false, (Bits == 3 ? 1 : 0)>(
+        x_q_m4, x_scales, x_sums2, M, K, nb, blk_bytes, 16, w_n16k16, w_scales_t,
+        row_begin, row_end, bias, out, out_stride, accum_weight, accum,
+        [](const std::uint8_t* wp0, const std::uint8_t* wp1,
+           const std::uint16_t* ws0, const std::uint16_t* ws1,
+           std::size_t b0, std::size_t kb_cnt, bool dual, Avx512BlisScratch& sc) noexcept {
+          unpackQ2OrQ3N16K16BlisAvx512<Bits>(wp0, wp1, ws0, ws1, b0, kb_cnt, dual, sc);
+        });
+    return;
+  }
+
   for (std::size_t r = row_begin; r < row_end; r += 16) {
     const std::size_t rn = r / 16;
     const std::uint8_t* wp = w_n16k16 + rn * nb * blk_bytes;
     const std::uint16_t* ws = w_scales_t + rn * nb * 16;
-    if (nb > kKb) {
-      for (std::size_t m_outer = 0; m_outer < M; m_outer += kMBlk) {
-        const std::size_t m_cnt = std::min<std::size_t>(kMBlk, M - m_outer);
-        alignas(64) float acc_buf[kMBlk][16] = {};
-        for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
-          const std::size_t b_end = std::min<std::size_t>(nb, b0 + kKb);
-          for (std::size_t mk = 0; mk < m_cnt; mk += 12) {
-            const std::size_t tm = std::min<std::size_t>(12, m_cnt - mk);
-            dispatchM12(tm, [&]<std::size_t Tm>() {
-              runQ2OrQ3N16K16Micro<Tm, false, Bits>(x_q_m4, x_scales, x_sums2, K, nb, m_outer + mk, b0, b_end, wp, ws, acc_buf, mk, r, row_end, bias, out, out_stride, accum_weight, accum);
-            });
-          }
-        }
-        for (std::size_t mk = 0; mk < m_cnt; ++mk) {
-          store16Avx512(m_outer + mk, r, row_end, bias, out, out_stride, accum_weight, accum, _mm512_load_ps(acc_buf[mk]));
-        }
-      }
-    } else {
-      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-        const std::size_t tm = std::min<std::size_t>(12, M - m0);
-        dispatchM12(tm, [&]<std::size_t Tm>() {
-          runQ2OrQ3N16K16Micro<Tm, true, Bits>(x_q_m4, x_scales, x_sums2, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
-        });
-      }
+    for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+      const std::size_t tm = std::min<std::size_t>(12, M - m0);
+      dispatchM12(tm, [&]<std::size_t Tm>() {
+        runQ2OrQ3N16K16Micro<Tm, true, Bits>(x_q_m4, x_scales, x_sums2, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
+      });
     }
   }
 }
@@ -2051,10 +2396,62 @@ void matmulQ4N8K8RangeAvx512(
     float* out, std::size_t out_stride, float accum_weight, bool accum) noexcept {
   const std::size_t nb = K / 64;
   const __m256i mask_lo256 = _mm256_set1_epi8(0x0F);
-  constexpr std::size_t kMBlk = 36;
-  constexpr std::size_t kKb = 16;
+  const __m512i mask_lo = _mm512_set1_epi8(0x0F);
+  Avx512BlisScratch& sc = avx512BlisScratch();
+  if (M >= 16 && sc.acc_buf.size() < M * 32) sc.acc_buf.resize(M * 32);
 
   std::size_t r = row_begin;
+  if (M >= 16) {
+    for (; r + 32 <= row_end; r += 32) {
+      const std::size_t rn = r / 8;
+      const std::uint8_t* wp0 = w_n8k8 + rn * nb * 256;
+      const std::uint8_t* wp1 = wp0 + nb * 256;
+      const std::uint8_t* wp2 = wp1 + nb * 256;
+      const std::uint8_t* wp3 = wp2 + nb * 256;
+      const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
+      const std::uint16_t* ws1 = ws0 + nb * 8;
+      const std::uint16_t* ws2 = ws1 + nb * 8;
+      const std::uint16_t* ws3 = ws2 + nb * 8;
+      for (std::size_t b0 = 0; b0 < nb; b0 += kAvx512BlisKcBlk) {
+        const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
+        const std::size_t kb_cnt = b_end - b0;
+        const bool first_k = (b0 == 0);
+        const bool last_k = (b_end == nb);
+        for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+          const std::size_t b = b0 + bi;
+          for (std::size_t g = 0; g < 8; ++g) {
+            const __m512i q0 = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp0 + b * 256 + g * 32))),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp1 + b * 256 + g * 32)), 1);
+            const __m512i q1 = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp2 + b * 256 + g * 32))),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp3 + b * 256 + g * 32)), 1);
+            _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][g][0]), _mm512_and_si512(q0, mask_lo));
+            _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][8 + g][0]), _mm512_and_si512(_mm512_srli_epi16(q0, 4), mask_lo));
+            _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][g][1]), _mm512_and_si512(q1, mask_lo));
+            _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][8 + g][1]), _mm512_and_si512(_mm512_srli_epi16(q1, 4), mask_lo));
+          }
+          _mm512_store_ps(sc.w_sc[bi][0], _mm512_cvtph_ps(_mm256_set_m128i(
+              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws1 + b * 8)),
+              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws0 + b * 8)))));
+          _mm512_store_ps(sc.w_sc[bi][1], _mm512_cvtph_ps(_mm256_set_m128i(
+              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws3 + b * 8)),
+              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws2 + b * 8)))));
+        }
+        for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+          const std::size_t tm = std::min<std::size_t>(6, M - m0);
+          dispatchM6(tm, [&]<std::size_t Tm>() {
+            if (first_k && last_k) runBlisNr32MicroAvx512<false, 0, Tm, true, true>(sc, x_q_eo, x_scales, x_sums8, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (first_k) runBlisNr32MicroAvx512<false, 0, Tm, true, false>(sc, x_q_eo, x_scales, x_sums8, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (last_k) runBlisNr32MicroAvx512<false, 0, Tm, false, true>(sc, x_q_eo, x_scales, x_sums8, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else runBlisNr32MicroAvx512<false, 0, Tm, false, false>(sc, x_q_eo, x_scales, x_sums8, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          });
+        }
+      }
+    }
+  }
+  constexpr std::size_t kMBlk = 32;
+  constexpr std::size_t kKb = 16;
   for (; r + 16 <= row_end; r += 16) {
     const std::size_t rn = r / 8;
     const std::uint8_t* wp0 = w_n8k8 + rn * nb * 256;
@@ -2142,7 +2539,73 @@ inline void matmulQ2OrQ3N8K16RangeAvx512Impl(
   constexpr std::size_t kMBlk = 36;
   constexpr std::size_t kKb = 16;
 
+  const __m512i mask2_512 = _mm512_set1_epi8(0x03);
+  const __m512i vfour_512 = _mm512_set1_epi8(0x04);
+  Avx512BlisScratch& sc = avx512BlisScratch();
+  if (M >= 16 && sc.acc_buf.size() < M * 32) sc.acc_buf.resize(M * 32);
+
   std::size_t r = row_begin;
+  if (M >= 16) {
+    for (; r + 32 <= row_end; r += 32) {
+      const std::size_t rn = r / 8;
+      const std::uint8_t* wp0 = w_n8k16 + rn * nb * blk_bytes;
+      const std::uint8_t* wp1 = wp0 + nb * blk_bytes;
+      const std::uint8_t* wp2 = wp1 + nb * blk_bytes;
+      const std::uint8_t* wp3 = wp2 + nb * blk_bytes;
+      const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
+      const std::uint16_t* ws1 = ws0 + nb * 8;
+      const std::uint16_t* ws2 = ws1 + nb * 8;
+      const std::uint16_t* ws3 = ws2 + nb * 8;
+      for (std::size_t b0 = 0; b0 < nb; b0 += kAvx512BlisKcBlk) {
+        const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
+        const std::size_t kb_cnt = b_end - b0;
+        const bool first_k = (b0 == 0);
+        const bool last_k = (b_end == nb);
+        for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+          const std::size_t b = b0 + bi;
+          auto pack_pair = [&](const std::uint8_t* pa, const std::uint8_t* pb, const std::uint16_t* sa, const std::uint16_t* sb, std::size_t panel_idx) noexcept {
+            const std::uint8_t* ha = pa + 128;
+            const std::uint8_t* hb = pb + 128;
+            for (std::size_t g = 0; g < 4; ++g) {
+              const __m512i q = _mm512_inserti64x4(
+                  _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pa + g * 32))),
+                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pb + g * 32)), 1);
+              auto do_lane = [&]<int Lane>() noexcept {
+                __m512i w = (Lane == 0) ? _mm512_and_si512(q, mask2_512)
+                                        : _mm512_and_si512(_mm512_srli_epi16(q, Lane * 2), mask2_512);
+                if constexpr (Bits == 3) {
+                  std::uint32_t m_lo = 0, m_hi = 0;
+                  std::memcpy(&m_lo, ha + g * 16 + Lane * 4, 4);
+                  std::memcpy(&m_hi, hb + g * 16 + Lane * 4, 4);
+                  const __mmask64 km = static_cast<__mmask64>(m_lo) | (static_cast<__mmask64>(m_hi) << 32);
+                  w = _mm512_mask_add_epi8(w, km, w, vfour_512);
+                }
+                _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][Lane * 4 + g][panel_idx]), w);
+              };
+              do_lane.template operator()<0>();
+              do_lane.template operator()<1>();
+              do_lane.template operator()<2>();
+              do_lane.template operator()<3>();
+            }
+            _mm512_store_ps(sc.w_sc[bi][panel_idx], _mm512_cvtph_ps(_mm256_set_m128i(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(sb)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(sa)))));
+          };
+          pack_pair(wp0 + b * blk_bytes, wp1 + b * blk_bytes, ws0 + b * 8, ws1 + b * 8, 0);
+          pack_pair(wp2 + b * blk_bytes, wp3 + b * blk_bytes, ws2 + b * 8, ws3 + b * 8, 1);
+        }
+        for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+          const std::size_t tm = std::min<std::size_t>(6, M - m0);
+          dispatchM6(tm, [&]<std::size_t Tm>() {
+            if (first_k && last_k) runBlisNr32MicroAvx512<false, (Bits == 3 ? 1 : 0), Tm, true, true>(sc, x_q_m4, x_scales, x_sums2, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (first_k) runBlisNr32MicroAvx512<false, (Bits == 3 ? 1 : 0), Tm, true, false>(sc, x_q_m4, x_scales, x_sums2, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (last_k) runBlisNr32MicroAvx512<false, (Bits == 3 ? 1 : 0), Tm, false, true>(sc, x_q_m4, x_scales, x_sums2, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else runBlisNr32MicroAvx512<false, (Bits == 3 ? 1 : 0), Tm, false, false>(sc, x_q_m4, x_scales, x_sums2, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          });
+        }
+      }
+    }
+  }
   for (; r + 16 <= row_end; r += 16) {
     const std::size_t rn = r / 8;
     const std::uint8_t* wp0 = w_n8k16 + rn * nb * blk_bytes;
@@ -2633,7 +3096,79 @@ void lmHeadN16K8ScoreTileAvx512(
     }
   };
 
-  for (std::size_t r = begin; r < end; r += 16) {
+  std::size_t r = begin;
+  if (K_tile >= 8 && K_tile <= 16) {
+    Avx512BlisScratch& sc = avx512BlisScratch();
+    alignas(64) float acc_lm[16][32];
+    for (; r + 32 <= end; r += 32) {
+      const std::size_t rn = r / 16;
+      const std::uint8_t* wp0 = w_n16k8 + rn * nb * 512;
+      const std::uint8_t* wp1 = wp0 + nb * 512;
+      const std::uint16_t* ws0 = w_scales_t + rn * nb * 16;
+      const std::uint16_t* ws1 = ws0 + nb * 16;
+      for (std::size_t b0 = 0; b0 < nb; b0 += kAvx512BlisKcBlk) {
+        const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
+        const std::size_t kb_cnt = b_end - b0;
+        const bool first_k = (b0 == 0);
+        const bool last_k = (b_end == nb);
+        unpackQ4N16K8BlisAvx512(wp0, wp1, ws0, ws1, b0, kb_cnt, true, sc);
+        for (std::size_t k0 = 0; k0 < K_tile; k0 += 6) {
+          const std::size_t tk = std::min<std::size_t>(6, K_tile - k0);
+          dispatchM6(tk, [&]<std::size_t Tm>() {
+            __m512 af0[Tm], af1[Tm];
+            for (std::size_t j = 0; j < Tm; ++j) {
+              if (first_k) {
+                af0[j] = _mm512_setzero_ps();
+                af1[j] = _mm512_setzero_ps();
+              } else {
+                af0[j] = _mm512_load_ps(acc_lm[k0 + j] + 0);
+                af1[j] = _mm512_load_ps(acc_lm[k0 + j] + 16);
+              }
+            }
+            for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+              const std::size_t b = b0 + bi;
+              __m512i a0[Tm], a1[Tm];
+              for (std::size_t j = 0; j < Tm; ++j) {
+                a0[j] = _mm512_setzero_si512();
+                a1[j] = _mm512_setzero_si512();
+              }
+              for (std::size_t s = 0; s < 16; ++s) {
+                const __m512i w0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_panel[bi][s][0]));
+                const __m512i w1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sc.w_panel[bi][s][1]));
+                for (std::size_t j = 0; j < Tm; ++j) {
+                  std::int32_t vx = 0;
+                  std::memcpy(&vx, x_q_eo[k0 + j] + b * 64 + s * 4, 4);
+                  const __m512i xvb = _mm512_set1_epi32(vx);
+                  a0[j] = _mm512_dpbusd_epi32(a0[j], w0, xvb);
+                  a1[j] = _mm512_dpbusd_epi32(a1[j], w1, xvb);
+                }
+              }
+              const __m512 vws0 = _mm512_load_ps(sc.w_sc[bi][0]);
+              const __m512 vws1 = _mm512_load_ps(sc.w_sc[bi][1]);
+              for (std::size_t j = 0; j < Tm; ++j) {
+                const __m512i vxsum = _mm512_set1_epi32(x_sums8[k0 + j][b]);
+                const __m512 vxs = _mm512_set1_ps(x_scales[k0 + j][b]);
+                const __m512 f0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(a0[j], vxsum));
+                const __m512 f1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(a1[j], vxsum));
+                af0[j] = _mm512_fmadd_ps(f0, _mm512_mul_ps(vws0, vxs), af0[j]);
+                af1[j] = _mm512_fmadd_ps(f1, _mm512_mul_ps(vws1, vxs), af1[j]);
+              }
+            }
+            for (std::size_t j = 0; j < Tm; ++j) {
+              if (last_k) {
+                store16(k0 + j, r + 0, af0[j]);
+                store16(k0 + j, r + 16, af1[j]);
+              } else {
+                _mm512_store_ps(acc_lm[k0 + j] + 0, af0[j]);
+                _mm512_store_ps(acc_lm[k0 + j] + 16, af1[j]);
+              }
+            }
+          });
+        }
+      }
+    }
+  }
+  for (; r < end; r += 16) {
     const std::size_t rn = r / 16;
     const std::uint8_t* wp = w_n16k8 + rn * nb * 512;
     const std::uint16_t* ws = w_scales_t + rn * nb * 16;
@@ -3457,6 +3992,532 @@ void gqaAttentionSplitKI8PrefixAvx512(
       partial_m[g] = m_new;
       float* og = partial_o + g * head_dim;
       for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+    }
+  }
+}
+
+// --- Q2_G16 AVX-512 Kernels (20B/blk raw, 160B/blk N8K16, 320B/blk N16K16) ---
+
+namespace {
+
+inline __m128i reduce512Lanes4Epi32(__m512i d) noexcept {
+  const __m256i s256 = _mm256_add_epi32(_mm512_castsi512_si256(d), _mm512_extracti64x4_epi64(d, 1));
+  return _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
+}
+
+inline const std::int32_t* resolveXSums16Avx512(
+    const std::int8_t* x_q_m4, std::size_t M, std::size_t K, const std::int32_t* x_sums16,
+    std::vector<std::int32_t>& scratch) noexcept {
+  if (x_sums16) return x_sums16;
+  const std::size_t nb = K / 64;
+  scratch.resize(M * nb * 4);
+  const __m256i ones = _mm256_set1_epi16(1);
+  for (std::size_t m = 0; m < M; ++m) {
+    const std::int8_t* xm = x_q_m4 + m * K;
+    std::int32_t* dst = scratch.data() + m * nb * 4;
+    for (std::size_t b = 0; b < nb; ++b) {
+      const std::int8_t* xb = xm + b * 64;
+      const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 0));
+      const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 16));
+      const __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 32));
+      const __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 48));
+      const __m128i t0 = _mm_unpacklo_epi32(x0, x1);
+      const __m128i t1 = _mm_unpackhi_epi32(x0, x1);
+      const __m128i t2 = _mm_unpacklo_epi32(x2, x3);
+      const __m128i t3 = _mm_unpackhi_epi32(x2, x3);
+      const __m128i grp[4] = {
+          _mm_unpacklo_epi64(t0, t2),
+          _mm_unpackhi_epi64(t0, t2),
+          _mm_unpacklo_epi64(t1, t3),
+          _mm_unpackhi_epi64(t1, t3),
+      };
+      for (std::size_t g = 0; g < 4; ++g) {
+        const __m256i sum32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(grp[g]), ones);
+        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(sum32), _mm256_extracti128_si256(sum32, 1));
+        s = _mm_hadd_epi32(s, s);
+        s = _mm_hadd_epi32(s, s);
+        dst[b * 4 + g] = _mm_cvtsi128_si32(s) * 2;
+      }
+    }
+  }
+  return scratch.data();
+}
+
+template <bool Fp16Scales>
+MTRAN_AVX512_NOINLINE void matmulQ2G16RangeAvx512Impl(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2_g16,
+    const void* w_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 20;
+  const __m512i mask2 = _mm512_set1_epi8(0x03);
+  const __m512i sh0246 = _mm512_set_epi32(6, 6, 6, 6, 4, 4, 4, 4, 2, 2, 2, 2, 0, 0, 0, 0);
+
+  auto writeOut = [&](std::size_t m, std::size_t r, float v) noexcept {
+    if (bias) v += bias[r];
+    float& dst = out[m * out_stride + r];
+    if (accum) dst += accum_weight * v;
+    else dst = v;
+  };
+  auto rowBlockWeightedDot = [&](const std::uint8_t* blk, const __m512i& x64, const __m128i& xsum4) noexcept -> std::int32_t {
+    const __m128i dot4 = reduce512Lanes4Epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), unpackQ2BlockTo64(blk, sh0246, mask2), x64));
+    std::int32_t s32 = 0;
+    std::memcpy(&s32, blk + 16, 4);
+    const __m128i sub4 = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(s32));
+    const __m128i w4 = _mm_mullo_epi32(_mm_sub_epi32(dot4, xsum4), sub4);
+    const __m128i h1 = _mm_hadd_epi32(w4, w4);
+    return _mm_cvtsi128_si32(_mm_hadd_epi32(h1, h1));
+  };
+
+  if (M == 1) {
+    std::size_t r = row_begin;
+    for (; r + 4 <= row_end; r += 4) {
+      const std::uint8_t* wq0 = w_q2_g16 + (r + 0) * row_qbytes;
+      const std::uint8_t* wq1 = w_q2_g16 + (r + 1) * row_qbytes;
+      const std::uint8_t* wq2 = w_q2_g16 + (r + 2) * row_qbytes;
+      const std::uint8_t* wq3 = w_q2_g16 + (r + 3) * row_qbytes;
+      const std::size_t sb0 = (r + 0) * nb;
+      const std::size_t sb1 = (r + 1) * nb;
+      const std::size_t sb2 = (r + 2) * nb;
+      const std::size_t sb3 = (r + 3) * nb;
+      __m128 acc4 = _mm_setzero_ps();
+      for (std::size_t b = 0; b < nb; ++b) {
+        const __m512i x64 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + b * 64));
+        const __m128i xsum4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_sums16 + b * 4));
+        auto row_gdot = [&](const std::uint8_t* blk) noexcept {
+          const __m128i dot4 = reduce512Lanes4Epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), unpackQ2BlockTo64(blk, sh0246, mask2), x64));
+          std::int32_t s32 = 0;
+          std::memcpy(&s32, blk + 16, 4);
+          return _mm_mullo_epi32(_mm_sub_epi32(dot4, xsum4), _mm_cvtepi8_epi32(_mm_cvtsi32_si128(s32)));
+        };
+        const __m128i w0 = row_gdot(wq0 + b * 20);
+        const __m128i w1 = row_gdot(wq1 + b * 20);
+        const __m128i w2 = row_gdot(wq2 + b * 20);
+        const __m128i w3 = row_gdot(wq3 + b * 20);
+        const __m128i sum4 = _mm_hadd_epi32(_mm_hadd_epi32(w0, w1), _mm_hadd_epi32(w2, w3));
+        const __m128 ws4 = loadScales4_512<Fp16Scales>(w_scales, sb0, sb1, sb2, sb3, b);
+        acc4 = _mm_fmadd_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(ws4, _mm_set1_ps(x_scales[b])), acc4);
+      }
+      alignas(16) float res[4];
+      _mm_store_ps(res, acc4);
+      for (std::size_t i = 0; i < 4; ++i) writeOut(0, r + i, res[i]);
+    }
+    for (; r < row_end; ++r) {
+      const std::uint8_t* wq = w_q2_g16 + r * row_qbytes;
+      const std::size_t sb = r * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const __m512i x64 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + b * 64));
+        const __m128i xsum4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_sums16 + b * 4));
+        const std::int32_t bsum = rowBlockWeightedDot(wq + b * 20, x64, xsum4);
+        acc += static_cast<float>(bsum) * (x_scales[b] * readScale512<Fp16Scales>(w_scales, sb + b));
+      }
+      writeOut(0, r, acc);
+    }
+    return;
+  }
+
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q2_g16 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    for (std::size_t m0 = 0; m0 < M; m0 += 16) {
+      const std::size_t tile_m = std::min<std::size_t>(16, M - m0);
+      alignas(64) float acc_t[16] = {};
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = wq + b * 20;
+        const __m512i w64 = unpackQ2BlockTo64(blk, sh0246, mask2);
+        std::int32_t s32 = 0;
+        std::memcpy(&s32, blk + 16, 4);
+        const __m128i sub4 = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(s32));
+        const float ws = readScale512<Fp16Scales>(w_scales, sb + b);
+        const __m128 vws = _mm_set1_ps(ws);
+        std::size_t k = 0;
+        for (; k + 4 <= tile_m; k += 4) {
+          const __m128i w0 = _mm_mullo_epi32(_mm_sub_epi32(reduce512Lanes4Epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w64, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + (m0 + k + 0) * K + b * 64)))), _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_sums16 + (m0 + k + 0) * nb * 4 + b * 4))), sub4);
+          const __m128i w1 = _mm_mullo_epi32(_mm_sub_epi32(reduce512Lanes4Epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w64, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + (m0 + k + 1) * K + b * 64)))), _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_sums16 + (m0 + k + 1) * nb * 4 + b * 4))), sub4);
+          const __m128i w2 = _mm_mullo_epi32(_mm_sub_epi32(reduce512Lanes4Epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w64, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + (m0 + k + 2) * K + b * 64)))), _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_sums16 + (m0 + k + 2) * nb * 4 + b * 4))), sub4);
+          const __m128i w3 = _mm_mullo_epi32(_mm_sub_epi32(reduce512Lanes4Epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w64, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + (m0 + k + 3) * K + b * 64)))), _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_sums16 + (m0 + k + 3) * nb * 4 + b * 4))), sub4);
+          const __m128i sum4 = _mm_hadd_epi32(_mm_hadd_epi32(w0, w1), _mm_hadd_epi32(w2, w3));
+          const __m128 xs4 = _mm_setr_ps(
+              x_scales[(m0 + k + 0) * nb + b], x_scales[(m0 + k + 1) * nb + b],
+              x_scales[(m0 + k + 2) * nb + b], x_scales[(m0 + k + 3) * nb + b]);
+          _mm_store_ps(acc_t + k, _mm_fmadd_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(xs4, vws), _mm_load_ps(acc_t + k)));
+        }
+        for (; k < tile_m; ++k) {
+          const __m512i x64 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + (m0 + k) * K + b * 64));
+          const __m128i xsum4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_sums16 + (m0 + k) * nb * 4 + b * 4));
+          const __m128i wk = _mm_mullo_epi32(_mm_sub_epi32(reduce512Lanes4Epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w64, x64)), xsum4), sub4);
+          const __m128i h1 = _mm_hadd_epi32(wk, wk);
+          const std::int32_t bsum = _mm_cvtsi128_si32(_mm_hadd_epi32(h1, h1));
+          acc_t[k] += static_cast<float>(bsum) * (x_scales[(m0 + k) * nb + b] * ws);
+        }
+      }
+      for (std::size_t k = 0; k < tile_m; ++k) writeOut(m0 + k, r, acc_t[k]);
+    }
+  }
+}
+
+}  // namespace
+
+void matmulQ2G16RangeAvx512(
+    const std::int8_t* x_q_m4, const float* x_scales, const std::int32_t* x_sums16,
+    std::size_t M, std::size_t K, const std::uint8_t* w_q2_g16, const void* w_scales, bool fp16_scales,
+    const float* bias, std::size_t row_begin, std::size_t row_end,
+    float* out, std::size_t out_stride, float accum_weight, bool accum) noexcept {
+  if (fp16_scales) {
+    matmulQ2G16RangeAvx512Impl<true>(x_q_m4, x_scales, x_sums16, M, K, w_q2_g16, w_scales, bias, row_begin, row_end, out, out_stride, accum_weight, accum);
+  } else {
+    matmulQ2G16RangeAvx512Impl<false>(x_q_m4, x_scales, x_sums16, M, K, w_q2_g16, w_scales, bias, row_begin, row_end, out, out_stride, accum_weight, accum);
+  }
+}
+
+void matmulQ2G16N16K16RangeAvx512(
+    const std::int8_t* x_q_m4, const float* x_scales, const std::int32_t* x_sums16,
+    std::size_t M, std::size_t K, const std::uint8_t* w_n16k16, const std::uint16_t* w_scales_t,
+    const float* bias, std::size_t row_begin, std::size_t row_end,
+    float* out, std::size_t out_stride, float accum_weight, bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  if (M >= 16) {
+    runBlisN16LoopAvx512<true, 0>(
+        x_q_m4, x_scales, nullptr, M, K, nb, 320, 16, w_n16k16, w_scales_t,
+        row_begin, row_end, bias, out, out_stride, accum_weight, accum,
+        [](const std::uint8_t* wp0, const std::uint8_t* wp1,
+           const std::uint16_t* ws0, const std::uint16_t* ws1,
+           std::size_t b0, std::size_t kb_cnt, bool dual, Avx512BlisScratch& sc) noexcept {
+          unpackQ2G16N16K16BlisAvx512(wp0, wp1, ws0, ws1, b0, kb_cnt, dual, sc);
+        });
+    return;
+  }
+
+  const __m512i mask2 = _mm512_set1_epi8(0x03);
+  if (M == 1) {
+    std::size_t r = row_begin;
+    for (; r + 32 <= row_end; r += 32) {
+      const std::size_t rn = r / 16;
+      const std::uint8_t* wp0 = w_n16k16 + rn * nb * 320;
+      const std::uint8_t* wp1 = wp0 + nb * 320;
+      const std::uint16_t* ws0 = w_scales_t + rn * nb * 16;
+      const std::uint16_t* ws1 = ws0 + nb * 16;
+      __m512 af0 = _mm512_setzero_ps(), af1 = _mm512_setzero_ps();
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* p0 = wp0 + b * 320;
+        const std::uint8_t* p1 = wp1 + b * 320;
+        if (b + 2 < nb) {
+          _mm_prefetch(reinterpret_cast<const char*>(wp0 + (b + 2) * 320), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(wp1 + (b + 2) * 320), _MM_HINT_T0);
+        }
+        __m512i ai0 = _mm512_setzero_si512(), ai1 = _mm512_setzero_si512();
+        for (std::size_t g = 0; g < 4; ++g) {
+          const __m512i q0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p0 + g * 64));
+          const __m512i q1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p1 + g * 64));
+          __m512i ag0 = _mm512_setzero_si512(), ag1 = _mm512_setzero_si512();
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            std::int32_t vx = 0;
+            std::memcpy(&vx, x_q_m4 + b * 64 + lane * 16 + g * 4, 4);
+            const __m512i xvb = _mm512_set1_epi32(vx);
+            const __m512i w0 = (lane == 0) ? _mm512_and_si512(q0, mask2) : _mm512_and_si512(_mm512_srli_epi16(q0, static_cast<int>(lane * 2)), mask2);
+            const __m512i w1 = (lane == 0) ? _mm512_and_si512(q1, mask2) : _mm512_and_si512(_mm512_srli_epi16(q1, static_cast<int>(lane * 2)), mask2);
+            ag0 = _mm512_dpbusd_epi32(ag0, w0, xvb);
+            ag1 = _mm512_dpbusd_epi32(ag1, w1, xvb);
+          }
+          const __m512i xsum = _mm512_set1_epi32(x_sums16[b * 4 + g]);
+          const __m512i s0 = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + 256 + g * 16)));
+          const __m512i s1 = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + 256 + g * 16)));
+          ai0 = _mm512_add_epi32(ai0, _mm512_mullo_epi32(_mm512_sub_epi32(ag0, xsum), s0));
+          ai1 = _mm512_add_epi32(ai1, _mm512_mullo_epi32(_mm512_sub_epi32(ag1, xsum), s1));
+        }
+        const __m512 vxs = _mm512_set1_ps(x_scales[b]);
+        const __m512 vws0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws0 + b * 16)));
+        const __m512 vws1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws1 + b * 16)));
+        af0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ai0), _mm512_mul_ps(vws0, vxs), af0);
+        af1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ai1), _mm512_mul_ps(vws1, vxs), af1);
+      }
+      store16Avx512(0, r + 0, row_end, bias, out, out_stride, accum_weight, accum, af0);
+      store16Avx512(0, r + 16, row_end, bias, out, out_stride, accum_weight, accum, af1);
+    }
+    for (; r < row_end; r += 16) {
+      const std::size_t rn = r / 16;
+      const std::uint8_t* wp = w_n16k16 + rn * nb * 320;
+      const std::uint16_t* ws = w_scales_t + rn * nb * 16;
+      __m512 af = _mm512_setzero_ps();
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* p = wp + b * 320;
+        __m512i ai = _mm512_setzero_si512();
+        for (std::size_t g = 0; g < 4; ++g) {
+          const __m512i q = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p + g * 64));
+          __m512i ag = _mm512_setzero_si512();
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            std::int32_t vx = 0;
+            std::memcpy(&vx, x_q_m4 + b * 64 + lane * 16 + g * 4, 4);
+            const __m512i w = (lane == 0) ? _mm512_and_si512(q, mask2) : _mm512_and_si512(_mm512_srli_epi16(q, static_cast<int>(lane * 2)), mask2);
+            ag = _mm512_dpbusd_epi32(ag, w, _mm512_set1_epi32(vx));
+          }
+          const __m512i xsum = _mm512_set1_epi32(x_sums16[b * 4 + g]);
+          const __m512i s = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 256 + g * 16)));
+          ai = _mm512_add_epi32(ai, _mm512_mullo_epi32(_mm512_sub_epi32(ag, xsum), s));
+        }
+        const __m512 vws = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws + b * 16)));
+        af = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ai), _mm512_mul_ps(vws, _mm512_set1_ps(x_scales[b])), af);
+      }
+      store16Avx512(0, r, row_end, bias, out, out_stride, accum_weight, accum, af);
+    }
+    return;
+  }
+
+  for (std::size_t r = row_begin; r < row_end; r += 16) {
+    const std::size_t rn = r / 16;
+    const std::uint8_t* wp = w_n16k16 + rn * nb * 320;
+    const std::uint16_t* ws = w_scales_t + rn * nb * 16;
+    for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+      const std::size_t tm = std::min<std::size_t>(6, M - m0);
+      dispatchM6(tm, [&]<std::size_t Tm>() {
+        __m512 af[Tm];
+        for (std::size_t k = 0; k < Tm; ++k) af[k] = _mm512_setzero_ps();
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* p = wp + b * 320;
+          __m512i ai[Tm];
+          for (std::size_t k = 0; k < Tm; ++k) ai[k] = _mm512_setzero_si512();
+          for (std::size_t g = 0; g < 4; ++g) {
+            const __m512i q = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p + g * 64));
+            __m512i ag[Tm];
+            for (std::size_t k = 0; k < Tm; ++k) ag[k] = _mm512_setzero_si512();
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+              const __m512i w = (lane == 0) ? _mm512_and_si512(q, mask2) : _mm512_and_si512(_mm512_srli_epi16(q, static_cast<int>(lane * 2)), mask2);
+              for (std::size_t k = 0; k < Tm; ++k) {
+                std::int32_t vx = 0;
+                std::memcpy(&vx, x_q_m4 + (m0 + k) * K + b * 64 + lane * 16 + g * 4, 4);
+                ag[k] = _mm512_dpbusd_epi32(ag[k], w, _mm512_set1_epi32(vx));
+              }
+            }
+            const __m512i sub_g = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 256 + g * 16)));
+            for (std::size_t k = 0; k < Tm; ++k) {
+              const __m512i xsum = _mm512_set1_epi32(x_sums16[(m0 + k) * nb * 4 + b * 4 + g]);
+              ai[k] = _mm512_add_epi32(ai[k], _mm512_mullo_epi32(_mm512_sub_epi32(ag[k], xsum), sub_g));
+            }
+          }
+          const __m512 vws = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ws + b * 16)));
+          for (std::size_t k = 0; k < Tm; ++k) {
+            af[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ai[k]), _mm512_mul_ps(vws, _mm512_set1_ps(x_scales[(m0 + k) * nb + b])), af[k]);
+          }
+        }
+        for (std::size_t k = 0; k < Tm; ++k) store16Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+      });
+    }
+  }
+}
+
+void matmulQ2G16N8K16RangeAvx512(
+    const std::int8_t* x_q_m4, const float* x_scales, const std::int32_t* x_sums16,
+    std::size_t M, std::size_t K, const std::uint8_t* w_n8k16, const std::uint16_t* w_scales_t,
+    const float* bias, std::size_t row_begin, std::size_t row_end,
+    float* out, std::size_t out_stride, float accum_weight, bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const __m512i mask2 = _mm512_set1_epi8(0x03);
+  const __m256i mask2_256 = _mm256_set1_epi8(0x03);
+  std::size_t r = row_begin;
+
+  if (M >= 16) {
+    Avx512BlisScratch& sc = avx512BlisScratch();
+    if (sc.acc_buf.size() < M * 32) sc.acc_buf.resize(M * 32);
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i twos = _mm512_set1_epi8(2);
+    const __m512i rep4 = _mm512_set1_epi32(0x01010101);
+    const __m512i zero = _mm512_setzero_si512();
+    auto pack_n8_pair = [&](const std::uint8_t* pa, const std::uint8_t* pb, const std::uint16_t* sa, const std::uint16_t* sb, std::size_t bi, std::size_t panel_idx) noexcept {
+      __m512i wsum = _mm512_setzero_si512();
+      for (std::size_t g = 0; g < 4; ++g) {
+        std::int64_t s0 = 0, s1 = 0;
+        std::memcpy(&s0, pa + 128 + g * 8, 8);
+        std::memcpy(&s1, pb + 128 + g * 8, 8);
+        const __m128i s_both = _mm_set_epi64x(s1, s0);
+        const __m512i sub_u32 = _mm512_cvtepu8_epi32(s_both);
+        const __m512i sub_rep = _mm512_mullo_epi32(sub_u32, rep4);
+        const __m512i neg2s = _mm512_sub_epi8(zero, _mm512_add_epi8(sub_rep, sub_rep));
+        const __m512i q = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pa + g * 32))),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pb + g * 32)), 1);
+        auto do_lane = [&]<int Lane>() noexcept {
+          const __m512i w = (Lane == 0) ? _mm512_and_si512(q, mask2) : _mm512_and_si512(_mm512_srli_epi16(q, Lane * 2), mask2);
+          const __mmask64 m0 = _mm512_test_epi8_mask(w, ones);
+          const __mmask64 m1 = _mm512_testn_epi8_mask(w, twos);
+          __m512i wi8 = _mm512_maskz_mov_epi8(m0, sub_rep);
+          wi8 = _mm512_mask_add_epi8(wi8, m1, wi8, neg2s);
+          wsum = _mm512_dpbusd_epi32(wsum, ones, wi8);
+          _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_panel[bi][Lane * 4 + g][panel_idx]), wi8);
+        };
+        do_lane.template operator()<0>();
+        do_lane.template operator()<1>();
+        do_lane.template operator()<2>();
+        do_lane.template operator()<3>();
+      }
+      _mm512_store_si512(reinterpret_cast<__m512i*>(sc.w_sum128[bi][panel_idx]), _mm512_slli_epi32(wsum, 7));
+      _mm512_store_ps(sc.w_sc[bi][panel_idx], _mm512_cvtph_ps(_mm256_set_m128i(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(sb)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(sa)))));
+    };
+    for (; r + 32 <= row_end; r += 32) {
+      const std::size_t rn = r / 8;
+      const std::uint8_t* wp0 = w_n8k16 + rn * nb * 160;
+      const std::uint8_t* wp1 = wp0 + nb * 160;
+      const std::uint8_t* wp2 = wp1 + nb * 160;
+      const std::uint8_t* wp3 = wp2 + nb * 160;
+      const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
+      const std::uint16_t* ws1 = ws0 + nb * 8;
+      const std::uint16_t* ws2 = ws1 + nb * 8;
+      const std::uint16_t* ws3 = ws2 + nb * 8;
+      for (std::size_t b0 = 0; b0 < nb; b0 += kAvx512BlisKcBlk) {
+        const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
+        const std::size_t kb_cnt = b_end - b0;
+        const bool first_k = (b0 == 0), last_k = (b_end == nb);
+        prepareXu8BlisAvx512(x_q_m4, M, K, b0, kb_cnt, sc);
+        for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+          const std::size_t b = b0 + bi;
+          pack_n8_pair(wp0 + b * 160, wp1 + b * 160, ws0 + b * 8, ws1 + b * 8, bi, 0);
+          pack_n8_pair(wp2 + b * 160, wp3 + b * 160, ws2 + b * 8, ws3 + b * 8, bi, 1);
+        }
+        for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+          const std::size_t tm = std::min<std::size_t>(6, M - m0);
+          dispatchM6(tm, [&]<std::size_t Tm>() {
+            if (first_k && last_k) runBlisNr32MicroAvx512<true, 0, Tm, true, true>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (first_k) runBlisNr32MicroAvx512<true, 0, Tm, true, false>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (last_k) runBlisNr32MicroAvx512<true, 0, Tm, false, true>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else runBlisNr32MicroAvx512<true, 0, Tm, false, false>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          });
+        }
+      }
+    }
+    for (; r + 16 <= row_end; r += 16) {
+      const std::size_t rn = r / 8;
+      const std::uint8_t* wp0 = w_n8k16 + rn * nb * 160;
+      const std::uint8_t* wp1 = wp0 + nb * 160;
+      const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
+      const std::uint16_t* ws1 = ws0 + nb * 8;
+      for (std::size_t b0 = 0; b0 < nb; b0 += kAvx512BlisKcBlk) {
+        const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
+        const std::size_t kb_cnt = b_end - b0;
+        const bool first_k = (b0 == 0), last_k = (b_end == nb);
+        prepareXu8BlisAvx512(x_q_m4, M, K, b0, kb_cnt, sc);
+        for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
+          const std::size_t b = b0 + bi;
+          pack_n8_pair(wp0 + b * 160, wp1 + b * 160, ws0 + b * 8, ws1 + b * 8, bi, 0);
+        }
+        for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+          const std::size_t tm = std::min<std::size_t>(12, M - m0);
+          dispatchM12(tm, [&]<std::size_t Tm>() {
+            if (first_k && last_k) runBlisNr16MicroAvx512<true, 0, Tm, true, true>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (first_k) runBlisNr16MicroAvx512<true, 0, Tm, true, false>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else if (last_k) runBlisNr16MicroAvx512<true, 0, Tm, false, true>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+            else runBlisNr16MicroAvx512<true, 0, Tm, false, false>(sc, x_q_m4, x_scales, nullptr, K, nb, m0, b0, kb_cnt, sc.acc_buf.data(), r, row_end, bias, out, out_stride, accum_weight, accum);
+          });
+        }
+      }
+    }
+    if (r >= row_end) return;
+  }
+
+  thread_local std::vector<std::int32_t> xsum_tl;
+  x_sums16 = resolveXSums16Avx512(x_q_m4, M, K, x_sums16, xsum_tl);
+
+  for (; r + 16 <= row_end; r += 16) {
+    const std::size_t rn = r / 8;
+    const std::uint8_t* wp0 = w_n8k16 + rn * nb * 160;
+    const std::uint8_t* wp1 = wp0 + nb * 160;
+    const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
+    const std::uint16_t* ws1 = ws0 + nb * 8;
+    for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+      const std::size_t tm = std::min<std::size_t>(6, M - m0);
+      dispatchM6(tm, [&]<std::size_t Tm>() {
+        __m512 af[Tm];
+        for (std::size_t k = 0; k < Tm; ++k) af[k] = _mm512_setzero_ps();
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* p0 = wp0 + b * 160;
+          const std::uint8_t* p1 = wp1 + b * 160;
+          __m512i ai[Tm];
+          for (std::size_t k = 0; k < Tm; ++k) ai[k] = _mm512_setzero_si512();
+          for (std::size_t g = 0; g < 4; ++g) {
+            const __m512i q = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32))),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + g * 32)), 1);
+            __m512i ag[Tm];
+            for (std::size_t k = 0; k < Tm; ++k) ag[k] = _mm512_setzero_si512();
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+              const __m512i w = (lane == 0) ? _mm512_and_si512(q, mask2) : _mm512_and_si512(_mm512_srli_epi16(q, static_cast<int>(lane * 2)), mask2);
+              for (std::size_t k = 0; k < Tm; ++k) {
+                std::int32_t vx = 0;
+                std::memcpy(&vx, x_q_m4 + (m0 + k) * K + b * 64 + lane * 16 + g * 4, 4);
+                ag[k] = _mm512_dpbusd_epi32(ag[k], w, _mm512_set1_epi32(vx));
+              }
+            }
+            std::int64_t s0 = 0, s1 = 0;
+            std::memcpy(&s0, p0 + 128 + g * 8, 8);
+            std::memcpy(&s1, p1 + 128 + g * 8, 8);
+            const __m512i sub_g = _mm512_cvtepi8_epi32(_mm_set_epi64x(s1, s0));
+            for (std::size_t k = 0; k < Tm; ++k) {
+              const __m512i xsum = _mm512_set1_epi32(x_sums16[(m0 + k) * nb * 4 + b * 4 + g]);
+              ai[k] = _mm512_add_epi32(ai[k], _mm512_mullo_epi32(_mm512_sub_epi32(ag[k], xsum), sub_g));
+            }
+          }
+          const __m256i hs = _mm256_set_m128i(
+              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws1 + b * 8)),
+              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws0 + b * 8)));
+          const __m512 vws = _mm512_cvtph_ps(hs);
+          for (std::size_t k = 0; k < Tm; ++k) {
+            af[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ai[k]), _mm512_mul_ps(vws, _mm512_set1_ps(x_scales[(m0 + k) * nb + b])), af[k]);
+          }
+        }
+        for (std::size_t k = 0; k < Tm; ++k) store16Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+      });
+    }
+  }
+  for (; r < row_end; r += 8) {
+    const std::size_t rn = r / 8;
+    const std::uint8_t* wp = w_n8k16 + rn * nb * 160;
+    const std::uint16_t* ws = w_scales_t + rn * nb * 8;
+    for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+      const std::size_t tm = std::min<std::size_t>(6, M - m0);
+      dispatchM6(tm, [&]<std::size_t Tm>() {
+        __m256 af[Tm];
+        for (std::size_t k = 0; k < Tm; ++k) af[k] = _mm256_setzero_ps();
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* p = wp + b * 160;
+          __m256i ai[Tm];
+          for (std::size_t k = 0; k < Tm; ++k) ai[k] = _mm256_setzero_si256();
+          for (std::size_t g = 0; g < 4; ++g) {
+            const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + g * 32));
+            __m256i ag[Tm];
+            for (std::size_t k = 0; k < Tm; ++k) ag[k] = _mm256_setzero_si256();
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+              const __m256i w = (lane == 0) ? _mm256_and_si256(q, mask2_256) : _mm256_and_si256(_mm256_srli_epi16(q, static_cast<int>(lane * 2)), mask2_256);
+              for (std::size_t k = 0; k < Tm; ++k) {
+                std::int32_t vx = 0;
+                std::memcpy(&vx, x_q_m4 + (m0 + k) * K + b * 64 + lane * 16 + g * 4, 4);
+                ag[k] = _mm256_dpbusd_epi32(ag[k], w, _mm256_set1_epi32(vx));
+              }
+            }
+            const __m256i sub_g = _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 128 + g * 8)));
+            for (std::size_t k = 0; k < Tm; ++k) {
+              const __m256i xsum = _mm256_set1_epi32(x_sums16[(m0 + k) * nb * 4 + b * 4 + g]);
+              ai[k] = _mm256_add_epi32(ai[k], _mm256_mullo_epi32(_mm256_sub_epi32(ag[k], xsum), sub_g));
+            }
+          }
+          const __m256 vws = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ws + b * 8)));
+          for (std::size_t k = 0; k < Tm; ++k) {
+            af[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ai[k]), _mm256_mul_ps(vws, _mm256_set1_ps(x_scales[(m0 + k) * nb + b])), af[k]);
+          }
+        }
+        for (std::size_t k = 0; k < Tm; ++k) store8Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+      });
     }
   }
 }

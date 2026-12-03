@@ -27,6 +27,7 @@ OrtStatus* addLlmOpsToDomain(const OrtApi* api, OrtCustomOpDomain* domain);
 const char* llmBackend() noexcept;
 
 #define MTRAN_LLM_HAS_Q3_OPS 1
+#define MTRAN_LLM_HAS_Q2_G16_OPS 1
 #define MTRAN_LLM_HAS_N16_OPS 1
 #define MTRAN_LLM_HAS_INT8_KV_OPS 1
 #define MTRAN_LLM_HAS_HW_HELPERS 1
@@ -103,6 +104,7 @@ class MmapMoeArchive {
   std::size_t downQBytes() const noexcept { return down_q_bytes_; }
   bool isFp16Scales() const noexcept { return (header_.flags & 1u) != 0; }
   bool isFusedGateUp() const noexcept { return (header_.flags & 2u) != 0; }
+  bool isGroup16Scales() const noexcept { return (header_.flags & 4u) != 0 && header_.bits == 2; }
 
   void adviseLayerDontNeed(std::size_t layer_idx) const noexcept;
   void recordLayerAccess(std::size_t layer_idx, std::size_t mem_limit_mb) const;
@@ -679,6 +681,74 @@ void matmulQ3N16K16Range(
     const std::int8_t* x_q_m4,
     const float* x_scales,
     const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n16k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+// Q2_G16 (20B/64 weights = 16B Mod4 lo2 + 4B signed int8_t sub[4] in [-63..+63], zp=2) + N8K16/N16K16 (160B/320B).
+void matmulQ2G16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2_g16,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void packQ2G16ToN8K16(
+    const std::uint8_t* w_q2_g16,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q2_g16,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void matmulQ2G16N8K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void packQ2G16ToN16K16(
+    const std::uint8_t* w_q2_g16,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q2_g16,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void matmulQ2G16N16K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
     std::size_t M,
     std::size_t K,
     const std::uint8_t* w_n16k16,

@@ -2135,6 +2135,333 @@ void testHwHelpersAndQ3AndInt8Kv() {
   std::cout << "[PASS] testHwHelpersAndQ3AndInt8Kv\n";
 }
 
+void testQ2G16Kernels() {
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+  std::uniform_int_distribution<int> q2dist(0, 3);
+  std::uniform_int_distribution<int> subdist(-63, 63);
+
+  auto compute_ref = [](
+      const std::int8_t* xq, const float* xs, std::size_t M, std::size_t K,
+      const std::uint8_t* w_q2_g16, const float* ws_f32, const float* bias,
+      std::size_t row_begin, std::size_t row_end, float* out, float accum_weight, bool accum) {
+    const std::size_t nb = K / 64;
+    for (std::size_t m = 0; m < M; ++m) {
+      for (std::size_t r = row_begin; r < row_end; ++r) {
+        double acc = bias ? static_cast<double>(bias[r]) : 0.0;
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* blk = w_q2_g16 + (r * nb + b) * 20;
+          std::int8_t sub[4];
+          std::memcpy(sub, blk + 16, 4);
+          std::int32_t bsum = 0;
+          for (std::size_t g = 0; g < 4; ++g) {
+            std::int32_t gsum = 0;
+            for (std::size_t t = 0; t < 4; ++t) {
+              const std::size_t j = g * 4 + t;
+              const std::uint8_t byte = blk[j];
+              for (std::size_t lane = 0; lane < 4; ++lane) {
+                const int q = static_cast<int>((byte >> (2 * lane)) & 0x03u) - 2;
+                const std::int32_t xv = static_cast<std::int32_t>(xq[m * K + b * 64 + lane * 16 + j]);
+                gsum += q * xv;
+              }
+            }
+            bsum += gsum * static_cast<std::int32_t>(sub[g]);
+          }
+          acc += static_cast<double>(bsum) * static_cast<double>(xs[m * nb + b] * ws_f32[r * nb + b]);
+        }
+        if (accum) out[m * row_end + r] += accum_weight * static_cast<float>(acc);
+        else out[m * row_end + r] = static_cast<float>(acc);
+      }
+    }
+  };
+
+  // Case 1: odd N=37, K=320 (nb=5), M in {1,2,3,4,5,16,17,65}, F16 & F32 scales, nullptr & explicit x_sums16
+  for (std::size_t K : {std::size_t{320}, std::size_t{2112}}) {
+    const std::size_t N = (K == 320) ? 37 : 29;
+    const std::size_t nb = K / 64;
+    std::vector<std::uint8_t> w_q2_g16(N * nb * 20, 0);
+    std::vector<float> ws32(N * nb), bias(N);
+    std::vector<std::uint16_t> ws16(N * nb);
+    for (std::size_t n = 0; n < N; ++n) {
+      bias[n] = 0.05f * static_cast<float>(static_cast<int>(n) - 15);
+      for (std::size_t b = 0; b < nb; ++b) {
+        ws32[n * nb + b] = 0.015625f * static_cast<float>(1 + ((n * 3 + b) % 7));
+        ws16[n * nb + b] = mtran::hy_mt3::gpu::fp32ToFp16(ws32[n * nb + b]);
+        std::uint8_t* blk = w_q2_g16.data() + (n * nb + b) * 20;
+        for (std::size_t j = 0; j < 16; ++j) {
+          std::uint8_t byte = 0;
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            byte |= static_cast<std::uint8_t>(q2dist(rng) << (2 * lane));
+          }
+          blk[j] = byte;
+        }
+        std::int8_t sub[4];
+        for (std::size_t g = 0; g < 4; ++g) sub[g] = static_cast<std::int8_t>(subdist(rng));
+        std::memcpy(blk + 16, sub, 4);
+      }
+    }
+
+    std::vector<std::uint8_t> w_n8, w_n16;
+    std::vector<std::uint16_t> ws_n8, ws_n16;
+    packQ2G16ToN8K16(w_q2_g16.data(), ws16.data(), true, N, K, w_n8, ws_n8);
+    packQ2G16ToN16K16(w_q2_g16.data(), ws16.data(), true, N, K, w_n16, ws_n16);
+    assert(w_n8.size() == ((N + 7) / 8) * nb * 160);
+    assert(w_n16.size() == ((N + 15) / 16) * nb * 320);
+
+    std::vector<std::size_t> m_list = (K == 320)
+        ? std::vector<std::size_t>{1, 2, 3, 4, 5, 16, 17, 65}
+        : std::vector<std::size_t>{1, 4, 17, 67};
+    for (std::size_t M : m_list) {
+      std::vector<float> x(M * K);
+      for (float& v : x) v = fdist(rng);
+      std::vector<std::int8_t> xq(M * K);
+      std::vector<float> xs(M * nb);
+      std::vector<std::int32_t> xsum2(M * nb), xsum16(M * nb * 4, 0);
+      for (std::size_t m = 0; m < M; ++m) {
+        quantizeRowBlock64Mod4(x.data() + m * K, K, xq.data() + m * K, xs.data() + m * nb, xsum2.data() + m * nb);
+        for (std::size_t b = 0; b < nb; ++b) {
+          for (std::size_t g = 0; g < 4; ++g) {
+            std::int32_t s = 0;
+            for (std::size_t t = 0; t < 4; ++t) {
+              const std::size_t j = g * 4 + t;
+              for (std::size_t lane = 0; lane < 4; ++lane) {
+                s += static_cast<std::int32_t>(xq[m * K + b * 64 + lane * 16 + j]);
+              }
+            }
+            xsum16[(m * nb + b) * 4 + g] = s * 2;
+          }
+        }
+      }
+
+      std::vector<float> ref(M * N, 0.0f), out_raw16(M * N, 0.0f), out_raw32(M * N, 0.0f);
+      std::vector<float> out_null(M * N, 0.0f), out_n8(M * N, 0.0f), out_n16(M * N, 0.0f);
+      compute_ref(xq.data(), xs.data(), M, K, w_q2_g16.data(), ws32.data(), bias.data(), 0, N, ref.data(), 1.0f, false);
+
+      matmulQ2G16Range(xq.data(), xs.data(), xsum16.data(), M, K, w_q2_g16.data(), ws16.data(), true, bias.data(), 0, N, out_raw16.data(), N, 1.0f, false);
+      matmulQ2G16Range(xq.data(), xs.data(), xsum16.data(), M, K, w_q2_g16.data(), ws32.data(), false, bias.data(), 0, N, out_raw32.data(), N, 1.0f, false);
+      matmulQ2G16Range(xq.data(), xs.data(), nullptr, M, K, w_q2_g16.data(), ws16.data(), true, bias.data(), 0, N, out_null.data(), N, 1.0f, false);
+      matmulQ2G16N8K16Range(xq.data(), xs.data(), nullptr, M, K, w_n8.data(), ws_n8.data(), bias.data(), 0, N, out_n8.data(), N, 1.0f, false);
+      matmulQ2G16N16K16Range(xq.data(), xs.data(), xsum16.data(), M, K, w_n16.data(), ws_n16.data(), bias.data(), 0, N, out_n16.data(), N, 1.0f, false);
+
+      const float tol = (K == 320) ? 1e-3f : 5e-3f;
+      for (std::size_t i = 0; i < M * N; ++i) {
+        assert(std::fabs(ref[i] - out_raw16[i]) < tol);
+        assert(std::fabs(ref[i] - out_raw32[i]) < tol);
+        assert(std::fabs(ref[i] - out_null[i]) < tol);
+        assert(std::fabs(ref[i] - out_n8[i]) < tol);
+        assert(std::fabs(ref[i] - out_n16[i]) < tol);
+      }
+
+      // Accum=true parity check
+      compute_ref(xq.data(), xs.data(), M, K, w_q2_g16.data(), ws32.data(), nullptr, 0, N, ref.data(), 0.5f, true);
+      matmulQ2G16Range(xq.data(), xs.data(), xsum16.data(), M, K, w_q2_g16.data(), ws16.data(), true, nullptr, 0, N, out_raw16.data(), N, 0.5f, true);
+      matmulQ2G16N8K16Range(xq.data(), xs.data(), xsum16.data(), M, K, w_n8.data(), ws_n8.data(), nullptr, 0, N, out_n8.data(), N, 0.5f, true);
+      matmulQ2G16N16K16Range(xq.data(), xs.data(), nullptr, M, K, w_n16.data(), ws_n16.data(), nullptr, 0, N, out_n16.data(), N, 0.5f, true);
+      for (std::size_t i = 0; i < M * N; ++i) {
+        assert(std::fabs(ref[i] - out_raw16[i]) < tol);
+        assert(std::fabs(ref[i] - out_n8[i]) < tol);
+        assert(std::fabs(ref[i] - out_n16[i]) < tol);
+      }
+    }
+  }
+
+  // Case 2: MmapMoeArchive flags=7 (fp16_scales + fused_gate_up + group16_scales, bits=2, 20B/blk)
+  {
+    auto align64 = [](std::size_t v) -> std::size_t { return (v + 63u) & ~std::size_t{63}; };
+    constexpr std::size_t numLayers = 3, firstMoELayer = 1, layerIdx = 1, numExperts = 4, topK = 2;
+    constexpr std::size_t H = 128, I = 64, B = 1, S = 3;
+    constexpr float routeScale = 2.826f;
+    constexpr std::size_t bpb = 20, nb_h = H / 64, nb_i = I / 64;
+    const std::size_t gu_q_bytes = 2 * I * nb_h * bpb;
+    const std::size_t gu_bytes = gu_q_bytes + 2 * I * nb_h * sizeof(std::uint16_t);
+    const std::size_t down_q_bytes = H * nb_i * bpb;
+    const std::size_t down_bytes = down_q_bytes + H * nb_i * sizeof(std::uint16_t);
+    const std::size_t expert_stride = align64(gu_bytes + down_bytes);
+    const std::size_t layer_bytes = numExperts * expert_stride;
+
+    MoeHeader hdr{};
+    std::memcpy(hdr.magic, "MTMOE001", 8);
+    hdr.version = 1;
+    hdr.numLayers = numLayers;
+    hdr.firstMoELayer = firstMoELayer;
+    hdr.numExperts = numExperts;
+    hdr.topK = topK;
+    hdr.hiddenSize = H;
+    hdr.moeInterSize = I;
+    hdr.bits = 2;
+    hdr.blockSize = 64;
+    hdr.routeScale = routeScale;
+    hdr.flags = 7;  // bit0=fp16_scales, bit1=fused_gate_up, bit2=group16_scales
+    hdr.layerOffsets[layerIdx] = sizeof(MoeHeader);
+
+    std::vector<std::uint8_t> layer_buf(layer_bytes, 0);
+    auto fill_q2g16 = [&](std::uint8_t* dst, std::size_t blocks) {
+      for (std::size_t b = 0; b < blocks; ++b) {
+        std::uint8_t* blk = dst + b * 20;
+        for (std::size_t j = 0; j < 16; ++j) {
+          std::uint8_t byte = 0;
+          for (std::size_t l = 0; l < 4; ++l) byte |= static_cast<std::uint8_t>(q2dist(rng) << (2 * l));
+          blk[j] = byte;
+        }
+        std::int8_t sub[4];
+        for (std::size_t g = 0; g < 4; ++g) sub[g] = static_cast<std::int8_t>(subdist(rng));
+        std::memcpy(blk + 16, sub, 4);
+      }
+    };
+    for (std::size_t e = 0; e < numExperts; ++e) {
+      std::uint8_t* eb = layer_buf.data() + e * expert_stride;
+      fill_q2g16(eb, 2 * I * nb_h);
+      auto* gus = reinterpret_cast<std::uint16_t*>(eb + gu_q_bytes);
+      for (std::size_t i = 0; i < 2 * I * nb_h; ++i) gus[i] = mtran::hy_mt3::gpu::fp32ToFp16(0.01f + std::abs(fdist(rng)) * 0.02f);
+      std::uint8_t* db = eb + gu_bytes;
+      fill_q2g16(db, H * nb_i);
+      auto* ds = reinterpret_cast<std::uint16_t*>(db + down_q_bytes);
+      for (std::size_t i = 0; i < H * nb_i; ++i) ds[i] = mtran::hy_mt3::gpu::fp32ToFp16(0.01f + std::abs(fdist(rng)) * 0.02f);
+    }
+
+    const char* env_tmp = std::getenv("MTRAN_TMP_DIR");
+    std::filesystem::path tmp_dir = (env_tmp && *env_tmp)
+        ? std::filesystem::path(env_tmp)
+        : (std::filesystem::exists("../../.git") ? std::filesystem::path("../../.tmp") : std::filesystem::path(".tmp"));
+    std::filesystem::create_directories(tmp_dir);
+    std::filesystem::path bin_path = tmp_dir / "test_moe_f7_q2_g16.mtran.bin";
+    {
+      std::ofstream ofs(bin_path, std::ios::binary | std::ios::trunc);
+      assert(ofs.is_open());
+      ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+      ofs.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(layer_buf.size()));
+      assert(ofs.good());
+    }
+
+    std::vector<float> hidden(B * S * H), router_w(numExperts * H), expert_bias(numExperts);
+    for (float& v : hidden) v = fdist(rng);
+    for (float& v : router_w) v = fdist(rng);
+    for (float& v : expert_bias) v = fdist(rng) * 0.2f;
+
+    auto archive = MmapMoeManager::instance().get(bin_path.string());
+    assert(archive != nullptr);
+    assert(archive->isFp16Scales());
+    assert(archive->isFusedGateUp());
+    assert(archive->isGroup16Scales());
+    assert(archive->header().bits == 2);
+
+    std::vector<float> got(B * S * H), ref(B * S * H, 0.0f);
+    ParallelInvoker par{nullptr, threadPoolRun};
+    mmapMoeForward(*archive, layerIdx, topK, routeScale, hidden.data(), B, S, router_w.data(), expert_bias.data(), got.data(), 0, par);
+
+    auto dequant_q2g16 = [&](const float* x, const std::uint8_t* qd, const std::uint16_t* sc,
+                             std::size_t rows, std::size_t cols, std::vector<float>& y) {
+      y.assign(rows, 0.0f);
+      const std::size_t nb = cols / 64;
+      for (std::size_t r = 0; r < rows; ++r) {
+        float sum = 0.0f;
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* blk = qd + (r * nb + b) * 20;
+          std::int8_t sub[4];
+          std::memcpy(sub, blk + 16, 4);
+          const float* xb = x + b * 64;
+          float bs = 0.0f;
+          for (std::size_t g = 0; g < 4; ++g) {
+            float gdot = 0.0f;
+            for (std::size_t t = 0; t < 4; ++t) {
+              const std::size_t j = g * 4 + t;
+              for (int l = 0; l < 4; ++l) {
+                gdot += static_cast<float>(static_cast<int>((blk[j] >> (2 * l)) & 0x03u) - 2) * xb[4 * j + l];
+              }
+            }
+            bs += gdot * static_cast<float>(sub[g]);
+          }
+          sum += bs * mtran::hy_mt3::gpu::fp16ToFp32(sc[r * nb + b]);
+        }
+        y[r] = sum;
+      }
+    };
+    for (std::size_t t = 0; t < B * S; ++t) {
+      const float* x = hidden.data() + t * H;
+      std::vector<float> probs(numExperts);
+      std::vector<std::size_t> idx(numExperts);
+      for (std::size_t e = 0; e < numExperts; ++e) {
+        float d = 0.0f;
+        for (std::size_t h = 0; h < H; ++h) d += router_w[e * H + h] * x[h];
+        probs[e] = 1.0f / (1.0f + std::exp(-d));
+        idx[e] = e;
+      }
+      std::partial_sort(idx.begin(), idx.begin() + topK, idx.end(), [&](std::size_t a, std::size_t b) {
+        const float sa = probs[a] + expert_bias[a];
+        const float sb = probs[b] + expert_bias[b];
+        if (sa != sb) return sa > sb;
+        return a < b;
+      });
+      float sum_p = 0.0f;
+      for (std::size_t k = 0; k < topK; ++k) sum_p += probs[idx[k]];
+      const float norm = routeScale / sum_p;
+      for (std::size_t k = 0; k < topK; ++k) {
+        const std::size_t e = idx[k];
+        const float w = probs[e] * norm;
+        const std::uint8_t* eb = layer_buf.data() + e * expert_stride;
+        std::vector<float> gu, act, d;
+        dequant_q2g16(x, eb, reinterpret_cast<const std::uint16_t*>(eb + gu_q_bytes), 2 * I, H, gu);
+        act.resize(I);
+        for (std::size_t i = 0; i < I; ++i) act[i] = (gu[i] / (1.0f + std::exp(-gu[i]))) * gu[I + i];
+        dequant_q2g16(act.data(), eb + gu_bytes, reinterpret_cast<const std::uint16_t*>(eb + gu_bytes + down_q_bytes), H, I, d);
+        for (std::size_t h = 0; h < H; ++h) ref[t * H + h] += w * d[h];
+      }
+    }
+    for (std::size_t i = 0; i < B * S * H; ++i) {
+      assert(std::abs(got[i] - ref[i]) <= 1e-3f * std::max(1.0f, std::abs(ref[i])));
+    }
+    archive.reset();
+    std::error_code ec;
+    std::filesystem::remove(bin_path, ec);
+  }
+  std::cout << "[PASS] testQ2G16Kernels\n";
+}
+
+void maybeRunQ2G16Bench() {
+  const char* env = std::getenv("MTRAN_BENCH");
+  if (!env || std::string(env) != "1") return;
+  constexpr std::size_t N = 2048, K = 2048, nb = K / 64;
+  std::mt19937 rng(9191);
+  std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+  std::uniform_int_distribution<int> bdist(0, 255);
+  std::vector<std::uint8_t> w_q2g(N * nb * 20);
+  for (auto& b : w_q2g) b = static_cast<std::uint8_t>(bdist(rng));
+  for (std::size_t n = 0; n < N; ++n) {
+    for (std::size_t b = 0; b < nb; ++b) {
+      std::uint8_t* blk = w_q2g.data() + (n * nb + b) * 20;
+      for (int g = 0; g < 4; ++g) blk[16 + g] = static_cast<std::uint8_t>(static_cast<std::int8_t>(10 + ((n + b + g) % 40)));
+    }
+  }
+  std::vector<std::uint16_t> w_s16(N * nb, mtran::hy_mt3::gpu::fp32ToFp16(0.02f));
+  std::vector<std::uint8_t> w_n8, w_n16;
+  std::vector<std::uint16_t> ws_n8, ws_n16;
+  packQ2G16ToN8K16(w_q2g.data(), w_s16.data(), true, N, K, w_n8, ws_n8);
+  packQ2G16ToN16K16(w_q2g.data(), w_s16.data(), true, N, K, w_n16, ws_n16);
+  auto bench = [](const char* label, int iters, auto&& fn) {
+    fn();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) fn();
+    auto t1 = std::chrono::steady_clock::now();
+    const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+    std::cout << std::left << std::setw(28) << label << std::fixed << std::setprecision(1) << us << " us\n";
+  };
+  for (std::size_t M : {std::size_t{1}, std::size_t{4}, std::size_t{16}, std::size_t{64}}) {
+    std::vector<float> x(M * K), out(M * N, 0.0f);
+    for (float& v : x) v = fdist(rng);
+    std::vector<std::int8_t> xm4(M * K);
+    std::vector<float> xs(M * nb);
+    std::vector<std::int32_t> xsum2(M * nb), xsum16(M * nb * 4, 0);
+    for (std::size_t m = 0; m < M; ++m) quantizeRowBlock64Mod4(x.data() + m * K, K, xm4.data() + m * K, xs.data() + m * nb, xsum2.data() + m * nb);
+    const int iters = (M <= 4) ? 50 : 20;
+    std::cout << "\n--- Q2_G16 2048x2048 M=" << M << " (" << llmBackend() << ") ---\n";
+    bench("Q2_G16_Block64", iters, [&] { matmulQ2G16Range(xm4.data(), xs.data(), xsum16.data(), M, K, w_q2g.data(), w_s16.data(), true, nullptr, 0, N, out.data(), N); });
+    bench("Q2_G16_N8K16", iters, [&] { matmulQ2G16N8K16Range(xm4.data(), xs.data(), xsum16.data(), M, K, w_n8.data(), ws_n8.data(), nullptr, 0, N, out.data(), N); });
+    if (hasFastN16Matmul()) {
+      bench("Q2_G16_N16K16", iters, [&] { matmulQ2G16N16K16Range(xm4.data(), xs.data(), xsum16.data(), M, K, w_n16.data(), ws_n16.data(), nullptr, 0, N, out.data(), N); });
+    }
+  }
+}
+
 void runArm64Benchmarks() {
 #if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64)
   constexpr std::size_t K = 2048;
@@ -2269,8 +2596,10 @@ int main(int argc, char** argv) {
   testQ3AndN16Kernels();
   testSkipRmsMod4AndInt8Kv();
   testHwHelpersAndQ3AndInt8Kv();
+  testQ2G16Kernels();
   std::cout << "ALL LLM OPS TESTS PASSED\n";
   maybeRunMicrobench();
+  maybeRunQ2G16Bench();
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--bench") == 0) runArm64Benchmarks();
   }
