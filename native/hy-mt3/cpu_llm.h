@@ -76,7 +76,7 @@ class DirectCpuLlmEngine {
   const std::string& activeProvider() const noexcept { return active_provider_; }
 
  private:
-  enum class QuantKind : std::uint8_t { Q4 = 4, Q3 = 3, Q2 = 2 };
+  enum class QuantKind : std::uint8_t { Q4 = 4, Q3 = 3, Q2 = 2, Q2G16 = 22 };
   enum class PackLayout : std::uint8_t { Raw = 0, N8 = 1, N16 = 2 };
 
   struct MatrixWeight {

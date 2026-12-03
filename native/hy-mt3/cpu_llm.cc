@@ -159,6 +159,69 @@ inline void applyWorkerQos() noexcept {
   }
 }
 
+[[maybe_unused]] void matmulQ2G16RangeScalarFallback(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2g16,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wr = w_q2g16 + r * nb * 20;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum16 = x_sums16 ? (x_sums16 + m * nb * 4) : nullptr;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = wr + b * 20;
+        const std::uint8_t* lo2 = blk;
+        const auto* sub = reinterpret_cast<const std::int8_t*>(blk + 16);
+        const std::int8_t* xb = xq + b * 64;
+        std::int32_t dot_b = 0;
+        for (std::size_t g = 0; g < 4; ++g) {
+          const std::size_t jb = g * 4;
+          std::int32_t dg = 0;
+          std::int32_t sg = 0;
+          for (std::size_t j = jb; j < jb + 4; ++j) {
+            const std::uint8_t p = lo2[j];
+            const std::int32_t x0 = static_cast<std::int32_t>(xb[j]);
+            const std::int32_t x1 = static_cast<std::int32_t>(xb[16 + j]);
+            const std::int32_t x2 = static_cast<std::int32_t>(xb[32 + j]);
+            const std::int32_t x3 = static_cast<std::int32_t>(xb[48 + j]);
+            dg += static_cast<std::int32_t>(p & 0x03u) * x0 +
+                  static_cast<std::int32_t>((p >> 2) & 0x03u) * x1 +
+                  static_cast<std::int32_t>((p >> 4) & 0x03u) * x2 +
+                  static_cast<std::int32_t>((p >> 6) & 0x03u) * x3;
+            sg += x0 + x1 + x2 + x3;
+          }
+          const std::int32_t two_sum = xsum16 ? xsum16[b * 4 + g] : (2 * sg);
+          dot_b += (dg - two_sum) * static_cast<std::int32_t>(sub[g]);
+        }
+        const float ws = fp16_scales ? gpu::fp16ToFp32(s16[r * nb + b]) : s32[r * nb + b];
+        acc += static_cast<float>(dot_b) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
 [[maybe_unused]] void ropeQkNormWriteKvI8Fallback(
     const float* qkv,
     const std::int64_t* pos_ids,
@@ -1346,21 +1409,24 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
 
   auto detectBits = [](const gpu::TensorSlice* ts, const std::string& name, std::size_t rows, std::size_t cols) -> QuantKind {
     if (ts) {
-      if (ts->bits == 2) return QuantKind::Q2;
-      if (ts->bits == 3) return QuantKind::Q3;
-      if (ts->bits == 4) return QuantKind::Q4;
       if (!ts->qformat.empty()) {
+        if (ts->qformat == "q2_g16" || ts->qformat == "Q2_G16") return QuantKind::Q2G16;
         if (ts->qformat.rfind("q2", 0) == 0 || ts->qformat.rfind("Q2", 0) == 0) return QuantKind::Q2;
         if (ts->qformat.rfind("q3", 0) == 0 || ts->qformat.rfind("Q3", 0) == 0) return QuantKind::Q3;
         if (ts->qformat.rfind("q4", 0) == 0 || ts->qformat.rfind("Q4", 0) == 0) return QuantKind::Q4;
       }
       if (rows > 0 && cols >= 64) {
         const std::size_t nb = cols / 64;
+        if (ts->length == rows * nb * 20) return QuantKind::Q2G16;
         if (ts->length == rows * nb * 16) return QuantKind::Q2;
         if (ts->length == rows * nb * 24) return QuantKind::Q3;
         if (ts->length == rows * nb * 32) return QuantKind::Q4;
       }
+      if (ts->bits == 2) return QuantKind::Q2;
+      if (ts->bits == 3) return QuantKind::Q3;
+      if (ts->bits == 4) return QuantKind::Q4;
     }
+    if (name.size() >= 7 && name.compare(name.size() - 7, 7, "_q2_g16") == 0) return QuantKind::Q2G16;
     if (name.size() >= 3 && name.compare(name.size() - 3, 3, "_q2") == 0) return QuantKind::Q2;
     if (name.size() >= 3 && name.compare(name.size() - 3, 3, "_q3") == 0) return QuantKind::Q3;
     return QuantKind::Q4;
@@ -1378,6 +1444,10 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
     }
     if (!w.raw_q) {
       qname = prefix + op + "_q2";
+      w.raw_q = getOptPtr(qname, &qts);
+    }
+    if (!w.raw_q) {
+      qname = prefix + op + "_q2_g16";
       w.raw_q = getOptPtr(qname, &qts);
     }
     if (!w.raw_q) {
@@ -1492,11 +1562,18 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
       return;
     }
 #endif
+#ifndef MTRAN_LLM_HAS_Q2_G16_OPS
+    if (w.kind == QuantKind::Q2G16) {
+      w.layout = PackLayout::Raw;
+      return;
+    }
+#endif
     const std::size_t panel_rows = use_packed_n16_ ? 16 : 8;
     w.layout = use_packed_n16_ ? PackLayout::N16 : PackLayout::N8;
     const std::size_t panels = (w.rows + panel_rows - 1) / panel_rows;
     const std::size_t nb = w.cols / 64;
-    const std::size_t bytes_per_blk = (w.kind == QuantKind::Q4) ? 32 : (w.kind == QuantKind::Q3 ? 24 : 16);
+    const std::size_t bytes_per_blk = (w.kind == QuantKind::Q4) ? 32
+        : (w.kind == QuantKind::Q3 ? 24 : (w.kind == QuantKind::Q2G16 ? 20 : 16));
     q_sz = panels * nb * panel_rows * bytes_per_blk;
     s_sz = panels * nb * panel_rows * sizeof(std::uint16_t);
     q_off = arena_bytes;
@@ -1534,6 +1611,11 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
         ops::packQ3Block64ToN16K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
       }
 #endif
+#ifdef MTRAN_LLM_HAS_Q2_G16_OPS
+      else if (w.kind == QuantKind::Q2G16) {
+        ops::packQ2G16ToN16K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      }
+#endif
 #endif
     } else if (w.layout == PackLayout::N8) {
       if (w.kind == QuantKind::Q4) {
@@ -1544,6 +1626,11 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
 #ifdef MTRAN_LLM_HAS_Q3_OPS
       else if (w.kind == QuantKind::Q3) {
         ops::packQ3Block64ToN8K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
+      }
+#endif
+#ifdef MTRAN_LLM_HAS_Q2_G16_OPS
+      else if (w.kind == QuantKind::Q2G16) {
+        ops::packQ2G16ToN8K16(w.raw_q, w.raw_s, w.raw_fp16_s, w.rows, w.cols, tmp_q, tmp_s);
       }
 #endif
     }
@@ -2103,6 +2190,30 @@ void DirectCpuLlmEngine::forwardTokens(
       ops::matmulQ2Block64Range(
           xq_m4, xs_m4, xsum_m4, M_rows, w.cols, w.raw_q, w.raw_s, w.raw_fp16_s, bias,
           rb, re, out, out_stride, accum_weight, accum);
+    } else if (w.kind == QuantKind::Q2G16) {
+#ifdef MTRAN_LLM_HAS_Q2_G16_OPS
+      if (w.layout == PackLayout::N16) {
+#ifdef MTRAN_LLM_HAS_N16_OPS
+        ops::matmulQ2G16N16K16Range(
+            xq_m4, xs_m4, nullptr, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
+#endif
+      }
+      if (w.layout == PackLayout::N8) {
+        ops::matmulQ2G16N8K16Range(
+            xq_m4, xs_m4, nullptr, M_rows, w.cols, w.packed_q, w.packed_s16, bias,
+            rb, re, out, out_stride, accum_weight, accum);
+        return;
+      }
+      ops::matmulQ2G16Range(
+          xq_m4, xs_m4, nullptr, M_rows, w.cols, w.raw_q, w.raw_s, w.raw_fp16_s, bias,
+          rb, re, out, out_stride, accum_weight, accum);
+#else
+      matmulQ2G16RangeScalarFallback(
+          xq_m4, xs_m4, nullptr, M_rows, w.cols, w.raw_q, w.raw_s, w.raw_fp16_s, bias,
+          rb, re, out, out_stride, accum_weight, accum);
+#endif
     } else {
 #ifdef MTRAN_LLM_HAS_Q3_OPS
       if (w.layout == PackLayout::N16) {
@@ -2650,6 +2761,7 @@ void DirectCpuLlmEngine::forwardTokens(
         const float route_scale = cfg_.routerScalingFactor > 0.0f ? cfg_.routerScalingFactor : hdr.routeScale;
         const bool is_q4 = (hdr.bits == 4);
         const bool is_q3 = (hdr.bits == 3);
+        const bool is_q2_g16 = (hdr.bits == 2 && (hdr.flags & 4u) != 0);
         const bool fp16_sc = moe_archive_->isFp16Scales();
         const bool fused_gu = moe_archive_->isFusedGateUp();
         const std::uint8_t* layer_base = moe_archive_->base() + hdr.layerOffsets[l];
@@ -2794,6 +2906,12 @@ void DirectCpuLlmEngine::forwardTokens(
             ops::matmulQ3Block64Range(xq, xs, xsum, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s);
 #else
             matmulQ3Block64RangeScalarFallback(xq, xs, xsum, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s, 1.0f, false);
+#endif
+          } else if (is_q2_g16) {
+#ifdef MTRAN_LLM_HAS_Q2_G16_OPS
+            ops::matmulQ2G16Range(xq, xs, nullptr, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s);
+#else
+            matmulQ2G16RangeScalarFallback(xq, xs, nullptr, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s, 1.0f, false);
 #endif
           } else {
             ops::matmulQ2Block64Range(xq, xs, xsum, Me, K_dim, wq, ws, fp16_sc, nullptr, rb, re, out, out_s);
@@ -3458,9 +3576,16 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
 
       const std::size_t rem = item.maxNewTokens - res.tokens[s].size();
       const std::size_t k_budget = std::min(eff_k_max, rem);
-      const std::size_t bergamot_budget = (eff_k_max > 0)
-          ? std::min<std::size_t>(std::max<std::size_t>(eff_k_max, 32), rem)
-          : 0;
+      std::size_t bergamot_budget = 0;
+      if (eff_k_max > 0) {
+        if (moe_archive_) {
+          bergamot_budget = k_budget;
+        } else if (active_slots.size() <= 2) {
+          bergamot_budget = std::min<std::size_t>(std::max<std::size_t>(eff_k_max, 24), rem);
+        } else {
+          bergamot_budget = std::min<std::size_t>(std::min<std::size_t>(eff_k_max, 8), rem);
+        }
+      }
       slot_drafts[s].clear();
       slot_from_bergamot[s] = false;
       if (bergamot_budget > 0 && !matchers[s].empty()) {
