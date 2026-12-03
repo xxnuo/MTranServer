@@ -2679,6 +2679,22 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       expect(res.tensors.l3_gu_scales.dtype).toBe('float16');
       expect(res.tensors.emb_scales.dtype).toBe('float32');
       expect(res.tensors.lm_head_scales.dtype).toBe('float32');
+
+      // Dense compact: Q4+Q2 (zero slow Q3; attn & down stay Q4, inner middle gu uses Q2)
+      const resCompact = await convertGgufToOnnx(gguf, {
+        onnxPath: path.join(outDir, 'compact.onnx'),
+        externalDataPath: path.join(outDir, 'compact.onnx.data'),
+        quantMode: 'compact',
+        fp16Scales: true,
+        customOps: true,
+      });
+      const layerBits = Object.entries(resCompact.tensors)
+        .filter(([k]) => /^l\d+_(qkv|o|gu|d)_q4$/.test(k))
+        .map(([, v]) => v.bits);
+      expect(layerBits.includes(2)).toBe(true);
+      expect(layerBits.includes(3)).toBe(false);
+      expect(resCompact.tensors.l2_qkv_q4.bits).toBe(4);
+      expect(resCompact.tensors.l2_d_q4.bits).toBe(4);
     } finally {
       await gguf.close();
     }
@@ -2827,9 +2843,12 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
 
     // Selective Bergamot fast-path structural guard & 30b-q2 variant resolution
     expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '今天的天气真好。' }, 'The weather is great today.')).toBe(true);
+    expect(shouldUseBergamotFastPath({ fromLang: 'fr', toLang: 'en', content: 'Le temps est beau.' }, 'The weather is nice.')).toBe(true);
+    expect(shouldUseBergamotFastPath({ fromLang: 'de', toLang: 'en', content: 'Das Wetter ist heute gut.' }, 'The weather is good today.')).toBe(false);
+    expect(shouldUseBergamotFastPath({ fromLang: 'en', toLang: 'zh-Hans', content: 'The weather is great.' }, '天气很好。')).toBe(false);
+    expect(shouldUseBergamotFastPath({ fromLang: 'fr', toLang: 'de', content: 'Le temps est beau.' }, 'Das Wetter ist schoen.')).toBe(false);
     expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '2026年发布了新版本。' }, 'A new version was released in 2026.')).toBe(false);
     expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '今天的天气真好。', glossary: { 天气: 'climate' } }, 'The weather is great today.')).toBe(false);
-    expect(shouldUseBergamotFastPath({ fromLang: 'en', toLang: 'zh-Hans', content: 'The weather is great.' }, '天气很好。')).toBe(false);
     expect(resolveHyMt3Variant('30b-q2')).toMatchObject({ variant: '30b-q2', packageDirName: 'hy-mt3-30b-a3b-q2', defaultExpertBits: 2 });
     expect(resolveExportSource('30b-a3b-q2')).toMatchObject({ variant: '30b-q2', filename: 'Hy-MT3-30B-A3B-IQ2.gguf', defaultExpertBits: 2 });
   });

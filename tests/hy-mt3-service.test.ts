@@ -427,6 +427,8 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
     const root = await mkdtemp(path.resolve('.tmp/hy-mt3-service-'));
     await mkdir(path.join(root, 'en_zh-Hans'), { recursive: true });
     await writeFile(path.join(root, 'en_zh-Hans', 'manifest.json'), JSON.stringify({ identity: 'bergamot-en-zh' }));
+    await mkdir(path.join(root, 'fr_en'), { recursive: true });
+    await writeFile(path.join(root, 'fr_en', 'manifest.json'), JSON.stringify({ identity: 'bergamot-fr-en' }));
     await mkdir(path.join(root, 'en_de'), { recursive: true });
     await writeFile(path.join(root, 'en_de', 'manifest.json'), JSON.stringify({ identity: 'bergamot-en-de' }));
 
@@ -791,6 +793,10 @@ test('service routing, non-pivot ja->fr, cache isolation, Bergamot local draftPr
         'bergamot-draft:en->zh-Hans:Draft item',
       ]);
       assert.deepEqual(await service.getHyMt3DraftBatch('en', 'de', ['Fail A', 'Fail B']), [undefined, undefined]);
+      assert.deepEqual(await service.getHyMt3DraftBatch('fr', 'zh-Hans', ['', 'Bonjour']), [
+        undefined,
+        'bergamot-draft:en->zh-Hans:bergamot-draft:fr->en:Bonjour',
+      ]);
 
       // translateLongText splits and dispatches via translateSegmentBatch in ONE hyEngine.translateBatchAsync call
       setConfig({ maxSentenceLength: 20 });

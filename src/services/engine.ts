@@ -106,6 +106,16 @@ function hasLocalBergamotManifest(modelDir: string, fromLang: string, toLang: st
   return hasLocalManifestSync(path.join(modelDir, `${fromLang}_${toLang}`, 'manifest.json'));
 }
 
+function resolvePivotDraftPair(modelDir: string, fromLang: string, toLang: string): boolean {
+  return (
+    fromLang !== 'auto' &&
+    fromLang !== 'en' &&
+    toLang !== 'en' &&
+    hasLocalBergamotManifest(modelDir, fromLang, 'en') &&
+    hasLocalBergamotManifest(modelDir, 'en', toLang)
+  );
+}
+
 async function hyMt3DraftProvider(
   fromLang: string,
   toLang: string,
@@ -113,13 +123,26 @@ async function hyMt3DraftProvider(
 ): Promise<string | undefined> {
   if (!text || fromLang === toLang) return undefined;
   const config = getConfig();
-  if (!hasLocalBergamotManifest(config.modelDir, fromLang, toLang)) return undefined;
+  if (hasLocalBergamotManifest(config.modelDir, fromLang, toLang)) {
+    try {
+      const engine = await getOrCreateSingleEngine(fromLang, toLang, text, true);
+      const draft = await engine.translateAsync(text, { html: false });
+      return draft || undefined;
+    } catch (error) {
+      logger.debug(`Hy-MT3 Bergamot draft skipped for ${fromLang} -> ${toLang}: ${error}`);
+      return undefined;
+    }
+  }
+  if (!resolvePivotDraftPair(config.modelDir, fromLang, toLang)) return undefined;
   try {
-    const engine = await getOrCreateSingleEngine(fromLang, toLang, text, true);
-    const draft = await engine.translateAsync(text, { html: false });
+    const leg1 = await getOrCreateSingleEngine(fromLang, 'en', text, true);
+    const mid = await leg1.translateAsync(text, { html: false });
+    if (!mid) return undefined;
+    const leg2 = await getOrCreateSingleEngine('en', toLang, mid, true);
+    const draft = await leg2.translateAsync(mid, { html: false });
     return draft || undefined;
   } catch (error) {
-    logger.debug(`Hy-MT3 Bergamot draft skipped for ${fromLang} -> ${toLang}: ${error}`);
+    logger.debug(`Hy-MT3 Bergamot pivot draft skipped for ${fromLang} -> en -> ${toLang}: ${error}`);
     return undefined;
   }
 }
@@ -136,14 +159,27 @@ export async function getHyMt3DraftBatch(
   if (!sampleText) return fallback();
 
   const config = getConfig();
-  if (!hasLocalBergamotManifest(config.modelDir, fromLang, toLang)) return fallback();
-
+  if (hasLocalBergamotManifest(config.modelDir, fromLang, toLang)) {
+    try {
+      const localEngine = await getOrCreateSingleEngine(fromLang, toLang, sampleText, true);
+      const drafts = await runEngineBatch(localEngine, texts, false);
+      return texts.map((text, idx) => (text && drafts[idx] ? drafts[idx] : undefined));
+    } catch (error) {
+      logger.debug(`Hy-MT3 Bergamot batch draft skipped for ${fromLang} -> ${toLang}: ${error}`);
+      return fallback();
+    }
+  }
+  if (!resolvePivotDraftPair(config.modelDir, fromLang, toLang)) return fallback();
   try {
-    const localEngine = await getOrCreateSingleEngine(fromLang, toLang, sampleText, true);
-    const drafts = await runEngineBatch(localEngine, texts, false);
-    return texts.map((text, idx) => (text && drafts[idx] ? drafts[idx] : undefined));
+    const leg1 = await getOrCreateSingleEngine(fromLang, 'en', sampleText, true);
+    const mids = await runEngineBatch(leg1, texts, false);
+    const sampleMid = mids.find(m => Boolean(m && m.trim()));
+    if (!sampleMid) return fallback();
+    const leg2 = await getOrCreateSingleEngine('en', toLang, sampleMid, true);
+    const finals = await runEngineBatch(leg2, mids, false);
+    return texts.map((text, idx) => (text && mids[idx] && finals[idx] ? finals[idx] : undefined));
   } catch (error) {
-    logger.debug(`Hy-MT3 Bergamot batch draft skipped for ${fromLang} -> ${toLang}: ${error}`);
+    logger.debug(`Hy-MT3 Bergamot pivot batch draft skipped for ${fromLang} -> en -> ${toLang}: ${error}`);
     return fallback();
   }
 }
@@ -185,7 +221,7 @@ function resolveCascadeDraftSpec(config: Config, targetSpec: string | false | un
   const rawToggle = (process.env.MTRAN_HY_MT3_CASCADE ?? '').trim().toLowerCase();
   if (rawToggle === '0' || rawToggle === 'false' || rawToggle === 'off') return undefined;
   const envSpec = process.env.MTRAN_HY_MT3_CASCADE_SPEC?.trim();
-  if (envSpec) return envSpec;
+  if (envSpec) return isThirtyBSpec(envSpec) ? undefined : envSpec;
   const parentDir = typeof targetSpec === 'string' && path.isAbsolute(targetSpec) ? path.dirname(targetSpec) : undefined;
   const candidates = ['hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
   for (const base of [config.modelDir, ...(parentDir ? [parentDir] : [])]) {

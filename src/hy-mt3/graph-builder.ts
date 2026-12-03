@@ -463,9 +463,11 @@ export function quantizeRowBlock64Q2Mse(
       return { s16Bits, scale, err };
     };
 
-    const pos = solveLloyd(rms * 0.75);
-    const neg = solveLloyd(-rms * 0.75);
-    const best = neg.err + 1e-12 < pos.err ? neg : pos;
+    let best = solveLloyd(rms * 0.7);
+    for (const mult of [-0.7, 0.45, -0.45, 0.95, -0.95, 1.25, -1.25]) {
+      const cand = solveLloyd(rms * mult);
+      if (cand.err + 1e-12 < best.err) best = cand;
+    }
     sOut[sOutOffset + b] = best.s16Bits;
     if (best.scale === 0) {
       qOut.fill(0xaa, qBase, qBase + 16);
@@ -834,6 +836,7 @@ export interface ConvertGgufToOnnxOptions {
   quantMode?: HyMt3QuantMode;
   fp16Scales?: boolean;
   noEqualization?: boolean;
+  layerQuantPlan?: LayerQuantBits[];
 }
 
 export interface ConvertGgufResult {
@@ -877,7 +880,7 @@ function encodeModelProto(
   return modelType.encode(modelType.create(model)).finish();
 }
 
-interface LayerQuantBits {
+export interface LayerQuantBits {
   qkv: 2 | 3 | 4;
   o: 2 | 3 | 4;
   gu: 2 | 3 | 4;
@@ -901,7 +904,7 @@ function bytesPerBlockForBits(bits: 2 | 3 | 4): number {
   return bits === 4 ? 32 : bits === 3 ? 24 : 16;
 }
 
-async function measureSampledQ2Sensitivity(gguf: GgufReader, tensorName: string): Promise<number> {
+export async function measureSampledQ2Sensitivity(gguf: GgufReader, tensorName: string): Promise<number> {
   const info = gguf.tensors.get(tensorName);
   if (!info) return 1.0;
   const cols = info.dims[0];
@@ -1000,12 +1003,23 @@ async function buildLayerQuantPlan(
     return plan;
   }
 
-  // Compact: top 50% middle attention stays Q4 (rest Q3); FFN uses Q3 (and bottom 20% gate_up at Q2 on MoE; dense keeps FFN >= Q3).
-  const useQ2GateUp = config.arch === 'hunyuan-moe';
+  if (config.arch === 'hunyuan-dense') {
+    // Dense compact: Q4+Q2 (avoids Q3 bitplane unpack bottleneck on AVX-VNNI while protecting attn & down at Q4).
+    const innerMiddle = byFfn.filter(x => x.l > 1 && x.l < L - 2);
+    const guQ2Count = Math.max(1, Math.min(innerMiddle.length, Math.floor(middle.length * 0.2)));
+    const guQ2Set = new Set(innerMiddle.slice(-guQ2Count).map(x => x.l));
+    const plan: LayerQuantBits[] = new Array(L);
+    for (let l = 0; l < L; l++) {
+      plan[l] = { qkv: 4, o: 4, gu: guQ2Set.has(l) ? 2 : 4, d: 4 };
+    }
+    return plan;
+  }
+
+  // MoE compact: top 50% middle attention stays Q4 (rest Q3); FFN uses Q3 except bottom 20% gate_up at Q2.
   const attnQ4Count = Math.max(2, Math.round(middle.length * 0.5));
-  const guQ2Count = useQ2GateUp ? Math.max(1, Math.floor(middle.length * 0.2)) : 0;
+  const guQ2Count = Math.max(1, Math.floor(middle.length * 0.2));
   const attnQ4Set = new Set(byAttn.slice(0, attnQ4Count).map(x => x.l));
-  const guQ2Set = guQ2Count > 0 ? new Set(byFfn.slice(-guQ2Count).map(x => x.l)) : new Set<number>();
+  const guQ2Set = new Set(byFfn.slice(-guQ2Count).map(x => x.l));
 
   const plan: LayerQuantBits[] = new Array(L);
   for (let l = 0; l < L; l++) {
@@ -1324,7 +1338,10 @@ export async function convertGgufToOnnx(
     }
 
     // 4. Layer 0 input norm + mixed-quant plan
-    const quantPlan = await buildLayerQuantPlan(gguf, config, quantMode);
+    const quantPlan =
+      options.layerQuantPlan && options.layerQuantPlan.length === config.numHiddenLayers
+        ? options.layerQuantPlan
+        : await buildLayerQuantPlan(gguf, config, quantMode);
     const resolveLayerFfnTensors = (layerIdx: number) => {
       const lp = `blk.${layerIdx}`;
       const isMoeLayer =

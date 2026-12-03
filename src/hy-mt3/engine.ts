@@ -705,16 +705,30 @@ export function shouldUseBergamotFastPath(
   }
   const normFrom = resolveHyMt3Language(item.fromLang)?.code ?? item.fromLang;
   const normTo = resolveHyMt3Language(item.toLang)?.code ?? item.toLang;
-  if (normFrom !== 'zh-Hans' || normTo !== 'en') return false;
+  if (!normFrom || !normTo || normFrom === 'auto' || normFrom === normTo) return false;
 
   const src = item.content.trim();
   const out = draftText.trim();
-  if (!src || !out || src.length > 90) return false;
-  if (/[0-9A-Za-z`{}[\]()<>\\/|+=@#^*~"“”'‘’「」『』【】《》]/.test(src)) return false;
+  if (!src || !out) return false;
+  // Exclude numbers, URLs/paths/emails, code tokens, quotes, brackets across all pairs
+  if (/[0-9`{}[\]()<>\\/|+=@#^*~"“”'‘’「」『』【】《》]/.test(src)) return false;
   if ((src.match(/[，。；！？,.;!?、：:]/g) ?? []).length > 2) return false;
-  if (/[\u4e00-\u9fff]/.test(out)) return false;
-  if (out.length < 2 || out.length > Math.max(24, src.length * 4.5)) return false;
-  return true;
+
+  const isSourceCjk = normFrom === 'zh-Hans' || normFrom === 'zh-Hant' || normFrom === 'ja' || normFrom === 'ko';
+  if (normTo === 'en') {
+    if (isSourceCjk) {
+      if (src.length > 90 || /[A-Za-z]/.test(src)) return false;
+      if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(out)) return false;
+      return out.length >= 2 && out.length <= Math.max(24, src.length * 4.5);
+    }
+    if (normFrom === 'fr') {
+      const words = src.split(/\s+/);
+      if (src.length > 100 || words.length > 16) return false;
+      return out.length >= 2 && out.length <= Math.max(24, src.length * 2.5);
+    }
+  }
+
+  return false;
 }
 
 const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
