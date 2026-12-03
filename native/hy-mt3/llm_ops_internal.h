@@ -184,6 +184,12 @@ void skipRmsNormQuantizeBlock64EvenOddAvx2(
     float* x_scales,
     std::int32_t* x_sums8) noexcept;
 
+void computeRowSums16Mod4Avx2(
+    const std::int8_t* x_q_m4,
+    std::size_t M,
+    std::size_t K,
+    std::int32_t* out_sums16) noexcept;
+
 void f32ToF16VecAvx2(const float* src, std::uint16_t* dst, std::size_t n) noexcept;
 
 void gqaAttentionGroupF16Avx2(
@@ -1209,6 +1215,12 @@ void swigluQuantizeBlock64Mod4Arm64(
     std::int8_t* x_q_m4,
     float* x_scales,
     std::int32_t* x_sums2) noexcept;
+
+void computeRowSums16Mod4Arm64(
+    const std::int8_t* x_q_m4,
+    std::size_t M,
+    std::size_t K,
+    std::int32_t* out_sums16) noexcept;
 
 void quantizeRowBlock64EvenOddArm64(
     const float* x,

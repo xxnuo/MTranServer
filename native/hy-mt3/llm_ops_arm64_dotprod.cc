@@ -974,9 +974,9 @@ inline const std::int32_t* ensureXSums16Dp(
     std::size_t M,
     std::size_t K,
     std::int32_t* stack_buf,
-    std::size_t stack_cap,
-    std::vector<std::int32_t>& heap_buf) noexcept {
+    std::size_t stack_cap) noexcept {
   if (x_sums16) return x_sums16;
+  thread_local std::vector<std::int32_t> heap_buf;
   const std::size_t nb = K / 64;
   const std::size_t need = M * nb * 4;
   std::int32_t* dst = (need <= stack_cap) ? stack_buf : (heap_buf.resize(need), heap_buf.data());
@@ -1069,8 +1069,7 @@ void matmulQ2G16RangeArm64Dotprod(
     float accum_weight,
     bool accum) noexcept {
   std::int32_t stack_sums[1024];
-  std::vector<std::int32_t> heap_sums;
-  const std::int32_t* sums16 = ensureXSums16Dp(x_q_m4, x_sums16, M, K, stack_sums, 1024, heap_sums);
+  const std::int32_t* sums16 = ensureXSums16Dp(x_q_m4, x_sums16, M, K, stack_sums, 1024);
   if (fp16_scales) {
     matmulQ2G16RangeDpImpl<true>(x_q_m4, x_scales, sums16, M, K, w_q2_g16, w_scales, bias, row_begin, row_end, out, out_stride, accum_weight, accum);
   } else {
@@ -1531,8 +1530,7 @@ void matmulQ2G16N8K16RangeArm64Dotprod(
     bool accum) noexcept {
   const std::size_t nb = K / 64;
   std::int32_t stack_sums[1024];
-  std::vector<std::int32_t> heap_sums;
-  const std::int32_t* sums16 = ensureXSums16Dp(x_q_m4, x_sums16, M, K, stack_sums, 1024, heap_sums);
+  const std::int32_t* sums16 = ensureXSums16Dp(x_q_m4, x_sums16, M, K, stack_sums, 1024);
   const uint8x16_t mask2 = vdupq_n_u8(0x03);
 
   auto store8 = [&](std::size_t m, std::size_t r, float32x4_t v0, float32x4_t v1) noexcept {

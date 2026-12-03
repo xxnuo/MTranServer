@@ -2232,6 +2232,9 @@ void testQ2G16Kernels() {
           }
         }
       }
+      std::vector<std::int32_t> xsum16_api(M * nb * 4, -1);
+      computeRowSums16Mod4(xq.data(), M, K, xsum16_api.data());
+      assert(xsum16_api == xsum16);
 
       std::vector<float> ref(M * N, 0.0f), out_raw16(M * N, 0.0f), out_raw32(M * N, 0.0f);
       std::vector<float> out_null(M * N, 0.0f), out_n8(M * N, 0.0f), out_n16(M * N, 0.0f);

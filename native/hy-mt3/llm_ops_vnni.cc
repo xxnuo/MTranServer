@@ -1189,33 +1189,32 @@ inline void store8Vnni(
 }
 
 constexpr std::size_t kVnniBlisKcBlk = 4;  // Kc = 256 (4 x 64) -> 4 KB L1 weight panel
-constexpr std::size_t kVnniBlisMBlk = 24;  // Fits 12 KB L1D even under SMT / E-cores
 
 struct VnniBlisScratch {
   alignas(64) std::uint8_t w_panel[kVnniBlisKcBlk][16][2][32];
   alignas(32) float w_sc[kVnniBlisKcBlk][2][8];
   alignas(32) std::int32_t w_sum128[kVnniBlisKcBlk][2][8];
-  alignas(32) std::int8_t x_u8[kVnniBlisMBlk * kVnniBlisKcBlk * 64];
-  alignas(32) float acc_buf[kVnniBlisMBlk * 16];
+  std::vector<std::int8_t> x_u8_full;
+  std::vector<float> acc_buf_full;
 };
 
-inline void prepareXu8BlisVnni(
+inline VnniBlisScratch& vnniBlisScratch() noexcept {
+  thread_local VnniBlisScratch s;
+  return s;
+}
+
+inline void prepareXu8FullBlisVnni(
     const std::int8_t* x_q_m4,
-    std::size_t m0,
-    std::size_t m_cnt,
+    std::size_t M,
     std::size_t K,
-    std::size_t b0,
-    std::size_t kcnt,
-    std::int8_t* x_u8) noexcept {
-  const std::size_t row_bytes = kcnt * 64;
+    std::vector<std::int8_t>& x_u8_full) noexcept {
+  const std::size_t total = M * K;
+  if (x_u8_full.size() < total) x_u8_full.resize(total);
   const __m256i xbias = _mm256_set1_epi8(static_cast<char>(0x80));
-  for (std::size_t m = 0; m < m_cnt; ++m) {
-    const std::int8_t* src = x_q_m4 + (m0 + m) * K + b0 * 64;
-    std::int8_t* dst = x_u8 + m * row_bytes;
-    for (std::size_t c = 0; c < row_bytes; c += 32) {
-      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + c));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), _mm256_xor_si256(v, xbias));
-    }
+  std::int8_t* dst = x_u8_full.data();
+  for (std::size_t c = 0; c < total; c += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q_m4 + c));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), _mm256_xor_si256(v, xbias));
   }
 }
 
@@ -1405,8 +1404,8 @@ inline void runBlisN16MicroVnni(
       af0[k] = _mm256_setzero_ps();
       af1[k] = _mm256_setzero_ps();
     } else {
-      af0[k] = _mm256_load_ps(acc_row + k * acc_stride + 0);
-      af1[k] = _mm256_load_ps(acc_row + k * acc_stride + 8);
+      af0[k] = _mm256_loadu_ps(acc_row + k * acc_stride + 0);
+      af1[k] = _mm256_loadu_ps(acc_row + k * acc_stride + 8);
     }
   }
   for (std::size_t bi = 0; bi < kcnt; ++bi) {
@@ -1450,8 +1449,8 @@ inline void runBlisN16MicroVnni(
     }
   }
   for (std::size_t k = 0; k < Tm; ++k) {
-    _mm256_store_ps(acc_row + k * acc_stride + 0, af0[k]);
-    _mm256_store_ps(acc_row + k * acc_stride + 8, af1[k]);
+    _mm256_storeu_ps(acc_row + k * acc_stride + 0, af0[k]);
+    _mm256_storeu_ps(acc_row + k * acc_stride + 8, af1[k]);
   }
 }
 
@@ -1475,57 +1474,47 @@ inline void runBlisN16LoopVnni(
     float accum_weight,
     bool accum,
     UnpackFn&& unpack_fn) noexcept {
-  thread_local VnniBlisScratch s;
-  if constexpr (!SignedWeight) {
-    static_cast<void>(0);
-  }
-  for (std::size_t m_outer = 0; m_outer < M; m_outer += kVnniBlisMBlk) {
-    const std::size_t m_cnt = std::min<std::size_t>(kVnniBlisMBlk, M - m_outer);
-    for (std::size_t b0 = 0; b0 < nb; b0 += kVnniBlisKcBlk) {
-      const std::size_t kcnt = std::min<std::size_t>(kVnniBlisKcBlk, nb - b0);
-      unpack_fn(wp0, wp1, ws0, ws1, b0, kcnt, s);
-      if constexpr (SignedWeight) {
-        prepareXu8BlisVnni(x_q, m_outer, m_cnt, K, b0, kcnt, s.x_u8);
-      }
-      for (std::size_t mk = 0; mk < m_cnt; mk += 3) {
-        const std::size_t tm = std::min<std::size_t>(3, m_cnt - mk);
-        dispatchM6Vnni(tm, [&]<std::size_t Tm>() {
-          const std::int8_t* xp[Tm];
-          const float* xsp[Tm];
-          const std::int32_t* xsup[Tm];
-          alignas(16) std::int32_t tmp_xsum[Tm][kVnniBlisKcBlk];
-          for (std::size_t k = 0; k < Tm; ++k) {
-            if constexpr (SignedWeight) {
-              xp[k] = s.x_u8 + (mk + k) * kcnt * 64;
-              xsup[k] = nullptr;
-            } else {
-              xp[k] = x_q + (m_outer + mk + k) * K + b0 * 64;
-              if constexpr (XSumMult == 1) {
-                xsup[k] = x_sums + (m_outer + mk + k) * nb + b0;
-              } else {
-                const std::int32_t* src_s = x_sums + (m_outer + mk + k) * nb + b0;
-                for (std::size_t bi = 0; bi < kcnt; ++bi) tmp_xsum[k][bi] = src_s[bi] * XSumMult;
-                xsup[k] = tmp_xsum[k];
-              }
-            }
-            xsp[k] = x_scales + (m_outer + mk + k) * nb + b0;
-          }
-          if (b0 == 0) {
-            runBlisN16MicroVnni<Tm, SignedWeight, true>(
-                s, kcnt, xp, xsp, xsup, 0, s.acc_buf + mk * 16, 16);
+  VnniBlisScratch& s = vnniBlisScratch();
+  if (s.acc_buf_full.size() < M * 16) s.acc_buf_full.resize(M * 16);
+  float* acc_ptr = s.acc_buf_full.data();
+  const std::int8_t* x_src = SignedWeight ? s.x_u8_full.data() : x_q;
+
+  for (std::size_t b0 = 0; b0 < nb; b0 += kVnniBlisKcBlk) {
+    const std::size_t kcnt = std::min<std::size_t>(kVnniBlisKcBlk, nb - b0);
+    unpack_fn(wp0, wp1, ws0, ws1, b0, kcnt, s);
+    for (std::size_t m0 = 0; m0 < M; m0 += 3) {
+      const std::size_t tm = std::min<std::size_t>(3, M - m0);
+      dispatchM6Vnni(tm, [&]<std::size_t Tm>() {
+        const std::int8_t* xp[Tm];
+        const float* xsp[Tm];
+        const std::int32_t* xsup[Tm];
+        alignas(16) std::int32_t tmp_xsum[Tm][kVnniBlisKcBlk];
+        for (std::size_t k = 0; k < Tm; ++k) {
+          xp[k] = x_src + (m0 + k) * K + b0 * 64;
+          xsp[k] = x_scales + (m0 + k) * nb + b0;
+          if constexpr (SignedWeight) {
+            xsup[k] = nullptr;
+          } else if constexpr (XSumMult == 1) {
+            xsup[k] = x_sums + (m0 + k) * nb + b0;
           } else {
-            runBlisN16MicroVnni<Tm, SignedWeight, false>(
-                s, kcnt, xp, xsp, xsup, 0, s.acc_buf + mk * 16, 16);
+            const std::int32_t* src_s = x_sums + (m0 + k) * nb + b0;
+            for (std::size_t bi = 0; bi < kcnt; ++bi) tmp_xsum[k][bi] = src_s[bi] * XSumMult;
+            xsup[k] = tmp_xsum[k];
           }
-        });
-      }
+        }
+        if (b0 == 0) {
+          runBlisN16MicroVnni<Tm, SignedWeight, true>(s, kcnt, xp, xsp, xsup, 0, acc_ptr + m0 * 16, 16);
+        } else {
+          runBlisN16MicroVnni<Tm, SignedWeight, false>(s, kcnt, xp, xsp, xsup, 0, acc_ptr + m0 * 16, 16);
+        }
+      });
     }
-    for (std::size_t mk = 0; mk < m_cnt; ++mk) {
-      store8Vnni(m_outer + mk, r + 0, row_end, bias, out, out_stride, accum_weight, accum,
-                 _mm256_load_ps(s.acc_buf + mk * 16 + 0));
-      store8Vnni(m_outer + mk, r + 8, row_end, bias, out, out_stride, accum_weight, accum,
-                 _mm256_load_ps(s.acc_buf + mk * 16 + 8));
-    }
+  }
+  for (std::size_t m = 0; m < M; ++m) {
+    store8Vnni(m, r + 0, row_end, bias, out, out_stride, accum_weight, accum,
+               _mm256_loadu_ps(acc_ptr + m * 16 + 0));
+    store8Vnni(m, r + 8, row_end, bias, out, out_stride, accum_weight, accum,
+               _mm256_loadu_ps(acc_ptr + m * 16 + 8));
   }
 }
 
@@ -2272,43 +2261,40 @@ void lmHeadN8K8ScoreTileVnni(
 
   std::size_t r = begin;
   if (K_tile >= 8 && nb > 0) {
-    thread_local VnniBlisScratch s;
+    VnniBlisScratch& s = vnniBlisScratch();
+    if (s.acc_buf_full.size() < K_tile * 16) s.acc_buf_full.resize(K_tile * 16);
+    float* acc_ptr = s.acc_buf_full.data();
     for (; r + 16 <= end; r += 16) {
       const std::size_t rn = r / 8;
       const std::uint8_t* wp0 = w_n8k8 + rn * nb * 256;
       const std::uint8_t* wp1 = wp0 + nb * 256;
       const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
       const std::uint16_t* ws1 = ws0 + nb * 8;
-      for (std::size_t k_outer = 0; k_outer < K_tile; k_outer += kVnniBlisMBlk) {
-        const std::size_t k_cnt = std::min<std::size_t>(kVnniBlisMBlk, K_tile - k_outer);
-        for (std::size_t b0 = 0; b0 < nb; b0 += kVnniBlisKcBlk) {
-          const std::size_t kcnt = std::min<std::size_t>(kVnniBlisKcBlk, nb - b0);
-          unpackQ4N8K8BlisVnni(wp0, wp1, ws0, ws1, b0, kcnt, s);
-          for (std::size_t mk = 0; mk < k_cnt; mk += 3) {
-            const std::size_t tm = std::min<std::size_t>(3, k_cnt - mk);
-            dispatchM6Vnni(tm, [&]<std::size_t Tm>() {
-              const std::int8_t* xp[Tm];
-              const float* xsp[Tm];
-              const std::int32_t* xsup[Tm];
-              for (std::size_t j = 0; j < Tm; ++j) {
-                xp[j] = x_q_eo[k_outer + mk + j] + b0 * 64;
-                xsp[j] = x_scales[k_outer + mk + j] + b0;
-                xsup[j] = x_sums8[k_outer + mk + j] + b0;
-              }
-              if (b0 == 0) {
-                runBlisN16MicroVnni<Tm, false, true>(
-                    s, kcnt, xp, xsp, xsup, 0, s.acc_buf + mk * 16, 16);
-              } else {
-                runBlisN16MicroVnni<Tm, false, false>(
-                    s, kcnt, xp, xsp, xsup, 0, s.acc_buf + mk * 16, 16);
-              }
-            });
-          }
+      for (std::size_t b0 = 0; b0 < nb; b0 += kVnniBlisKcBlk) {
+        const std::size_t kcnt = std::min<std::size_t>(kVnniBlisKcBlk, nb - b0);
+        unpackQ4N8K8BlisVnni(wp0, wp1, ws0, ws1, b0, kcnt, s);
+        for (std::size_t k0 = 0; k0 < K_tile; k0 += 3) {
+          const std::size_t tk = std::min<std::size_t>(3, K_tile - k0);
+          dispatchM6Vnni(tk, [&]<std::size_t Tm>() {
+            const std::int8_t* xp[Tm];
+            const float* xsp[Tm];
+            const std::int32_t* xsup[Tm];
+            for (std::size_t j = 0; j < Tm; ++j) {
+              xp[j] = x_q_eo[k0 + j] + b0 * 64;
+              xsp[j] = x_scales[k0 + j] + b0;
+              xsup[j] = x_sums8[k0 + j] + b0;
+            }
+            if (b0 == 0) {
+              runBlisN16MicroVnni<Tm, false, true>(s, kcnt, xp, xsp, xsup, 0, acc_ptr + k0 * 16, 16);
+            } else {
+              runBlisN16MicroVnni<Tm, false, false>(s, kcnt, xp, xsp, xsup, 0, acc_ptr + k0 * 16, 16);
+            }
+          });
         }
-        for (std::size_t mk = 0; mk < k_cnt; ++mk) {
-          storeOut(k_outer + mk, r + 0, _mm256_load_ps(s.acc_buf + mk * 16 + 0));
-          storeOut(k_outer + mk, r + 8, _mm256_load_ps(s.acc_buf + mk * 16 + 8));
-        }
+      }
+      for (std::size_t k = 0; k < K_tile; ++k) {
+        storeOut(k, r + 0, _mm256_loadu_ps(acc_ptr + k * 16 + 0));
+        storeOut(k, r + 8, _mm256_loadu_ps(acc_ptr + k * 16 + 8));
       }
     }
   }
@@ -3862,6 +3848,9 @@ void matmulQ2G16N8K16RangeVnni(
   std::size_t r = row_begin;
 
   if (M >= 16) {
+    if (r + 16 <= row_end) {
+      prepareXu8FullBlisVnni(x_q_m4, M, K, vnniBlisScratch().x_u8_full);
+    }
     for (; r + 16 <= row_end; r += 16) {
       const std::size_t rn = r / 8;
       const std::uint8_t* wp0 = w_n8k16 + rn * nb * 160;

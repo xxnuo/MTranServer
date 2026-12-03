@@ -28,6 +28,7 @@ const char* llmBackend() noexcept;
 
 #define MTRAN_LLM_HAS_Q3_OPS 1
 #define MTRAN_LLM_HAS_Q2_G16_OPS 1
+#define MTRAN_LLM_HAS_ROW_SUMS16_MOD4 1
 #define MTRAN_LLM_HAS_N16_OPS 1
 #define MTRAN_LLM_HAS_INT8_KV_OPS 1
 #define MTRAN_LLM_HAS_HW_HELPERS 1
@@ -694,6 +695,12 @@ void matmulQ3N16K16Range(
     bool accum = false) noexcept;
 
 // Q2_G16 (20B/64 weights = 16B Mod4 lo2 + 4B signed int8_t sub[4] in [-63..+63], zp=2) + N8K16/N16K16 (160B/320B).
+void computeRowSums16Mod4(
+    const std::int8_t* x_q_m4,
+    std::size_t M,
+    std::size_t K,
+    std::int32_t* out_sums16) noexcept;
+
 void matmulQ2G16Range(
     const std::int8_t* x_q_m4,
     const float* x_scales,

@@ -2038,4 +2038,41 @@ void gqaAttentionSplitKI8PrefixAvx2(
   }
 }
 
+void computeRowSums16Mod4Avx2(
+    const std::int8_t* x_q_m4,
+    std::size_t M,
+    std::size_t K,
+    std::int32_t* out_sums16) noexcept {
+  const std::size_t nb = K / 64;
+  const __m256i ones = _mm256_set1_epi16(1);
+  for (std::size_t m = 0; m < M; ++m) {
+    const std::int8_t* xm = x_q_m4 + m * K;
+    std::int32_t* dst = out_sums16 + m * nb * 4;
+    for (std::size_t b = 0; b < nb; ++b) {
+      const std::int8_t* xb = xm + b * 64;
+      const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 0));
+      const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 16));
+      const __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 32));
+      const __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + 48));
+      const __m128i t0 = _mm_unpacklo_epi32(x0, x1);
+      const __m128i t1 = _mm_unpackhi_epi32(x0, x1);
+      const __m128i t2 = _mm_unpacklo_epi32(x2, x3);
+      const __m128i t3 = _mm_unpackhi_epi32(x2, x3);
+      const __m128i grp[4] = {
+          _mm_unpacklo_epi64(t0, t2),
+          _mm_unpackhi_epi64(t0, t2),
+          _mm_unpacklo_epi64(t1, t3),
+          _mm_unpackhi_epi64(t1, t3),
+      };
+      for (std::size_t g = 0; g < 4; ++g) {
+        const __m256i sum32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(grp[g]), ones);
+        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(sum32), _mm256_extracti128_si256(sum32, 1));
+        s = _mm_hadd_epi32(s, s);
+        s = _mm_hadd_epi32(s, s);
+        dst[b * 4 + g] = _mm_cvtsi128_si32(s) * 2;
+      }
+    }
+  }
+}
+
 }  // namespace mtran::hy_mt3::ops::detail

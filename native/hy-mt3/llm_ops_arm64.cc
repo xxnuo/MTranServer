@@ -959,9 +959,9 @@ inline const std::int32_t* ensureXSums16Arm64(
     std::size_t M,
     std::size_t K,
     std::int32_t* stack_buf,
-    std::size_t stack_cap,
-    std::vector<std::int32_t>& heap_buf) noexcept {
+    std::size_t stack_cap) noexcept {
   if (x_sums16) return x_sums16;
+  thread_local std::vector<std::int32_t> heap_buf;
   const std::size_t nb = K / 64;
   const std::size_t need = M * nb * 4;
   std::int32_t* dst = (need <= stack_cap) ? stack_buf : (heap_buf.resize(need), heap_buf.data());
@@ -977,6 +977,25 @@ inline const std::int32_t* ensureXSums16Arm64(
     }
   }
   return dst;
+}
+
+void computeRowSums16Mod4Arm64(
+    const std::int8_t* x_q_m4,
+    std::size_t M,
+    std::size_t K,
+    std::int32_t* out_sums16) noexcept {
+  const std::size_t nb = K / 64;
+  for (std::size_t m = 0; m < M; ++m) {
+    const std::int8_t* xm = x_q_m4 + m * K;
+    std::int32_t* dm = out_sums16 + m * nb * 4;
+    for (std::size_t b = 0; b < nb; ++b) {
+      const std::int8_t* xb = xm + b * 64;
+      const int16x8_t s01 = vaddq_s16(vpaddlq_s8(vld1q_s8(xb + 0)), vpaddlq_s8(vld1q_s8(xb + 16)));
+      const int16x8_t s23 = vaddq_s16(vpaddlq_s8(vld1q_s8(xb + 32)), vpaddlq_s8(vld1q_s8(xb + 48)));
+      const int32x4_t sums4 = vshlq_n_s32(vpaddlq_s16(vaddq_s16(s01, s23)), 1);
+      vst1q_s32(dm + b * 4, sums4);
+    }
+  }
 }
 
 void moeExpertMatvecQ2G16Arm64(
@@ -1559,8 +1578,7 @@ void matmulQ2G16RangeArm64(
   const std::size_t nb = K / 64;
   const std::size_t row_qbytes = nb * 20;
   std::int32_t stack_sums[1024];
-  std::vector<std::int32_t> heap_sums;
-  const std::int32_t* sums16 = ensureXSums16Arm64(x_q_m4, x_sums16, M, K, stack_sums, 1024, heap_sums);
+  const std::int32_t* sums16 = ensureXSums16Arm64(x_q_m4, x_sums16, M, K, stack_sums, 1024);
   const uint8x16_t mask2 = vdupq_n_u8(0x03);
   for (std::size_t r = row_begin; r < row_end; ++r) {
     const std::uint8_t* wq = w_q2_g16 + r * row_qbytes;
@@ -1624,8 +1642,7 @@ void matmulQ2G16N8K16RangeArm64(
     bool accum) noexcept {
   const std::size_t nb = K / 64;
   std::int32_t stack_sums[1024];
-  std::vector<std::int32_t> heap_sums;
-  const std::int32_t* sums16 = ensureXSums16Arm64(x_q_m4, x_sums16, M, K, stack_sums, 1024, heap_sums);
+  const std::int32_t* sums16 = ensureXSums16Arm64(x_q_m4, x_sums16, M, K, stack_sums, 1024);
   const uint8x16_t mask2 = vdupq_n_u8(0x03);
   for (std::size_t r = row_begin; r < row_end; r += 8) {
     const std::size_t rn = r / 8;

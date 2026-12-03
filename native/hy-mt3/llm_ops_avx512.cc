@@ -1673,19 +1673,15 @@ inline Avx512BlisScratch& avx512BlisScratch() {
   return s;
 }
 
-inline void prepareXu8BlisAvx512(
-    const std::int8_t* x_q_m4, std::size_t M, std::size_t K, std::size_t b0, std::size_t kb_cnt,
-    Avx512BlisScratch& sc) {
-  const std::size_t need = M * kb_cnt * 64;
+inline void prepareXu8FullBlisAvx512(
+    const std::int8_t* x_q_m4, std::size_t M, std::size_t K, Avx512BlisScratch& sc) {
+  const std::size_t need = M * K;
   if (sc.x_u8.size() < need) sc.x_u8.resize(need);
   const __m512i v80 = _mm512_set1_epi8(-128);
-  for (std::size_t m = 0; m < M; ++m) {
-    const std::int8_t* src = x_q_m4 + m * K + b0 * 64;
-    std::uint8_t* dst = sc.x_u8.data() + m * kb_cnt * 64;
-    for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
-      const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + bi * 64));
-      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst + bi * 64), _mm512_xor_si512(v, v80));
-    }
+  std::uint8_t* dst = sc.x_u8.data();
+  for (std::size_t c = 0; c < need; c += 64) {
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q_m4 + c));
+    _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst + c), _mm512_xor_si512(v, v80));
   }
 }
 
@@ -1835,7 +1831,7 @@ inline void runBlisNr32MicroAvx512(
       for (std::size_t k = 0; k < Tm; ++k) {
         std::int32_t vx = 0;
         if constexpr (SignedWeight) {
-          std::memcpy(&vx, sc.x_u8.data() + ((m0 + k) * kb_cnt + bi) * 64 + s * 4, 4);
+          std::memcpy(&vx, sc.x_u8.data() + (m0 + k) * K + (b0 + bi) * 64 + s * 4, 4);
           const __m512i xvb = _mm512_set1_epi32(vx);
           a0[k] = _mm512_dpbusd_epi32(a0[k], xvb, w0);
           a1[k] = _mm512_dpbusd_epi32(a1[k], xvb, w1);
@@ -1915,7 +1911,7 @@ inline void runBlisNr16MicroAvx512(
       for (std::size_t k = 0; k < Tm; ++k) {
         std::int32_t vx = 0;
         if constexpr (SignedWeight) {
-          std::memcpy(&vx, sc.x_u8.data() + ((m0 + k) * kb_cnt + bi) * 64 + s * 4, 4);
+          std::memcpy(&vx, sc.x_u8.data() + (m0 + k) * K + (b0 + bi) * 64 + s * 4, 4);
           a[k] = _mm512_dpbusd_epi32(a[k], _mm512_set1_epi32(vx), w0);
         } else {
           std::memcpy(&vx, x_q_base + (m0 + k) * K + b * 64 + s * 4, 4);
@@ -1969,6 +1965,7 @@ inline void runBlisN16LoopAvx512(
     PackPanelFn&& pack_fn) noexcept {
   Avx512BlisScratch& sc = avx512BlisScratch();
   if (sc.acc_buf.size() < M * 32) sc.acc_buf.resize(M * 32);
+  if constexpr (SignedWeight) prepareXu8FullBlisAvx512(x_q_base, M, K, sc);
 
   std::size_t r = row_begin;
   for (; r + 32 <= row_end; r += 32) {
@@ -1982,7 +1979,6 @@ inline void runBlisN16LoopAvx512(
       const std::size_t kb_cnt = b_end - b0;
       const bool first_k = (b0 == 0);
       const bool last_k = (b_end == nb);
-      if constexpr (SignedWeight) prepareXu8BlisAvx512(x_q_base, M, K, b0, kb_cnt, sc);
       pack_fn(wp0, wp1, ws0, ws1, b0, kb_cnt, true, sc);
       for (std::size_t m0 = 0; m0 < M; m0 += 6) {
         const std::size_t tm = std::min<std::size_t>(6, M - m0);
@@ -2004,7 +2000,6 @@ inline void runBlisN16LoopAvx512(
       const std::size_t kb_cnt = b_end - b0;
       const bool first_k = (b0 == 0);
       const bool last_k = (b_end == nb);
-      if constexpr (SignedWeight) prepareXu8BlisAvx512(x_q_base, M, K, b0, kb_cnt, sc);
       pack_fn(wp0, wp0, ws0, ws0, b0, kb_cnt, false, sc);
       for (std::size_t m0 = 0; m0 < M; m0 += 12) {
         const std::size_t tm = std::min<std::size_t>(12, M - m0);
@@ -4330,6 +4325,7 @@ void matmulQ2G16N8K16RangeAvx512(
   if (M >= 16) {
     Avx512BlisScratch& sc = avx512BlisScratch();
     if (sc.acc_buf.size() < M * 32) sc.acc_buf.resize(M * 32);
+    if (r + 16 <= row_end) prepareXu8FullBlisAvx512(x_q_m4, M, K, sc);
     const __m512i ones = _mm512_set1_epi8(1);
     const __m512i twos = _mm512_set1_epi8(2);
     const __m512i rep4 = _mm512_set1_epi32(0x01010101);
@@ -4380,7 +4376,6 @@ void matmulQ2G16N8K16RangeAvx512(
         const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
         const std::size_t kb_cnt = b_end - b0;
         const bool first_k = (b0 == 0), last_k = (b_end == nb);
-        prepareXu8BlisAvx512(x_q_m4, M, K, b0, kb_cnt, sc);
         for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
           const std::size_t b = b0 + bi;
           pack_n8_pair(wp0 + b * 160, wp1 + b * 160, ws0 + b * 8, ws1 + b * 8, bi, 0);
@@ -4407,7 +4402,6 @@ void matmulQ2G16N8K16RangeAvx512(
         const std::size_t b_end = std::min<std::size_t>(nb, b0 + kAvx512BlisKcBlk);
         const std::size_t kb_cnt = b_end - b0;
         const bool first_k = (b0 == 0), last_k = (b_end == nb);
-        prepareXu8BlisAvx512(x_q_m4, M, K, b0, kb_cnt, sc);
         for (std::size_t bi = 0; bi < kb_cnt; ++bi) {
           const std::size_t b = b0 + bi;
           pack_n8_pair(wp0 + b * 160, wp1 + b * 160, ws0 + b * 8, ws1 + b * 8, bi, 0);

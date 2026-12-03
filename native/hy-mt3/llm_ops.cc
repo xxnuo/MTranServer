@@ -1589,18 +1589,15 @@ void matmulQ2Block64Range(
 
 namespace {
 
-inline const std::int32_t* resolveXSums16(
+inline void computeRowSums16Mod4Scalar(
     const std::int8_t* x_q_m4,
     std::size_t M,
     std::size_t K,
-    const std::int32_t* x_sums16) {
-  if (x_sums16) return x_sums16;
-  thread_local std::vector<std::int32_t> tl_sums16;
+    std::int32_t* out_sums16) noexcept {
   const std::size_t nb = K / 64;
-  tl_sums16.resize(M * nb * 4);
   for (std::size_t m = 0; m < M; ++m) {
     const std::int8_t* xq = x_q_m4 + m * K;
-    std::int32_t* dst = tl_sums16.data() + m * nb * 4;
+    std::int32_t* dst = out_sums16 + m * nb * 4;
     for (std::size_t b = 0; b < nb; ++b) {
       const std::int8_t* xb = xq + b * 64;
       for (std::size_t g = 0; g < 4; ++g) {
@@ -1615,6 +1612,18 @@ inline const std::int32_t* resolveXSums16(
       }
     }
   }
+}
+
+inline const std::int32_t* resolveXSums16(
+    const std::int8_t* x_q_m4,
+    std::size_t M,
+    std::size_t K,
+    const std::int32_t* x_sums16) {
+  if (x_sums16) return x_sums16;
+  thread_local std::vector<std::int32_t> tl_sums16;
+  const std::size_t nb = K / 64;
+  tl_sums16.resize(M * nb * 4);
+  computeRowSums16Mod4(x_q_m4, M, K, tl_sums16.data());
   return tl_sums16.data();
 }
 
@@ -1676,6 +1685,27 @@ void matmulQ2G16RangeScalar(
 }
 
 }  // namespace
+
+void computeRowSums16Mod4(
+    const std::int8_t* x_q_m4,
+    std::size_t M,
+    std::size_t K,
+    std::int32_t* out_sums16) noexcept {
+  if (M == 0 || K == 0 || !out_sums16) return;
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::computeRowSums16Mod4Avx2(x_q_m4, M, K, out_sums16);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::computeRowSums16Mod4Arm64(x_q_m4, M, K, out_sums16);
+    return;
+#endif
+  }
+  computeRowSums16Mod4Scalar(x_q_m4, M, K, out_sums16);
+}
 
 void matmulQ2G16Range(
     const std::int8_t* x_q_m4,
