@@ -1711,6 +1711,22 @@ void matmulQ2G16Range(
     return;
 #endif
   }
+  if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+    detail::matmulQ2G16RangeArm64Dotprod(
+        x_q_m4, x_scales, sums16, M, K, w_q2_g16, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useArm64()) {
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ2G16RangeArm64(
+        x_q_m4, x_scales, sums16, M, K, w_q2_g16, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
   matmulQ2G16RangeScalar(
       x_q_m4, x_scales, sums16, M, K, w_q2_g16, w_scales, fp16_scales, bias,
       row_begin, row_end, out, out_stride, accum_weight, accum);
@@ -1791,42 +1807,72 @@ void matmulQ2G16N8K16Range(
 #endif
   }
   const std::size_t nb = K / 64;
-  for (std::size_t r = row_begin; r < row_end; ++r) {
-    const std::size_t pn = r / 8;
-    const std::size_t r_off = r % 8;
-    const float bval = bias ? bias[r] : 0.0f;
-    for (std::size_t m = 0; m < M; ++m) {
-      const std::int8_t* xq = x_q_m4 + m * K;
-      const float* xs = x_scales + m * nb;
-      const std::int32_t* xsum16 = sums16 + m * nb * 4;
-      float acc = 0.0f;
-      for (std::size_t b = 0; b < nb; ++b) {
-        const std::uint8_t* blk = w_n8k16 + (pn * nb + b) * 160;
-        const std::int8_t* xb = xq + b * 64;
-        std::int32_t bsum = 0;
-        for (std::size_t g = 0; g < 4; ++g) {
-          const std::uint8_t* gp = blk + g * 32 + r_off * 4;
-          const auto sub_g = static_cast<std::int32_t>(static_cast<std::int8_t>(blk[128 + g * 8 + r_off]));
-          std::int32_t dot = 0;
-          for (std::size_t t = 0; t < 4; ++t) {
-            const std::uint8_t p = gp[t];
-            const std::size_t j = g * 4 + t;
-            dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
-                   static_cast<std::int32_t>((p >> 2) & 0x03u) * static_cast<std::int32_t>(xb[16 + j]) +
-                   static_cast<std::int32_t>((p >> 4) & 0x03u) * static_cast<std::int32_t>(xb[32 + j]) +
-                   static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
+  auto evalScalarRows = [&](std::size_t r_start, std::size_t r_limit) {
+    for (std::size_t r = r_start; r < r_limit; ++r) {
+      const std::size_t pn = r / 8;
+      const std::size_t r_off = r % 8;
+      const float bval = bias ? bias[r] : 0.0f;
+      for (std::size_t m = 0; m < M; ++m) {
+        const std::int8_t* xq = x_q_m4 + m * K;
+        const float* xs = x_scales + m * nb;
+        const std::int32_t* xsum16 = sums16 + m * nb * 4;
+        float acc = 0.0f;
+        for (std::size_t b = 0; b < nb; ++b) {
+          const std::uint8_t* blk = w_n8k16 + (pn * nb + b) * 160;
+          const std::int8_t* xb = xq + b * 64;
+          std::int32_t bsum = 0;
+          for (std::size_t g = 0; g < 4; ++g) {
+            const std::uint8_t* gp = blk + g * 32 + r_off * 4;
+            const auto sub_g = static_cast<std::int32_t>(static_cast<std::int8_t>(blk[128 + g * 8 + r_off]));
+            std::int32_t dot = 0;
+            for (std::size_t t = 0; t < 4; ++t) {
+              const std::uint8_t p = gp[t];
+              const std::size_t j = g * 4 + t;
+              dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
+                     static_cast<std::int32_t>((p >> 2) & 0x03u) * static_cast<std::int32_t>(xb[16 + j]) +
+                     static_cast<std::int32_t>((p >> 4) & 0x03u) * static_cast<std::int32_t>(xb[32 + j]) +
+                     static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
+            }
+            bsum += (dot - xsum16[b * 4 + g]) * sub_g;
           }
-          bsum += (dot - xsum16[b * 4 + g]) * sub_g;
+          const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
+          acc += static_cast<float>(bsum) * (xs[b] * ws);
         }
-        const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
-        acc += static_cast<float>(bsum) * (xs[b] * ws);
+        const float val = acc + bval;
+        float& dst = out[m * out_stride + r];
+        if (accum) dst += accum_weight * val;
+        else dst = val;
       }
-      const float val = acc + bval;
-      float& dst = out[m * out_stride + r];
-      if (accum) dst += accum_weight * val;
-      else dst = val;
     }
+  };
+  if (useArm64()) {
+    const std::size_t aligned = std::min(row_end, (row_begin + 7) & ~std::size_t(7));
+    if (row_begin < aligned) evalScalarRows(row_begin, aligned);
+    if (aligned >= row_end) return;
+    if (M >= 2 && useArm64I8mm()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_I8MM
+      detail::matmulQ2G16N8K16RangeArm64I8mm(
+          x_q_m4, x_scales, sums16, M, K, w_n8k16, w_scales_t, bias,
+          aligned, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+    if (useArm64Dotprod()) {
+#ifdef MTRAN_LLM_HAVE_ARM64_DOTPROD
+      detail::matmulQ2G16N8K16RangeArm64Dotprod(
+          x_q_m4, x_scales, sums16, M, K, w_n8k16, w_scales_t, bias,
+          aligned, row_end, out, out_stride, accum_weight, accum);
+      return;
+#endif
+    }
+#ifdef MTRAN_LLM_HAVE_ARM64
+    detail::matmulQ2G16N8K16RangeArm64(
+        x_q_m4, x_scales, sums16, M, K, w_n8k16, w_scales_t, bias,
+        aligned, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
   }
+  evalScalarRows(row_begin, row_end);
 }
 
 void packQ2G16ToN16K16(
@@ -4846,10 +4892,11 @@ void mmapMoeForward(
         return;
 #endif
       }
-      if (arm64 && !archive.isGroup16Scales()) {
+      if (arm64) {
 #ifdef MTRAN_LLM_HAVE_ARM64
         if (bits == 4) detail::moeExpertMatvecQ4Arm64(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
         else if (bits == 3) detail::moeExpertMatvecQ3Arm64(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+        else if (archive.isGroup16Scales()) detail::moeExpertMatvecQ2G16Arm64(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
         else detail::moeExpertMatvecQ2Arm64(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
         return;
 #endif

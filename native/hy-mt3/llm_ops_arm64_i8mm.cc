@@ -467,8 +467,47 @@ inline void unpackQ3N8K16BlockI8mm(const std::uint8_t* blk, std::uint8_t* dst) n
   }
 }
 
-// L1 pre-unpacked I8MM tile GEMM shared by Q4 N8K8, Q3 N8K16, Q2 N8K16, and N8K8 shortlist LM head for even M >= 4.
-template <std::size_t BlockBytes, int ZpShift, typename UnpackFn, typename GetXFn, typename GetXsFn, typename GetXsumFn, typename WritePairFn>
+// Unpacks one Q2_G16 N8K16 block (8 rows x 64 K, 160B) into signed int8_t (q - 2) * sub[g] (512B).
+inline void unpackQ2G16N8K16BlockI8mm(const std::uint8_t* blk, std::uint8_t* dst) noexcept {
+  const uint8x16_t mask2 = vdupq_n_u8(0x03);
+  const int8x16_t v2 = vdupq_n_s8(2);
+  int8x16_t sub_a[4], sub_b[4];
+  for (std::size_t g = 0; g < 4; ++g) {
+    const int8x8_t sv = vld1_s8(reinterpret_cast<const std::int8_t*>(blk + 128 + g * 8));
+    const int8x16_t s16 = vcombine_s8(sv, sv);
+    const int8x16_t sz = vzip1q_s8(s16, s16);
+    sub_a[g] = vreinterpretq_s8_s16(vzip1q_s16(vreinterpretq_s16_s8(sz), vreinterpretq_s16_s8(sz)));
+    sub_b[g] = vreinterpretq_s8_s16(vzip2q_s16(vreinterpretq_s16_s8(sz), vreinterpretq_s16_s8(sz)));
+  }
+  for (std::size_t g2 = 0; g2 < 4; g2 += 2) {
+    const uint8x16_t qa0 = vld1q_u8(blk + (g2 + 0) * 32 + 0);
+    const uint8x16_t qb0 = vld1q_u8(blk + (g2 + 0) * 32 + 16);
+    const uint8x16_t qa1 = vld1q_u8(blk + (g2 + 1) * 32 + 0);
+    const uint8x16_t qb1 = vld1q_u8(blk + (g2 + 1) * 32 + 16);
+    const int8x16_t sa0 = sub_a[g2 + 0], sb0 = sub_b[g2 + 0];
+    const int8x16_t sa1 = sub_a[g2 + 1], sb1 = sub_b[g2 + 1];
+    auto emitLane = [&](std::size_t lane, uint8x16_t qa0_l, uint8x16_t qa1_l, uint8x16_t qb0_l, uint8x16_t qb1_l) noexcept {
+      const int8x16_t wa0 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qa0_l), v2), sa0);
+      const int8x16_t wa1 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qa1_l), v2), sa1);
+      const int8x16_t wb0 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qb0_l), v2), sb0);
+      const int8x16_t wb1 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qb1_l), v2), sb1);
+      const std::size_t s = lane * 2 + (g2 / 2);
+      vst1q_s8(reinterpret_cast<std::int8_t*>(dst + s * 64 + 0), pairPanelS32Lo(wa0, wa1));
+      vst1q_s8(reinterpret_cast<std::int8_t*>(dst + s * 64 + 16), pairPanelS32Hi(wa0, wa1));
+      vst1q_s8(reinterpret_cast<std::int8_t*>(dst + s * 64 + 32), pairPanelS32Lo(wb0, wb1));
+      vst1q_s8(reinterpret_cast<std::int8_t*>(dst + s * 64 + 48), pairPanelS32Hi(wb0, wb1));
+    };
+    emitLane(0, vandq_u8(qa0, mask2), vandq_u8(qa1, mask2), vandq_u8(qb0, mask2), vandq_u8(qb1, mask2));
+    emitLane(1, vandq_u8(vshrq_n_u8(qa0, 2), mask2), vandq_u8(vshrq_n_u8(qa1, 2), mask2),
+             vandq_u8(vshrq_n_u8(qb0, 2), mask2), vandq_u8(vshrq_n_u8(qb1, 2), mask2));
+    emitLane(2, vandq_u8(vshrq_n_u8(qa0, 4), mask2), vandq_u8(vshrq_n_u8(qa1, 4), mask2),
+             vandq_u8(vshrq_n_u8(qb0, 4), mask2), vandq_u8(vshrq_n_u8(qb1, 4), mask2));
+    emitLane(3, vshrq_n_u8(qa0, 6), vshrq_n_u8(qa1, 6), vshrq_n_u8(qb0, 6), vshrq_n_u8(qb1, 6));
+  }
+}
+
+// L1 pre-unpacked I8MM tile GEMM shared by Q4 N8K8, Q3 N8K16, Q2 N8K16, Q2_G16 N8K16, and N8K8 shortlist LM head for even M >= 4.
+template <std::size_t BlockBytes, int ZpShift, bool SignedW = false, typename UnpackFn, typename GetXFn, typename GetXsFn, typename GetXsumFn, typename WritePairFn>
 void matmulN8L1TiledI8mm(
     std::size_t M_even,
     std::size_t K,
@@ -522,10 +561,18 @@ void matmulN8L1TiledI8mm(
           const float* xs1 = get_xs(m_base + m_off + 1) + b_base;
           const float* xs2 = get_xs(m_base + m_off + 2) + b_base;
           const float* xs3 = get_xs(m_base + m_off + 3) + b_base;
-          const std::int32_t* xsum0 = get_xsum(m_base + m_off + 0) + b_base;
-          const std::int32_t* xsum1 = get_xsum(m_base + m_off + 1) + b_base;
-          const std::int32_t* xsum2 = get_xsum(m_base + m_off + 2) + b_base;
-          const std::int32_t* xsum3 = get_xsum(m_base + m_off + 3) + b_base;
+          const std::int32_t* xsum0 = nullptr;
+          const std::int32_t* xsum1 = nullptr;
+          const std::int32_t* xsum2 = nullptr;
+          const std::int32_t* xsum3 = nullptr;
+          if constexpr (!SignedW) {
+            xsum0 = get_xsum(m_base + m_off + 0) + b_base;
+            xsum1 = get_xsum(m_base + m_off + 1) + b_base;
+            xsum2 = get_xsum(m_base + m_off + 2) + b_base;
+            xsum3 = get_xsum(m_base + m_off + 3) + b_base;
+          } else {
+            (void)get_xsum;
+          }
 
           float32x4_t f01_a, f23_a, f45_a, f67_a;
           float32x4_t f01_b, f23_b, f45_b, f67_b;
@@ -566,28 +613,50 @@ void matmulN8L1TiledI8mm(
               const uint8x16_t w0_23 = vld1q_u8(wk0 + 16);
               const uint8x16_t w0_45 = vld1q_u8(wk0 + 32);
               const uint8x16_t w0_67 = vld1q_u8(wk0 + 48);
-              c01_a = vusmmlaq_s32(c01_a, w0_01, xa0);
-              c23_a = vusmmlaq_s32(c23_a, w0_23, xa0);
-              c45_a = vusmmlaq_s32(c45_a, w0_45, xa0);
-              c67_a = vusmmlaq_s32(c67_a, w0_67, xa0);
-              c01_b = vusmmlaq_s32(c01_b, w0_01, xb0);
-              c23_b = vusmmlaq_s32(c23_b, w0_23, xb0);
-              c45_b = vusmmlaq_s32(c45_b, w0_45, xb0);
-              c67_b = vusmmlaq_s32(c67_b, w0_67, xb0);
+              if constexpr (SignedW) {
+                c01_a = vmmlaq_s32(c01_a, vreinterpretq_s8_u8(w0_01), xa0);
+                c23_a = vmmlaq_s32(c23_a, vreinterpretq_s8_u8(w0_23), xa0);
+                c45_a = vmmlaq_s32(c45_a, vreinterpretq_s8_u8(w0_45), xa0);
+                c67_a = vmmlaq_s32(c67_a, vreinterpretq_s8_u8(w0_67), xa0);
+                c01_b = vmmlaq_s32(c01_b, vreinterpretq_s8_u8(w0_01), xb0);
+                c23_b = vmmlaq_s32(c23_b, vreinterpretq_s8_u8(w0_23), xb0);
+                c45_b = vmmlaq_s32(c45_b, vreinterpretq_s8_u8(w0_45), xb0);
+                c67_b = vmmlaq_s32(c67_b, vreinterpretq_s8_u8(w0_67), xb0);
+              } else {
+                c01_a = vusmmlaq_s32(c01_a, w0_01, xa0);
+                c23_a = vusmmlaq_s32(c23_a, w0_23, xa0);
+                c45_a = vusmmlaq_s32(c45_a, w0_45, xa0);
+                c67_a = vusmmlaq_s32(c67_a, w0_67, xa0);
+                c01_b = vusmmlaq_s32(c01_b, w0_01, xb0);
+                c23_b = vusmmlaq_s32(c23_b, w0_23, xb0);
+                c45_b = vusmmlaq_s32(c45_b, w0_45, xb0);
+                c67_b = vusmmlaq_s32(c67_b, w0_67, xb0);
+              }
 
               const std::uint8_t* wk1 = wk0 + 64;
               const uint8x16_t w1_01 = vld1q_u8(wk1 + 0);
               const uint8x16_t w1_23 = vld1q_u8(wk1 + 16);
               const uint8x16_t w1_45 = vld1q_u8(wk1 + 32);
               const uint8x16_t w1_67 = vld1q_u8(wk1 + 48);
-              c01_a = vusmmlaq_s32(c01_a, w1_01, xa1);
-              c23_a = vusmmlaq_s32(c23_a, w1_23, xa1);
-              c45_a = vusmmlaq_s32(c45_a, w1_45, xa1);
-              c67_a = vusmmlaq_s32(c67_a, w1_67, xa1);
-              c01_b = vusmmlaq_s32(c01_b, w1_01, xb1);
-              c23_b = vusmmlaq_s32(c23_b, w1_23, xb1);
-              c45_b = vusmmlaq_s32(c45_b, w1_45, xb1);
-              c67_b = vusmmlaq_s32(c67_b, w1_67, xb1);
+              if constexpr (SignedW) {
+                c01_a = vmmlaq_s32(c01_a, vreinterpretq_s8_u8(w1_01), xa1);
+                c23_a = vmmlaq_s32(c23_a, vreinterpretq_s8_u8(w1_23), xa1);
+                c45_a = vmmlaq_s32(c45_a, vreinterpretq_s8_u8(w1_45), xa1);
+                c67_a = vmmlaq_s32(c67_a, vreinterpretq_s8_u8(w1_67), xa1);
+                c01_b = vmmlaq_s32(c01_b, vreinterpretq_s8_u8(w1_01), xb1);
+                c23_b = vmmlaq_s32(c23_b, vreinterpretq_s8_u8(w1_23), xb1);
+                c45_b = vmmlaq_s32(c45_b, vreinterpretq_s8_u8(w1_45), xb1);
+                c67_b = vmmlaq_s32(c67_b, vreinterpretq_s8_u8(w1_67), xb1);
+              } else {
+                c01_a = vusmmlaq_s32(c01_a, w1_01, xa1);
+                c23_a = vusmmlaq_s32(c23_a, w1_23, xa1);
+                c45_a = vusmmlaq_s32(c45_a, w1_45, xa1);
+                c67_a = vusmmlaq_s32(c67_a, w1_67, xa1);
+                c01_b = vusmmlaq_s32(c01_b, w1_01, xb1);
+                c23_b = vusmmlaq_s32(c23_b, w1_23, xb1);
+                c45_b = vusmmlaq_s32(c45_b, w1_45, xb1);
+                c67_b = vusmmlaq_s32(c67_b, w1_67, xb1);
+              }
             }
 
             const float32x4_t w0 = vld1q_f32(w_scales_f32 + b * 8 + 0);
@@ -596,24 +665,35 @@ void matmulN8L1TiledI8mm(
             const float32x4_t ws23 = vzip2q_f32(w0, w0);
             const float32x4_t ws45 = vzip1q_f32(w1, w1);
             const float32x4_t ws67 = vzip2q_f32(w1, w1);
-
-            const std::int32_t s0 = xsum0[b] << ZpShift;
-            const std::int32_t s1 = xsum1[b] << ZpShift;
-            const std::int32_t s2 = xsum2[b] << ZpShift;
-            const std::int32_t s3 = xsum3[b] << ZpShift;
-            const int32x4_t xsum_a = {s0, s1, s0, s1};
-            const int32x4_t xsum_b = {s2, s3, s2, s3};
             const float32x4_t vxs_a = {xs0[b], xs1[b], xs0[b], xs1[b]};
             const float32x4_t vxs_b = {xs2[b], xs3[b], xs2[b], xs3[b]};
 
-            f01_a = vfmaq_f32(f01_a, vcvtq_f32_s32(vsubq_s32(c01_a, xsum_a)), vmulq_f32(vxs_a, ws01));
-            f23_a = vfmaq_f32(f23_a, vcvtq_f32_s32(vsubq_s32(c23_a, xsum_a)), vmulq_f32(vxs_a, ws23));
-            f45_a = vfmaq_f32(f45_a, vcvtq_f32_s32(vsubq_s32(c45_a, xsum_a)), vmulq_f32(vxs_a, ws45));
-            f67_a = vfmaq_f32(f67_a, vcvtq_f32_s32(vsubq_s32(c67_a, xsum_a)), vmulq_f32(vxs_a, ws67));
-            f01_b = vfmaq_f32(f01_b, vcvtq_f32_s32(vsubq_s32(c01_b, xsum_b)), vmulq_f32(vxs_b, ws01));
-            f23_b = vfmaq_f32(f23_b, vcvtq_f32_s32(vsubq_s32(c23_b, xsum_b)), vmulq_f32(vxs_b, ws23));
-            f45_b = vfmaq_f32(f45_b, vcvtq_f32_s32(vsubq_s32(c45_b, xsum_b)), vmulq_f32(vxs_b, ws45));
-            f67_b = vfmaq_f32(f67_b, vcvtq_f32_s32(vsubq_s32(c67_b, xsum_b)), vmulq_f32(vxs_b, ws67));
+            if constexpr (SignedW) {
+              f01_a = vfmaq_f32(f01_a, vcvtq_f32_s32(c01_a), vmulq_f32(vxs_a, ws01));
+              f23_a = vfmaq_f32(f23_a, vcvtq_f32_s32(c23_a), vmulq_f32(vxs_a, ws23));
+              f45_a = vfmaq_f32(f45_a, vcvtq_f32_s32(c45_a), vmulq_f32(vxs_a, ws45));
+              f67_a = vfmaq_f32(f67_a, vcvtq_f32_s32(c67_a), vmulq_f32(vxs_a, ws67));
+              f01_b = vfmaq_f32(f01_b, vcvtq_f32_s32(c01_b), vmulq_f32(vxs_b, ws01));
+              f23_b = vfmaq_f32(f23_b, vcvtq_f32_s32(c23_b), vmulq_f32(vxs_b, ws23));
+              f45_b = vfmaq_f32(f45_b, vcvtq_f32_s32(c45_b), vmulq_f32(vxs_b, ws45));
+              f67_b = vfmaq_f32(f67_b, vcvtq_f32_s32(c67_b), vmulq_f32(vxs_b, ws67));
+            } else {
+              const std::int32_t s0 = xsum0[b] << ZpShift;
+              const std::int32_t s1 = xsum1[b] << ZpShift;
+              const std::int32_t s2 = xsum2[b] << ZpShift;
+              const std::int32_t s3 = xsum3[b] << ZpShift;
+              const int32x4_t xsum_a = {s0, s1, s0, s1};
+              const int32x4_t xsum_b = {s2, s3, s2, s3};
+
+              f01_a = vfmaq_f32(f01_a, vcvtq_f32_s32(vsubq_s32(c01_a, xsum_a)), vmulq_f32(vxs_a, ws01));
+              f23_a = vfmaq_f32(f23_a, vcvtq_f32_s32(vsubq_s32(c23_a, xsum_a)), vmulq_f32(vxs_a, ws23));
+              f45_a = vfmaq_f32(f45_a, vcvtq_f32_s32(vsubq_s32(c45_a, xsum_a)), vmulq_f32(vxs_a, ws45));
+              f67_a = vfmaq_f32(f67_a, vcvtq_f32_s32(vsubq_s32(c67_a, xsum_a)), vmulq_f32(vxs_a, ws67));
+              f01_b = vfmaq_f32(f01_b, vcvtq_f32_s32(vsubq_s32(c01_b, xsum_b)), vmulq_f32(vxs_b, ws01));
+              f23_b = vfmaq_f32(f23_b, vcvtq_f32_s32(vsubq_s32(c23_b, xsum_b)), vmulq_f32(vxs_b, ws23));
+              f45_b = vfmaq_f32(f45_b, vcvtq_f32_s32(vsubq_s32(c45_b, xsum_b)), vmulq_f32(vxs_b, ws45));
+              f67_b = vfmaq_f32(f67_b, vcvtq_f32_s32(vsubq_s32(c67_b, xsum_b)), vmulq_f32(vxs_b, ws67));
+            }
           }
 
           if (!last_k) {
@@ -637,8 +717,12 @@ void matmulN8L1TiledI8mm(
           const std::int8_t* xp1 = get_x(m_base + m_off + 1) + b_base * 64;
           const float* xs0 = get_xs(m_base + m_off + 0) + b_base;
           const float* xs1 = get_xs(m_base + m_off + 1) + b_base;
-          const std::int32_t* xsum0 = get_xsum(m_base + m_off + 0) + b_base;
-          const std::int32_t* xsum1 = get_xsum(m_base + m_off + 1) + b_base;
+          const std::int32_t* xsum0 = nullptr;
+          const std::int32_t* xsum1 = nullptr;
+          if constexpr (!SignedW) {
+            xsum0 = get_xsum(m_base + m_off + 0) + b_base;
+            xsum1 = get_xsum(m_base + m_off + 1) + b_base;
+          }
 
           float32x4_t f01, f23, f45, f67;
           if (first_k) {
@@ -662,28 +746,47 @@ void matmulN8L1TiledI8mm(
               const int8x16_t xa0 = pairTokens64Lo(xm0, xm1);
               const int8x16_t xa1 = pairTokens64Hi(xm0, xm1);
               const std::uint8_t* wk0 = w_blk + k4 * 128;
-              c01 = vusmmlaq_s32(c01, vld1q_u8(wk0 + 0), xa0);
-              c23 = vusmmlaq_s32(c23, vld1q_u8(wk0 + 16), xa0);
-              c45 = vusmmlaq_s32(c45, vld1q_u8(wk0 + 32), xa0);
-              c67 = vusmmlaq_s32(c67, vld1q_u8(wk0 + 48), xa0);
               const std::uint8_t* wk1 = wk0 + 64;
-              c01 = vusmmlaq_s32(c01, vld1q_u8(wk1 + 0), xa1);
-              c23 = vusmmlaq_s32(c23, vld1q_u8(wk1 + 16), xa1);
-              c45 = vusmmlaq_s32(c45, vld1q_u8(wk1 + 32), xa1);
-              c67 = vusmmlaq_s32(c67, vld1q_u8(wk1 + 48), xa1);
+              if constexpr (SignedW) {
+                c01 = vmmlaq_s32(c01, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk0 + 0)), xa0);
+                c23 = vmmlaq_s32(c23, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk0 + 16)), xa0);
+                c45 = vmmlaq_s32(c45, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk0 + 32)), xa0);
+                c67 = vmmlaq_s32(c67, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk0 + 48)), xa0);
+                c01 = vmmlaq_s32(c01, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk1 + 0)), xa1);
+                c23 = vmmlaq_s32(c23, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk1 + 16)), xa1);
+                c45 = vmmlaq_s32(c45, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk1 + 32)), xa1);
+                c67 = vmmlaq_s32(c67, vld1q_s8(reinterpret_cast<const std::int8_t*>(wk1 + 48)), xa1);
+              } else {
+                c01 = vusmmlaq_s32(c01, vld1q_u8(wk0 + 0), xa0);
+                c23 = vusmmlaq_s32(c23, vld1q_u8(wk0 + 16), xa0);
+                c45 = vusmmlaq_s32(c45, vld1q_u8(wk0 + 32), xa0);
+                c67 = vusmmlaq_s32(c67, vld1q_u8(wk0 + 48), xa0);
+                c01 = vusmmlaq_s32(c01, vld1q_u8(wk1 + 0), xa1);
+                c23 = vusmmlaq_s32(c23, vld1q_u8(wk1 + 16), xa1);
+                c45 = vusmmlaq_s32(c45, vld1q_u8(wk1 + 32), xa1);
+                c67 = vusmmlaq_s32(c67, vld1q_u8(wk1 + 48), xa1);
+              }
             }
 
             const float32x4_t w0 = vld1q_f32(w_scales_f32 + b * 8 + 0);
             const float32x4_t w1 = vld1q_f32(w_scales_f32 + b * 8 + 4);
-            const std::int32_t s0 = xsum0[b] << ZpShift;
-            const std::int32_t s1 = xsum1[b] << ZpShift;
-            const int32x4_t xsum_a = {s0, s1, s0, s1};
             const float32x4_t vxs_a = {xs0[b], xs1[b], xs0[b], xs1[b]};
 
-            f01 = vfmaq_f32(f01, vcvtq_f32_s32(vsubq_s32(c01, xsum_a)), vmulq_f32(vxs_a, vzip1q_f32(w0, w0)));
-            f23 = vfmaq_f32(f23, vcvtq_f32_s32(vsubq_s32(c23, xsum_a)), vmulq_f32(vxs_a, vzip2q_f32(w0, w0)));
-            f45 = vfmaq_f32(f45, vcvtq_f32_s32(vsubq_s32(c45, xsum_a)), vmulq_f32(vxs_a, vzip1q_f32(w1, w1)));
-            f67 = vfmaq_f32(f67, vcvtq_f32_s32(vsubq_s32(c67, xsum_a)), vmulq_f32(vxs_a, vzip2q_f32(w1, w1)));
+            if constexpr (SignedW) {
+              f01 = vfmaq_f32(f01, vcvtq_f32_s32(c01), vmulq_f32(vxs_a, vzip1q_f32(w0, w0)));
+              f23 = vfmaq_f32(f23, vcvtq_f32_s32(c23), vmulq_f32(vxs_a, vzip2q_f32(w0, w0)));
+              f45 = vfmaq_f32(f45, vcvtq_f32_s32(c45), vmulq_f32(vxs_a, vzip1q_f32(w1, w1)));
+              f67 = vfmaq_f32(f67, vcvtq_f32_s32(c67), vmulq_f32(vxs_a, vzip2q_f32(w1, w1)));
+            } else {
+              const std::int32_t s0 = xsum0[b] << ZpShift;
+              const std::int32_t s1 = xsum1[b] << ZpShift;
+              const int32x4_t xsum_a = {s0, s1, s0, s1};
+
+              f01 = vfmaq_f32(f01, vcvtq_f32_s32(vsubq_s32(c01, xsum_a)), vmulq_f32(vxs_a, vzip1q_f32(w0, w0)));
+              f23 = vfmaq_f32(f23, vcvtq_f32_s32(vsubq_s32(c23, xsum_a)), vmulq_f32(vxs_a, vzip2q_f32(w0, w0)));
+              f45 = vfmaq_f32(f45, vcvtq_f32_s32(vsubq_s32(c45, xsum_a)), vmulq_f32(vxs_a, vzip1q_f32(w1, w1)));
+              f67 = vfmaq_f32(f67, vcvtq_f32_s32(vsubq_s32(c67, xsum_a)), vmulq_f32(vxs_a, vzip2q_f32(w1, w1)));
+            }
           }
 
           if (!last_k) {
@@ -1282,6 +1385,142 @@ void matmulQ2N8K16RangeArm64I8mm(
           x_q_m4 + m0 * K, x_scales + m0 * nb, x_sums2 + m0 * nb, 1, K, w_n8k16, w_scales_t,
           bias, r, std::min(row_end, r + 8), out + m0 * out_stride, out_stride, accum_weight, accum);
     }
+  }
+}
+
+void matmulQ2G16N8K16RangeArm64I8mm(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M < 2) {
+    matmulQ2G16N8K16RangeArm64Dotprod(
+        x_q_m4, x_scales, x_sums16, M, K, w_n8k16, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+  }
+  const std::size_t nb = K / 64;
+  if (M >= 4) {
+    const std::size_t M_even = M & ~std::size_t(1);
+    matmulN8L1TiledI8mm<160, 0, true>(
+        M_even, K, w_n8k16, w_scales_t, row_begin, row_end,
+        unpackQ2G16N8K16BlockI8mm,
+        [&](std::size_t m) noexcept { return x_q_m4 + m * K; },
+        [&](std::size_t m) noexcept { return x_scales + m * nb; },
+        [&](std::size_t) noexcept -> const std::int32_t* { return nullptr; },
+        [&](std::size_t m0, std::size_t r, std::size_t r_lim,
+            float32x4_t f01, float32x4_t f23, float32x4_t f45, float32x4_t f67) noexcept {
+          alignas(16) float tmp[16];
+          vst1q_f32(tmp + 0, f01);
+          vst1q_f32(tmp + 4, f23);
+          vst1q_f32(tmp + 8, f45);
+          vst1q_f32(tmp + 12, f67);
+          for (std::size_t i = 0; i < r_lim; ++i) {
+            const float bv = bias ? bias[r + i] : 0.0f;
+            const float v0 = tmp[i * 2 + 0] + bv;
+            const float v1 = tmp[i * 2 + 1] + bv;
+            float& d0 = out[(m0 + 0) * out_stride + r + i];
+            float& d1 = out[(m0 + 1) * out_stride + r + i];
+            if (accum) { d0 += accum_weight * v0; d1 += accum_weight * v1; }
+            else { d0 = v0; d1 = v1; }
+          }
+        });
+    if ((M & 1) != 0) {
+      const std::size_t last_m = M - 1;
+      matmulQ2G16N8K16RangeArm64Dotprod(
+          x_q_m4 + last_m * K, x_scales + last_m * nb,
+          x_sums16 ? (x_sums16 + last_m * nb * 4) : nullptr,
+          1, K, w_n8k16, w_scales_t, bias, row_begin, row_end,
+          out + last_m * out_stride, out_stride, accum_weight, accum);
+    }
+    return;
+  }
+
+  // Direct M=2..3 path using signed int8 (q - 2) * sub[lane] and vmmlaq_s32 (no x_sums16 needed).
+  const uint8x16_t mask2 = vdupq_n_u8(0x03);
+  const int8x16_t v2 = vdupq_n_s8(2);
+  for (std::size_t r = row_begin; r < row_end; r += 8) {
+    const std::size_t rn = r / 8;
+    const std::size_t r_lim = std::min<std::size_t>(8, row_end - r);
+    const std::uint8_t* wp_base = w_n8k16 + rn * nb * 160;
+    const std::uint16_t* ws_base = w_scales_t + rn * nb * 8;
+    float32x4_t f01 = vdupq_n_f32(0.0f), f23 = vdupq_n_f32(0.0f);
+    float32x4_t f45 = vdupq_n_f32(0.0f), f67 = vdupq_n_f32(0.0f);
+    for (std::size_t b = 0; b < nb; ++b) {
+      const std::uint8_t* blk = wp_base + b * 160;
+      int8x16_t sub_a[4], sub_b[4];
+      for (std::size_t lane = 0; lane < 4; ++lane) {
+        const int8x8_t sv = vld1_s8(reinterpret_cast<const std::int8_t*>(blk + 128 + lane * 8));
+        const int8x16_t sz = vzip1q_s8(vcombine_s8(sv, sv), vcombine_s8(sv, sv));
+        sub_a[lane] = vreinterpretq_s8_s16(vzip1q_s16(vreinterpretq_s16_s8(sz), vreinterpretq_s16_s8(sz)));
+        sub_b[lane] = vreinterpretq_s8_s16(vzip2q_s16(vreinterpretq_s16_s8(sz), vreinterpretq_s16_s8(sz)));
+      }
+      int32x4_t c01 = vdupq_n_s32(0), c23 = vdupq_n_s32(0);
+      int32x4_t c45 = vdupq_n_s32(0), c67 = vdupq_n_s32(0);
+      for (std::size_t g2 = 0; g2 < 4; g2 += 2) {
+        const uint8x16_t qa0 = vld1q_u8(blk + (g2 + 0) * 32 + 0);
+        const uint8x16_t qb0 = vld1q_u8(blk + (g2 + 0) * 32 + 16);
+        const uint8x16_t qa1 = vld1q_u8(blk + (g2 + 1) * 32 + 0);
+        const uint8x16_t qb1 = vld1q_u8(blk + (g2 + 1) * 32 + 16);
+        const int8x16_t sa0 = sub_a[g2 + 0], sb0 = sub_b[g2 + 0];
+        const int8x16_t sa1 = sub_a[g2 + 1], sb1 = sub_b[g2 + 1];
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+          const uint8x16_t qa0_l = (lane == 0) ? vandq_u8(qa0, mask2) : vandq_u8(vshrq_n_u8(qa0, static_cast<int>(lane * 2)), mask2);
+          const uint8x16_t qa1_l = (lane == 0) ? vandq_u8(qa1, mask2) : vandq_u8(vshrq_n_u8(qa1, static_cast<int>(lane * 2)), mask2);
+          const uint8x16_t qb0_l = (lane == 0) ? vandq_u8(qb0, mask2) : vandq_u8(vshrq_n_u8(qb0, static_cast<int>(lane * 2)), mask2);
+          const uint8x16_t qb1_l = (lane == 0) ? vandq_u8(qb1, mask2) : vandq_u8(vshrq_n_u8(qb1, static_cast<int>(lane * 2)), mask2);
+          const int8x16_t wa0 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qa0_l), v2), sa0);
+          const int8x16_t wa1 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qa1_l), v2), sa1);
+          const int8x16_t wb0 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qb0_l), v2), sb0);
+          const int8x16_t wb1 = vmulq_s8(vsubq_s8(vreinterpretq_s8_u8(qb1_l), v2), sb1);
+          const int8x16_t xv = load8Pair(
+              x_q_m4 + 0 * K + b * 64 + lane * 16 + g2 * 4,
+              x_q_m4 + 1 * K + b * 64 + lane * 16 + g2 * 4);
+          c01 = vmmlaq_s32(c01, pairPanelS32Lo(wa0, wa1), xv);
+          c23 = vmmlaq_s32(c23, pairPanelS32Hi(wa0, wa1), xv);
+          c45 = vmmlaq_s32(c45, pairPanelS32Lo(wb0, wb1), xv);
+          c67 = vmmlaq_s32(c67, pairPanelS32Hi(wb0, wb1), xv);
+        }
+      }
+      float32x4_t w0, w1;
+      loadF16x8I8mm(ws_base + b * 8, w0, w1);
+      const float32x4_t vxs = {x_scales[0 * nb + b], x_scales[1 * nb + b], x_scales[0 * nb + b], x_scales[1 * nb + b]};
+      f01 = vfmaq_f32(f01, vcvtq_f32_s32(c01), vmulq_f32(vxs, vzip1q_f32(w0, w0)));
+      f23 = vfmaq_f32(f23, vcvtq_f32_s32(c23), vmulq_f32(vxs, vzip2q_f32(w0, w0)));
+      f45 = vfmaq_f32(f45, vcvtq_f32_s32(c45), vmulq_f32(vxs, vzip1q_f32(w1, w1)));
+      f67 = vfmaq_f32(f67, vcvtq_f32_s32(c67), vmulq_f32(vxs, vzip2q_f32(w1, w1)));
+    }
+    alignas(16) float tmp[16];
+    vst1q_f32(tmp + 0, f01);
+    vst1q_f32(tmp + 4, f23);
+    vst1q_f32(tmp + 8, f45);
+    vst1q_f32(tmp + 12, f67);
+    for (std::size_t i = 0; i < r_lim; ++i) {
+      const float bv = bias ? bias[r + i] : 0.0f;
+      const float v0 = tmp[i * 2 + 0] + bv;
+      const float v1 = tmp[i * 2 + 1] + bv;
+      float& d0 = out[0 * out_stride + r + i];
+      float& d1 = out[1 * out_stride + r + i];
+      if (accum) { d0 += accum_weight * v0; d1 += accum_weight * v1; }
+      else { d0 = v0; d1 = v1; }
+    }
+  }
+  if (M == 3) {
+    matmulQ2G16N8K16RangeArm64Dotprod(
+        x_q_m4 + 2 * K, x_scales + 2 * nb,
+        x_sums16 ? (x_sums16 + 2 * nb * 4) : nullptr,
+        1, K, w_n8k16, w_scales_t, bias, row_begin, row_end,
+        out + 2 * out_stride, out_stride, accum_weight, accum);
   }
 }
 

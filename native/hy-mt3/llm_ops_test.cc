@@ -2236,6 +2236,7 @@ void testQ2G16Kernels() {
       std::vector<float> ref(M * N, 0.0f), out_raw16(M * N, 0.0f), out_raw32(M * N, 0.0f);
       std::vector<float> out_null(M * N, 0.0f), out_n8(M * N, 0.0f), out_n16(M * N, 0.0f);
       compute_ref(xq.data(), xs.data(), M, K, w_q2_g16.data(), ws32.data(), bias.data(), 0, N, ref.data(), 1.0f, false);
+      const std::vector<float> ref_base = ref;
 
       matmulQ2G16Range(xq.data(), xs.data(), xsum16.data(), M, K, w_q2_g16.data(), ws16.data(), true, bias.data(), 0, N, out_raw16.data(), N, 1.0f, false);
       matmulQ2G16Range(xq.data(), xs.data(), xsum16.data(), M, K, w_q2_g16.data(), ws32.data(), false, bias.data(), 0, N, out_raw32.data(), N, 1.0f, false);
@@ -2262,6 +2263,33 @@ void testQ2G16Kernels() {
         assert(std::fabs(ref[i] - out_n8[i]) < tol);
         assert(std::fabs(ref[i] - out_n16[i]) < tol);
       }
+
+      // Unaligned row_begin=3 + accum=true + accum_weight=0.5f parity.
+      std::vector<float> out_ua_b64(M * N, 0.25f), out_ua_n8(M * N, 0.25f), out_ua_n16(M * N, 0.25f);
+      matmulQ2G16Range(xq.data(), xs.data(), nullptr, M, K, w_q2_g16.data(), ws16.data(), true, bias.data(), 3, N, out_ua_b64.data(), N, 0.5f, true);
+      matmulQ2G16N8K16Range(xq.data(), xs.data(), nullptr, M, K, w_n8.data(), ws_n8.data(), bias.data(), 3, N, out_ua_n8.data(), N, 0.5f, true);
+      matmulQ2G16N16K16Range(xq.data(), xs.data(), nullptr, M, K, w_n16.data(), ws_n16.data(), bias.data(), 3, N, out_ua_n16.data(), N, 0.5f, true);
+      for (std::size_t m = 0; m < M; ++m) {
+        for (std::size_t n = 0; n < N; ++n) {
+          const float expected = (n < 3) ? 0.25f : (0.25f + 0.5f * ref_base[m * N + n]);
+          assert(std::fabs(out_ua_b64[m * N + n] - expected) < tol);
+          assert(std::fabs(out_ua_n8[m * N + n] - expected) < tol);
+          assert(std::fabs(out_ua_n16[m * N + n] - expected) < tol);
+        }
+      }
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(MTRAN_LLM_HAVE_ARM64)
+      if (M == 4) {
+        std::vector<float> out_arm_b64(M * N, 0.0f), out_arm_n8(M * N, 0.0f);
+        mtran::hy_mt3::ops::detail::matmulQ2G16RangeArm64(
+            xq.data(), xs.data(), xsum16.data(), M, K, w_q2_g16.data(), ws16.data(), true, bias.data(), 0, N, out_arm_b64.data(), N, 1.0f, false);
+        mtran::hy_mt3::ops::detail::matmulQ2G16N8K16RangeArm64(
+            xq.data(), xs.data(), xsum16.data(), M, K, w_n8.data(), ws_n8.data(), bias.data(), 0, N, out_arm_n8.data(), N, 1.0f, false);
+        for (std::size_t i = 0; i < M * N; ++i) {
+          assert(std::fabs(out_arm_b64[i] - ref_base[i]) < tol);
+          assert(std::fabs(out_arm_n8[i] - ref_base[i]) < tol);
+        }
+      }
+#endif
     }
   }
 
@@ -2478,11 +2506,17 @@ void runArm64Benchmarks() {
   std::vector<std::uint16_t> w_s16(N * nb);
   for (auto& s : w_s16) s = mtran::hy_mt3::gpu::fp32ToFp16(0.05f);
 
-  std::vector<std::uint8_t> w_q4_n8, w_q3_n8, w_q2_n8;
-  std::vector<std::uint16_t> ws_q4_n8, ws_q3_n8, ws_q2_n8;
+  std::vector<std::uint8_t> w_q4_n8, w_q3_n8, w_q2_n8, w_q2g16_n8;
+  std::vector<std::uint16_t> ws_q4_n8, ws_q3_n8, ws_q2_n8, ws_q2g16_n8;
+  std::vector<std::uint8_t> w_q2g16(N * nb * 20);
+  for (std::size_t i = 0; i < N * nb; ++i) {
+    for (std::size_t j = 0; j < 16; ++j) w_q2g16[i * 20 + j] = w_q2[i * 16 + j];
+    for (std::size_t l = 0; l < 4; ++l) w_q2g16[i * 20 + 16 + l] = static_cast<std::uint8_t>(static_cast<std::int8_t>((l & 1) ? 7 : -7));
+  }
   packQ4Block64ToN8K8Eo(w_q4.data(), w_s16.data(), true, N, K, w_q4_n8, ws_q4_n8);
   packQ3Block64ToN8K16(w_q3.data(), w_s16.data(), true, N, K, w_q3_n8, ws_q3_n8);
   packQ2Block64ToN8K16(w_q2.data(), w_s16.data(), true, N, K, w_q2_n8, ws_q2_n8);
+  packQ2G16ToN8K16(w_q2g16.data(), w_s16.data(), true, N, K, w_q2g16_n8, ws_q2g16_n8);
 
   auto bench = [](const char* label, int iters, auto&& fn) {
     fn();
@@ -2522,6 +2556,12 @@ void runArm64Benchmarks() {
     });
     bench("Q2 N8K16 Dispatch (DotProd/I8MM)", iters, [&] {
       matmulQ2N8K16Range(x_m4.data(), xs.data(), xsum2.data(), M, K, w_q2_n8.data(), ws_q2_n8.data(), nullptr, 0, N, out.data(), N);
+    });
+    bench("Q2_G16 N8K16 ARMv8.0 NEON", iters, [&] {
+      mtran::hy_mt3::ops::detail::matmulQ2G16N8K16RangeArm64(x_m4.data(), xs.data(), nullptr, M, K, w_q2g16_n8.data(), ws_q2g16_n8.data(), nullptr, 0, N, out.data(), N, 1.0f, false);
+    });
+    bench("Q2_G16 N8K16 Dispatch (DotProd/I8MM)", iters, [&] {
+      matmulQ2G16N8K16Range(x_m4.data(), xs.data(), nullptr, M, K, w_q2g16_n8.data(), ws_q2g16_n8.data(), nullptr, 0, N, out.data(), N);
     });
   }
 

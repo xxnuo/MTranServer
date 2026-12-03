@@ -966,6 +966,118 @@ void matmulQ2Block64RangeArm64Dotprod(
   }
 }
 
+namespace {
+
+inline const std::int32_t* ensureXSums16Dp(
+    const std::int8_t* x_q_m4,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    std::int32_t* stack_buf,
+    std::size_t stack_cap,
+    std::vector<std::int32_t>& heap_buf) noexcept {
+  if (x_sums16) return x_sums16;
+  const std::size_t nb = K / 64;
+  const std::size_t need = M * nb * 4;
+  std::int32_t* dst = (need <= stack_cap) ? stack_buf : (heap_buf.resize(need), heap_buf.data());
+  for (std::size_t m = 0; m < M; ++m) {
+    const std::int8_t* xm = x_q_m4 + m * K;
+    std::int32_t* dm = dst + m * nb * 4;
+    for (std::size_t b = 0; b < nb; ++b) {
+      const std::int8_t* xb = xm + b * 64;
+      const int16x8_t s01 = vaddq_s16(vpaddlq_s8(vld1q_s8(xb + 0)), vpaddlq_s8(vld1q_s8(xb + 16)));
+      const int16x8_t s23 = vaddq_s16(vpaddlq_s8(vld1q_s8(xb + 32)), vpaddlq_s8(vld1q_s8(xb + 48)));
+      const int32x4_t sums4 = vshlq_n_s32(vpaddlq_s16(vaddq_s16(s01, s23)), 1);
+      vst1q_s32(dm + b * 4, sums4);
+    }
+  }
+  return dst;
+}
+
+template <bool Fp16Scales>
+void matmulQ2G16RangeDpImpl(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2_g16,
+    const void* w_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 20;
+  const uint8x16_t mask2 = vdupq_n_u8(0x03);
+  auto writeOut = [&](std::size_t m, std::size_t r, float v) noexcept {
+    if (bias) v += bias[r];
+    float& dst = out[m * out_stride + r];
+    if (accum) dst += accum_weight * v;
+    else dst = v;
+  };
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q2_g16 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = sums16 + m * nb * 4;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = wq + b * 20;
+        const std::int8_t* sub = reinterpret_cast<const std::int8_t*>(blk + 16);
+        const uint8x16_t p = vld1q_u8(blk);
+        const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(p, mask2));
+        const int8x16_t w1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p, 2), mask2));
+        const int8x16_t w2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p, 4), mask2));
+        const int8x16_t w3 = vreinterpretq_s8_u8(vshrq_n_u8(p, 6));
+        const std::int8_t* xb = xq + b * 64;
+        int32x4_t dg = vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(xb + 0));
+        dg = vdotq_s32(dg, w1, vld1q_s8(xb + 16));
+        dg = vdotq_s32(dg, w2, vld1q_s8(xb + 32));
+        dg = vdotq_s32(dg, w3, vld1q_s8(xb + 48));
+        const int32x4_t diff4 = vsubq_s32(dg, vld1q_s32(xsum + b * 4));
+        const int32x4_t sub4 = {sub[0], sub[1], sub[2], sub[3]};
+        const std::int32_t dot = vaddvq_s32(vmulq_s32(diff4, sub4));
+        acc += static_cast<float>(dot) * (xs[b] * readScaleDp<Fp16Scales>(w_scales, sb + b));
+      }
+      writeOut(m, r, acc);
+    }
+  }
+}
+
+}  // namespace
+
+void matmulQ2G16RangeArm64Dotprod(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q2_g16,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  std::int32_t stack_sums[1024];
+  std::vector<std::int32_t> heap_sums;
+  const std::int32_t* sums16 = ensureXSums16Dp(x_q_m4, x_sums16, M, K, stack_sums, 1024, heap_sums);
+  if (fp16_scales) {
+    matmulQ2G16RangeDpImpl<true>(x_q_m4, x_scales, sums16, M, K, w_q2_g16, w_scales, bias, row_begin, row_end, out, out_stride, accum_weight, accum);
+  } else {
+    matmulQ2G16RangeDpImpl<false>(x_q_m4, x_scales, sums16, M, K, w_q2_g16, w_scales, bias, row_begin, row_end, out, out_stride, accum_weight, accum);
+  }
+}
+
 void matmulQ4N8K8RangeArm64Dotprod(
     const std::int8_t* x_q_eo,
     const float* x_scales,
@@ -1395,6 +1507,121 @@ void matmulQ2N8K16RangeArm64Dotprod(
           const float32x4_t vxs = vdupq_n_f32(x_scales[(m0 + k) * nb + b]);
           af0[k] = vfmaq_f32(af0[k], vcvtq_f32_s32(vsubq_s32(ai0[k], vxsum)), vmulq_f32(w0, vxs));
           af1[k] = vfmaq_f32(af1[k], vcvtq_f32_s32(vsubq_s32(ai1[k], vxsum)), vmulq_f32(w1, vxs));
+        }
+      }
+      for (std::size_t k = 0; k < tm; ++k) store8(m0 + k, r, af0[k], af1[k]);
+    }
+  }
+}
+
+void matmulQ2G16N8K16RangeArm64Dotprod(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums16,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  std::int32_t stack_sums[1024];
+  std::vector<std::int32_t> heap_sums;
+  const std::int32_t* sums16 = ensureXSums16Dp(x_q_m4, x_sums16, M, K, stack_sums, 1024, heap_sums);
+  const uint8x16_t mask2 = vdupq_n_u8(0x03);
+
+  auto store8 = [&](std::size_t m, std::size_t r, float32x4_t v0, float32x4_t v1) noexcept {
+    if (bias) {
+      if (r + 8 <= row_end) {
+        v0 = vaddq_f32(v0, vld1q_f32(bias + r + 0));
+        v1 = vaddq_f32(v1, vld1q_f32(bias + r + 4));
+      } else {
+        alignas(16) float b_arr[8] = {};
+        for (std::size_t i = 0; r + i < row_end; ++i) b_arr[i] = bias[r + i];
+        v0 = vaddq_f32(v0, vld1q_f32(b_arr + 0));
+        v1 = vaddq_f32(v1, vld1q_f32(b_arr + 4));
+      }
+    }
+    if (r + 8 <= row_end) {
+      float* dst = out + m * out_stride + r;
+      if (accum) {
+        const float32x4_t vw = vdupq_n_f32(accum_weight);
+        v0 = vfmaq_f32(vld1q_f32(dst + 0), v0, vw);
+        v1 = vfmaq_f32(vld1q_f32(dst + 4), v1, vw);
+      }
+      vst1q_f32(dst + 0, v0);
+      vst1q_f32(dst + 4, v1);
+    } else {
+      alignas(16) float tmp[8];
+      vst1q_f32(tmp + 0, v0);
+      vst1q_f32(tmp + 4, v1);
+      for (std::size_t i = 0; r + i < row_end; ++i) {
+        float& dst = out[m * out_stride + r + i];
+        if (accum) dst += accum_weight * tmp[i];
+        else dst = tmp[i];
+      }
+    }
+  };
+
+  for (std::size_t r = row_begin; r < row_end; r += 8) {
+    const std::size_t rn = r / 8;
+    const std::uint8_t* wp_base = w_n8k16 + rn * nb * 160;
+    const std::uint16_t* ws_base = w_scales_t + rn * nb * 8;
+    for (std::size_t m0 = 0; m0 < M; m0 += 4) {
+      const std::size_t tm = std::min<std::size_t>(4, M - m0);
+      float32x4_t af0[4], af1[4];
+      for (std::size_t k = 0; k < tm; ++k) {
+        af0[k] = vdupq_n_f32(0.0f);
+        af1[k] = vdupq_n_f32(0.0f);
+      }
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = wp_base + b * 160;
+        int32x4_t ai0[4], ai1[4];
+        for (std::size_t k = 0; k < tm; ++k) {
+          ai0[k] = vdupq_n_s32(0);
+          ai1[k] = vdupq_n_s32(0);
+        }
+        for (std::size_t g = 0; g < 4; ++g) {
+          int32x4_t d0[4], d1[4];
+          for (std::size_t k = 0; k < tm; ++k) {
+            d0[k] = vdupq_n_s32(0);
+            d1[k] = vdupq_n_s32(0);
+          }
+          const uint8x16_t qa = vld1q_u8(blk + g * 32 + 0);
+          const uint8x16_t qb = vld1q_u8(blk + g * 32 + 16);
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            const int8x16_t wa = vreinterpretq_s8_u8(
+                (lane == 0) ? vandq_u8(qa, mask2) : vandq_u8(vshrq_n_u8(qa, static_cast<int>(lane * 2)), mask2));
+            const int8x16_t wb = vreinterpretq_s8_u8(
+                (lane == 0) ? vandq_u8(qb, mask2) : vandq_u8(vshrq_n_u8(qb, static_cast<int>(lane * 2)), mask2));
+            for (std::size_t k = 0; k < tm; ++k) {
+              std::int32_t xv;
+              std::memcpy(&xv, x_q_m4 + (m0 + k) * K + b * 64 + lane * 16 + g * 4, 4);
+              const int8x16_t x_rep = vreinterpretq_s8_s32(vdupq_n_s32(xv));
+              d0[k] = vdotq_s32(d0[k], wa, x_rep);
+              d1[k] = vdotq_s32(d1[k], wb, x_rep);
+            }
+          }
+          const int16x8_t sub16 = vmovl_s8(vld1_s8(reinterpret_cast<const std::int8_t*>(blk + 128 + g * 8)));
+          const int32x4_t sub_lo = vmovl_s16(vget_low_s16(sub16));
+          const int32x4_t sub_hi = vmovl_s16(vget_high_s16(sub16));
+          for (std::size_t k = 0; k < tm; ++k) {
+            const int32x4_t vxsum = vdupq_n_s32(sums16[((m0 + k) * nb + b) * 4 + g]);
+            ai0[k] = vmlaq_s32(ai0[k], vsubq_s32(d0[k], vxsum), sub_lo);
+            ai1[k] = vmlaq_s32(ai1[k], vsubq_s32(d1[k], vxsum), sub_hi);
+          }
+        }
+        float32x4_t w0, w1;
+        loadF16x8Dp(ws_base + b * 8, w0, w1);
+        for (std::size_t k = 0; k < tm; ++k) {
+          const float32x4_t vxs = vdupq_n_f32(x_scales[(m0 + k) * nb + b]);
+          af0[k] = vfmaq_f32(af0[k], vcvtq_f32_s32(ai0[k]), vmulq_f32(w0, vxs));
+          af1[k] = vfmaq_f32(af1[k], vcvtq_f32_s32(ai1[k]), vmulq_f32(w1, vxs));
         }
       }
       for (std::size_t k = 0; k < tm; ++k) store8(m0 + k, r, af0[k], af1[k]);
