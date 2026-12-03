@@ -3655,8 +3655,8 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
   const float eff_moe_thresh = req.moeTopKThreshold < 1.0f ? req.moeTopKThreshold : moe_topk_threshold_;
   const int eff_moe_min_k = req.moeMinTopK > 0 ? req.moeMinTopK : moe_min_topk_;
   const int eff_exit_layer = req.exitLayer > 0 ? req.exitLayer : default_exit_layer_;
-  const float eff_max_mean_gap = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MAX_MEAN_GAP", 1.85f));
-  const float eff_min_tgt_prob = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MIN_TGT_PROB", 0.004f));
+  const float eff_max_mean_gap = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MAX_MEAN_GAP", 1.65f));
+  const float eff_min_tgt_prob = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MIN_TGT_PROB", 0.020f));
   const std::size_t cfg_screen_len = static_cast<std::size_t>(std::max(0, readEnvInt("MTRAN_LLM_LM_SCREEN_LEN", 0)));
 
   std::vector<std::vector<std::int32_t>> eff_prefixes(B);
@@ -3879,7 +3879,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
     const float gap = std::max(0.0f, raw_diff);
     const float implied_prob = max_p * std::exp(-gap);
     const double next_mean_gap =
-        (slot_cum_gap[item_idx] + static_cast<double>(gap)) / static_cast<double>(slot_spec_accepted[item_idx] + 4);
+        (slot_cum_gap[item_idx] + static_cast<double>(gap)) / static_cast<double>(slot_spec_accepted[item_idx] + 2);
     if (implied_prob < eff_min_tgt_prob || next_mean_gap > static_cast<double>(eff_max_mean_gap)) {
       slot_consec_nonexact[item_idx] = 0;
       return false;
