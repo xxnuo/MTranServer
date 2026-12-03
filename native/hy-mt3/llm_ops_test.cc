@@ -1376,7 +1376,7 @@ void testQ3AndN16Kernels() {
   // Shortlist N16K8 LM head vs N8K8 LM head.
   {
     const std::size_t H = 256;
-    const std::size_t V = 96;
+    const std::size_t V = 640;
     const std::size_t nb = H / 64;
     std::vector<std::uint8_t> lm_q4(V * (H / 2));
     std::vector<float> lm_scales(V * nb);
@@ -1385,7 +1385,7 @@ void testQ3AndN16Kernels() {
       s = mtran::hy_mt3::gpu::fp16ToFp32(mtran::hy_mt3::gpu::fp32ToFp16(0.02f + std::abs(fdist(rng)) * 0.03f));
     }
 
-    const std::size_t num_rows = 4;
+    const std::size_t num_rows = 18;  // > 16 -> exercises flattened (rt, c) multi-row tile dispatch.
     std::vector<std::vector<float>> rows_fp32(num_rows, std::vector<float>(H));
     std::vector<std::vector<std::int8_t>> rows_q(num_rows, std::vector<std::int8_t>(H));
     std::vector<std::vector<float>> rows_sc(num_rows, std::vector<float>(nb));
@@ -1401,7 +1401,7 @@ void testQ3AndN16Kernels() {
     for (std::size_t r = 0; r < num_rows; ++r) {
       for (std::size_t h = 0; h < H; ++h) rows_fp32[r][h] = fdist(rng);
       quantizeRowBlock64EvenOdd(rows_fp32[r].data(), H, rows_q[r].data(), rows_sc[r].data(), rows_s8[r].data());
-      rows_pen[r][0] = (std::uint64_t{1} << (r * 9 + 3));
+      rows_pen[r][0] = (std::uint64_t{1} << ((r * 9 + 3) & 63u));
       rp32[r] = rows_fp32[r].data();
       rpq[r] = rows_q[r].data();
       rps[r] = rows_sc[r].data();
@@ -1410,23 +1410,25 @@ void testQ3AndN16Kernels() {
     }
 
     std::vector<std::int32_t> shortlist;
-    for (std::int32_t id = 1; id < 90; id += 3) shortlist.push_back(id);  // 30 entries -> 1 N16 + 14 tail
+    for (std::int32_t id = 1; id < 600; id += 2) shortlist.push_back(id);  // 300 entries -> > 256 adaptive chunk + N16 tail
     std::vector<std::uint8_t> pq8, pq16;
     std::vector<std::uint16_t> ps8, ps16;
     packQ4ShortlistToN8K8Eo(lm_q4.data(), lm_scales.data(), shortlist.data(), shortlist.size(), H, pq8, ps8);
     packQ4ShortlistToN16K8Eo(lm_q4.data(), lm_scales.data(), shortlist.data(), shortlist.size(), H, pq16, ps16);
 
-    std::vector<std::int32_t> draft_ids{1, 10, 22, 40};
+    std::vector<std::int32_t> draft_ids(num_rows);
+    for (std::size_t r = 0; r < num_rows; ++r) draft_ids[r] = shortlist[(r * 3) % shortlist.size()];
     std::vector<std::int32_t> tok8(num_rows), tok16(num_rows);
     std::vector<float> max8(num_rows), max16(num_rows), tgt8(num_rows), tgt16(num_rows), p8(num_rows), p16(num_rows);
+    ParallelInvoker par{nullptr, threadPoolRun};
     shortlistLmHeadN8K8Quantized(
         rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), num_rows,
         lm_q4.data(), lm_scales.data(), pq8.data(), ps8.data(), H, V, shortlist.data(), shortlist.size(),
-        1.12f, tok8.data(), {}, draft_ids.data(), max8.data(), tgt8.data(), p8.data());
+        1.12f, tok8.data(), par, draft_ids.data(), max8.data(), tgt8.data(), p8.data());
     shortlistLmHeadN16K8Quantized(
         rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), num_rows,
         lm_q4.data(), lm_scales.data(), pq16.data(), ps16.data(), H, V, shortlist.data(), shortlist.size(),
-        1.12f, tok16.data(), {}, draft_ids.data(), max16.data(), tgt16.data(), p16.data());
+        1.12f, tok16.data(), par, draft_ids.data(), max16.data(), tgt16.data(), p16.data());
     for (std::size_t r = 0; r < num_rows; ++r) {
       assert(tok8[r] == tok16[r]);
       assert(std::fabs(max8[r] - max16[r]) < 1e-4f);
@@ -1667,8 +1669,8 @@ void maybeRunMicrobench() {
   packQ2Block64ToN16K16(w_q2.data(), w_sc16.data(), true, N, K, q2_n16, s2_n16);
 
   std::cout << "\n[BENCH] backend=" << llmBackend() << " N=" << N << " K=" << K << "\n";
-  for (std::size_t M : {std::size_t{1}, std::size_t{16}, std::size_t{64}}) {
-    const int iters = M == 1 ? 80 : (M == 16 ? 25 : 10);
+  for (std::size_t M : {std::size_t{1}, std::size_t{4}, std::size_t{16}, std::size_t{64}}) {
+    const int iters = M == 1 ? 80 : (M == 4 ? 40 : (M == 16 ? 25 : 10));
     const double us_q4_n8 = time_us(iters, [&] {
       matmulQ4N8K8Range(x_q_eo.data(), x_sc.data(), x_s8.data(), M, K, q4_n8.data(), s4_n8.data(), bias.data(), 0, N, out.data(), N);
     });
@@ -1730,6 +1732,70 @@ void maybeRunMicrobench() {
     swigluQuantizeBlock64Mod4(res.data(), br.data(), 6912, x_q_m4.data(), x_sc.data(), x_s2.data());
   });
   std::cout << "  Fused: SkipRmsMod4(2560)=" << us_srms << "us SwiGLUMod4(6912)=" << us_swig << "us\n";
+
+  // Multi-row LM head shortlist bench (M=16, V_short=4096, K=2560)
+  {
+    constexpr std::size_t Vlm = 4096;
+    constexpr std::size_t Mlm = 16;
+    std::vector<std::uint8_t> lm_q4(Vlm * (K / 2), 0x5Au);
+    std::vector<float> lm_sc(Vlm * nb, 0.02f);
+    std::vector<std::int32_t> sl(Vlm);
+    for (std::size_t i = 0; i < Vlm; ++i) sl[i] = static_cast<std::int32_t>(i);
+    std::vector<std::uint8_t> lm_n8, lm_n16;
+    std::vector<std::uint16_t> lms_n8, lms_n16;
+    packQ4ShortlistToN8K8Eo(lm_q4.data(), lm_sc.data(), sl.data(), Vlm, K, lm_n8, lms_n8);
+    packQ4ShortlistToN16K8Eo(lm_q4.data(), lm_sc.data(), sl.data(), Vlm, K, lm_n16, lms_n16);
+    std::vector<const float*> rp32(Mlm), rps(Mlm);
+    std::vector<const std::int8_t*> rpq(Mlm);
+    std::vector<const std::int32_t*> rpsum(Mlm), rpex(Mlm, nullptr);
+    std::vector<const std::uint64_t*> rppen(Mlm, nullptr);
+    std::vector<std::size_t> rexcnt(Mlm, 0);
+    std::vector<std::int32_t> toks(Mlm);
+    for (std::size_t i = 0; i < Mlm; ++i) {
+      rp32[i] = x.data() + i * K;
+      rpq[i] = x_q_eo.data() + i * K;
+      rps[i] = x_sc.data() + i * nb;
+      rpsum[i] = x_s8.data() + i * nb;
+    }
+    const double us_lm_n8 = time_us(10, [&] {
+      shortlistLmHeadN8K8Quantized(
+          rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), Mlm,
+          lm_q4.data(), lm_sc.data(), lm_n8.data(), lms_n8.data(), K, Vlm, sl.data(), Vlm, 1.0f, toks.data());
+    });
+    const double us_lm_n16 = time_us(10, [&] {
+      shortlistLmHeadN16K8Quantized(
+          rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), Mlm,
+          lm_q4.data(), lm_sc.data(), lm_n16.data(), lms_n16.data(), K, Vlm, sl.data(), Vlm, 1.0f, toks.data());
+    });
+    ParallelInvoker par{nullptr, threadPoolRun};
+    const double us_lm_n8_mt = time_us(10, [&] {
+      shortlistLmHeadN8K8Quantized(
+          rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), Mlm,
+          lm_q4.data(), lm_sc.data(), lm_n8.data(), lms_n8.data(), K, Vlm, sl.data(), Vlm, 1.0f, toks.data(), par);
+    });
+    const double us_lm_n16_mt = time_us(10, [&] {
+      shortlistLmHeadN16K8Quantized(
+          rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), Mlm,
+          lm_q4.data(), lm_sc.data(), lm_n16.data(), lms_n16.data(), K, Vlm, sl.data(), Vlm, 1.0f, toks.data(), par);
+    });
+    std::vector<std::uint8_t> q4_n8_m4, q4_n16_m4;
+    std::vector<std::uint16_t> s4_n8_m4, s4_n16_m4;
+    packQ4Block64ToN8K8Eo(w_q4.data(), w_sc16.data(), true, 768, 2048, q4_n8_m4, s4_n8_m4);
+    packQ4Block64ToN16K8Eo(w_q4.data(), w_sc16.data(), true, 768, 2048, q4_n16_m4, s4_n16_m4);
+    const double us_q4_b64_m4 = time_us(40, [&] {
+      matmulQ4Block64Range(x_q_eo.data(), x_sc.data(), x_s8.data(), 4, 2048, w_q4.data(), w_sc16.data(), true, bias.data(), 0, 768, out.data(), 768);
+    });
+    const double us_q4_n8_m4 = time_us(40, [&] {
+      matmulQ4N8K8Range(x_q_eo.data(), x_sc.data(), x_s8.data(), 4, 2048, q4_n8_m4.data(), s4_n8_m4.data(), bias.data(), 0, 768, out.data(), 768);
+    });
+    const double us_q4_n16_m4 = time_us(40, [&] {
+      matmulQ4N16K8Range(x_q_eo.data(), x_sc.data(), x_s8.data(), 4, 2048, q4_n16_m4.data(), s4_n16_m4.data(), bias.data(), 0, 768, out.data(), 768);
+    });
+    std::cout << "  M4_768x2048: Q4_Block64=" << us_q4_b64_m4 << "us Q4_N8K8=" << us_q4_n8_m4
+              << "us Q4_N16K8=" << us_q4_n16_m4 << "us\n";
+    std::cout << "  LMHead(M=16,N=4096,K=2560): 1T N8K8=" << us_lm_n8 << "us N16K8=" << us_lm_n16
+              << "us | 4T N8K8=" << us_lm_n8_mt << "us N16K8=" << us_lm_n16_mt << "us\n";
+  }
 }
 
 void testHwHelpersAndQ3AndInt8Kv() {

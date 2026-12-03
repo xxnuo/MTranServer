@@ -1761,72 +1761,69 @@ void shortlistLmHeadQuantizedCore(
   };
   constexpr std::size_t kTopRefine = 16;
   constexpr std::size_t kSubChunk = 256;
-  constexpr std::size_t kVocabChunk = 4096;  // Multiple of 8 & 256 -> <= 30 chunks for 120k vocab.
-  const std::size_t num_chunks = (count + kVocabChunk - 1) / kVocabChunk;
+  constexpr std::size_t kVocabChunkMax = 4096;  // Multiple of 8 & 256 -> <= 30 chunks for 120k vocab.
+  // Adaptive vocab chunking: <=8k shortlists use 256-row chunks (multiples of 16 & 256) so all workers stay busy.
+  const std::size_t vocab_chunk = (par.run && count <= 8192)
+      ? kSubChunk
+      : ((par.run && count <= 32768) ? std::size_t(1024) : kVocabChunkMax);
+  const std::size_t num_chunks = (count + vocab_chunk - 1) / vocab_chunk;
+  const std::size_t num_r_tiles = (num_rows + 15) / 16;
 
-  for (std::size_t r0 = 0; r0 < num_rows; r0 += 16) {
+  std::vector<TopCand> chunk_top(num_r_tiles * num_chunks * 16 * kTopRefine);
+  std::vector<ChunkSoftmax> chunk_sm(calc_prob ? (num_r_tiles * num_chunks * 16) : 0);
+
+  par.parallelFor(num_r_tiles * num_chunks, [&](std::size_t task_idx) {
+    const std::size_t rt = task_idx / num_chunks;
+    const std::size_t c = task_idx % num_chunks;
+    const std::size_t r0 = rt * 16;
     const std::size_t K_tile = std::min<std::size_t>(16, num_rows - r0);
-    std::vector<TopCand> chunk_top(num_chunks * K_tile * kTopRefine);
-    std::vector<ChunkSoftmax> chunk_sm(calc_prob ? (num_chunks * K_tile) : 0);
+    const std::size_t c_begin = c * vocab_chunk;
+    const std::size_t c_end = std::min(count, c_begin + vocab_chunk);
+    const std::size_t tile_base = (rt * num_chunks + c) * 16;
 
-    par.parallelFor(num_chunks, [&](std::size_t c) {
-      const std::size_t c_begin = c * kVocabChunk;
-      const std::size_t c_end = std::min(count, c_begin + kVocabChunk);
+    std::size_t local_n[16] = {};
+    float min_top[16];
+    std::size_t min_pos[16] = {};
+    float sm_m[16];
+    float sm_l[16];
+    for (std::size_t k = 0; k < K_tile; ++k) {
+      min_top[k] = -std::numeric_limits<float>::infinity();
+      sm_m[k] = -1e30f;
+      sm_l[k] = 0.0f;
+    }
 
-      std::size_t local_n[16] = {};
-      float min_top[16];
-      std::size_t min_pos[16] = {};
-      float sm_m[16];
-      float sm_l[16];
+    for (std::size_t sub = c_begin; sub < c_end; sub += kSubChunk) {
+      const std::size_t sub_end = std::min(c_end, sub + kSubChunk);
+      const std::size_t len = sub_end - sub;
+      alignas(64) float logits[16 * kSubChunk];
+      score_tile_fn(
+          row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, sub, sub_end, logits, kSubChunk);
+
       for (std::size_t k = 0; k < K_tile; ++k) {
-        min_top[k] = -std::numeric_limits<float>::infinity();
-        sm_m[k] = -1e30f;
-        sm_l[k] = 0.0f;
-      }
-
-      for (std::size_t sub = c_begin; sub < c_end; sub += kSubChunk) {
-        const std::size_t sub_end = std::min(c_end, sub + kSubChunk);
-        const std::size_t len = sub_end - sub;
-        alignas(64) float logits[16 * kSubChunk];
-        score_tile_fn(
-            row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, sub, sub_end, logits, kSubChunk);
-
-        for (std::size_t k = 0; k < K_tile; ++k) {
-          TopCand* local = chunk_top.data() + (c * K_tile + k) * kTopRefine;
-          const float* kl = logits + k * kSubChunk;
-          float cm = sm_m[k];
-          float cl = sm_l[k];
-          for (std::size_t off = 0; off < len; ++off) {
-            const std::size_t idx = sub + off;
-            const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
-            float score = kl[off];
-            if (isPenalized(r0 + k, v)) score = applyRepPenalty(score, repetition_penalty);
-            if (calc_prob && score > -1e29f) {
-              if (score > cm) {
-                const float diff = cm - score;
-                cl = (diff >= -30.0f) ? (cl * std::exp(diff) + 1.0f) : 1.0f;
-                cm = score;
-              } else {
-                const float diff = score - cm;
-                if (diff >= -30.0f) {
-                  cl += std::exp(diff);
-                }
+        TopCand* local = chunk_top.data() + (tile_base + k) * kTopRefine;
+        const float* kl = logits + k * kSubChunk;
+        float cm = sm_m[k];
+        float cl = sm_l[k];
+        for (std::size_t off = 0; off < len; ++off) {
+          const std::size_t idx = sub + off;
+          const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+          float score = kl[off];
+          if (isPenalized(r0 + k, v)) score = applyRepPenalty(score, repetition_penalty);
+          if (calc_prob && score > -1e29f) {
+            if (score > cm) {
+              const float diff = cm - score;
+              cl = (diff >= -30.0f) ? (cl * std::exp(diff) + 1.0f) : 1.0f;
+              cm = score;
+            } else {
+              const float diff = score - cm;
+              if (diff >= -30.0f) {
+                cl += std::exp(diff);
               }
             }
-            if (local_n[k] < kTopRefine) {
-              local[local_n[k]++] = {score, idx};
-              if (local_n[k] == kTopRefine) {
-                min_pos[k] = 0;
-                min_top[k] = local[0].score;
-                for (std::size_t t = 1; t < kTopRefine; ++t) {
-                  if (local[t].score < min_top[k]) {
-                    min_top[k] = local[t].score;
-                    min_pos[k] = t;
-                  }
-                }
-              }
-            } else if (score > min_top[k]) {
-              local[min_pos[k]] = {score, idx};
+          }
+          if (local_n[k] < kTopRefine) {
+            local[local_n[k]++] = {score, idx};
+            if (local_n[k] == kTopRefine) {
               min_pos[k] = 0;
               min_top[k] = local[0].score;
               for (std::size_t t = 1; t < kTopRefine; ++t) {
@@ -1836,23 +1833,37 @@ void shortlistLmHeadQuantizedCore(
                 }
               }
             }
+          } else if (score > min_top[k]) {
+            local[min_pos[k]] = {score, idx};
+            min_pos[k] = 0;
+            min_top[k] = local[0].score;
+            for (std::size_t t = 1; t < kTopRefine; ++t) {
+              if (local[t].score < min_top[k]) {
+                min_top[k] = local[t].score;
+                min_pos[k] = t;
+              }
+            }
           }
-          sm_m[k] = cm;
-          sm_l[k] = cl;
         }
+        sm_m[k] = cm;
+        sm_l[k] = cl;
       }
-      if (calc_prob) {
-        for (std::size_t k = 0; k < K_tile; ++k) {
-          chunk_sm[c * K_tile + k] = {sm_m[k], sm_l[k]};
-        }
+    }
+    if (calc_prob) {
+      for (std::size_t k = 0; k < K_tile; ++k) {
+        chunk_sm[tile_base + k] = {sm_m[k], sm_l[k]};
       }
-    });
+    }
+  });
 
+  for (std::size_t rt = 0; rt < num_r_tiles; ++rt) {
+    const std::size_t r0 = rt * 16;
+    const std::size_t K_tile = std::min<std::size_t>(16, num_rows - r0);
     for (std::size_t k = 0; k < K_tile; ++k) {
       std::vector<TopCand> merged;
       merged.reserve(num_chunks * kTopRefine);
       for (std::size_t c = 0; c < num_chunks; ++c) {
-        const TopCand* local = chunk_top.data() + (c * K_tile + k) * kTopRefine;
+        const TopCand* local = chunk_top.data() + ((rt * num_chunks + c) * 16 + k) * kTopRefine;
         for (std::size_t t = 0; t < kTopRefine; ++t) {
           if (local[t].idx != std::numeric_limits<std::size_t>::max()) merged.push_back(local[t]);
         }
@@ -1883,11 +1894,11 @@ void shortlistLmHeadQuantizedCore(
       if (calc_prob) {
         float g_max = -1e30f;
         for (std::size_t c = 0; c < num_chunks; ++c) {
-          g_max = std::max(g_max, chunk_sm[c * K_tile + k].m);
+          g_max = std::max(g_max, chunk_sm[(rt * num_chunks + c) * 16 + k].m);
         }
         double g_sum = 0.0;
         for (std::size_t c = 0; c < num_chunks; ++c) {
-          const auto& st = chunk_sm[c * K_tile + k];
+          const auto& st = chunk_sm[(rt * num_chunks + c) * 16 + k];
           if (st.l > 0.0f) {
             const float diff = st.m - g_max;
             if (diff >= -30.0f) {

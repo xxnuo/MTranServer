@@ -1717,21 +1717,13 @@ void matmulQ4N16K8RangeAvx512(
     return;
   }
 
-  // M > 6: L1/L2 cache-blocked M-tiled GEMM (Tm=12, Kb=16 blocks = 8KB W + 12KB X in L1d).
+  constexpr std::size_t kMBlk = 36;
+  constexpr std::size_t kKb = 16;
   for (std::size_t r = row_begin; r < row_end; r += 16) {
     const std::size_t rn = r / 16;
     const std::uint8_t* wp = w_n16k8 + rn * nb * 512;
     const std::uint16_t* ws = w_scales_t + rn * nb * 16;
-    if (M <= 12 || nb <= 16) {
-      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-        const std::size_t tm = std::min<std::size_t>(12, M - m0);
-        dispatchM12(tm, [&]<std::size_t Tm>() {
-          runQ4N16K8Micro<Tm, true>(x_q_eo, x_scales, x_sums8, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
-        });
-      }
-    } else {
-      constexpr std::size_t kMBlk = 64;
-      constexpr std::size_t kKb = 16;
+    if (nb > kKb) {
       for (std::size_t m_outer = 0; m_outer < M; m_outer += kMBlk) {
         const std::size_t m_cnt = std::min<std::size_t>(kMBlk, M - m_outer);
         alignas(64) float acc_buf[kMBlk][16] = {};
@@ -1747,6 +1739,13 @@ void matmulQ4N16K8RangeAvx512(
         for (std::size_t mk = 0; mk < m_cnt; ++mk) {
           store16Avx512(m_outer + mk, r, row_end, bias, out, out_stride, accum_weight, accum, _mm512_load_ps(acc_buf[mk]));
         }
+      }
+    } else {
+      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+        const std::size_t tm = std::min<std::size_t>(12, M - m0);
+        dispatchM12(tm, [&]<std::size_t Tm>() {
+          runQ4N16K8Micro<Tm, true>(x_q_eo, x_scales, x_sums8, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
+        });
       }
     }
   }
@@ -1813,20 +1812,13 @@ inline void matmulQ2OrQ3N16K16RangeAvx512Impl(
     return;
   }
 
+  constexpr std::size_t kMBlk = 36;
+  constexpr std::size_t kKb = 16;
   for (std::size_t r = row_begin; r < row_end; r += 16) {
     const std::size_t rn = r / 16;
     const std::uint8_t* wp = w_n16k16 + rn * nb * blk_bytes;
     const std::uint16_t* ws = w_scales_t + rn * nb * 16;
-    if (M <= 12 || nb <= 16) {
-      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-        const std::size_t tm = std::min<std::size_t>(12, M - m0);
-        dispatchM12(tm, [&]<std::size_t Tm>() {
-          runQ2OrQ3N16K16Micro<Tm, true, Bits>(x_q_m4, x_scales, x_sums2, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
-        });
-      }
-    } else {
-      constexpr std::size_t kMBlk = 64;
-      constexpr std::size_t kKb = 16;
+    if (nb > kKb) {
       for (std::size_t m_outer = 0; m_outer < M; m_outer += kMBlk) {
         const std::size_t m_cnt = std::min<std::size_t>(kMBlk, M - m_outer);
         alignas(64) float acc_buf[kMBlk][16] = {};
@@ -1842,6 +1834,13 @@ inline void matmulQ2OrQ3N16K16RangeAvx512Impl(
         for (std::size_t mk = 0; mk < m_cnt; ++mk) {
           store16Avx512(m_outer + mk, r, row_end, bias, out, out_stride, accum_weight, accum, _mm512_load_ps(acc_buf[mk]));
         }
+      }
+    } else {
+      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+        const std::size_t tm = std::min<std::size_t>(12, M - m0);
+        dispatchM12(tm, [&]<std::size_t Tm>() {
+          runQ2OrQ3N16K16Micro<Tm, true, Bits>(x_q_m4, x_scales, x_sums2, K, nb, m0, 0, nb, wp, ws, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
+        });
       }
     }
   }
@@ -1889,6 +1888,160 @@ inline void store8Avx512(
   }
 }
 
+template <std::size_t Tm, bool WriteDirect>
+inline void runQ4N8K8DualMicroAvx512(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t K,
+    std::size_t nb,
+    std::size_t m0,
+    std::size_t b_begin,
+    std::size_t b_end,
+    const std::uint8_t* wp0,
+    const std::uint8_t* wp1,
+    const std::uint16_t* ws0,
+    const std::uint16_t* ws1,
+    float acc_buf[][16],
+    std::size_t buf_off,
+    std::size_t r,
+    std::size_t row_end,
+    const float* bias,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const __m512i mask_lo = _mm512_set1_epi8(0x0F);
+  __m512 af[Tm];
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (WriteDirect) af[k] = _mm512_setzero_ps();
+    else af[k] = _mm512_load_ps(acc_buf[buf_off + k]);
+  }
+  for (std::size_t b = b_begin; b < b_end; ++b) {
+    const std::uint8_t* p0 = wp0 + b * 256;
+    const std::uint8_t* p1 = wp1 + b * 256;
+    if (b + 2 < b_end) {
+      _mm_prefetch(reinterpret_cast<const char*>(wp0 + (b + 2) * 256), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(wp1 + (b + 2) * 256), _MM_HINT_T0);
+    }
+    __m512i ai[Tm];
+    for (std::size_t k = 0; k < Tm; ++k) ai[k] = _mm512_setzero_si512();
+    for (std::size_t g = 0; g < 8; ++g) {
+      const __m512i q = _mm512_inserti64x4(
+          _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32))),
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + g * 32)), 1);
+      const __m512i we = _mm512_and_si512(q, mask_lo);
+      for (std::size_t k = 0; k < Tm; ++k) {
+        std::int32_t ve;
+        std::memcpy(&ve, x_q_eo + (m0 + k) * K + b * 64 + g * 4, 4);
+        ai[k] = _mm512_dpbusd_epi32(ai[k], we, _mm512_set1_epi32(ve));
+      }
+      const __m512i wo = _mm512_and_si512(_mm512_srli_epi16(q, 4), mask_lo);
+      for (std::size_t k = 0; k < Tm; ++k) {
+        std::int32_t vo;
+        std::memcpy(&vo, x_q_eo + (m0 + k) * K + b * 64 + 32 + g * 4, 4);
+        ai[k] = _mm512_dpbusd_epi32(ai[k], wo, _mm512_set1_epi32(vo));
+      }
+    }
+    const __m256i hs = _mm256_set_m128i(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws1 + b * 8)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws0 + b * 8)));
+    const __m512 vws = _mm512_cvtph_ps(hs);
+    for (std::size_t k = 0; k < Tm; ++k) {
+      const __m512i vxsum = _mm512_set1_epi32(x_sums8[(m0 + k) * nb + b]);
+      const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
+      const __m512 f = _mm512_cvtepi32_ps(_mm512_sub_epi32(ai[k], vxsum));
+      af[k] = _mm512_fmadd_ps(f, _mm512_mul_ps(vws, vxs), af[k]);
+    }
+  }
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (WriteDirect) store16Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+    else _mm512_store_ps(acc_buf[buf_off + k], af[k]);
+  }
+}
+
+template <std::size_t Tm, bool WriteDirect, int Bits>
+inline void runQ2OrQ3N8K16DualMicroAvx512(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t K,
+    std::size_t nb,
+    std::size_t m0,
+    std::size_t b_begin,
+    std::size_t b_end,
+    const std::uint8_t* wp0,
+    const std::uint8_t* wp1,
+    const std::uint16_t* ws0,
+    const std::uint16_t* ws1,
+    float acc_buf[][16],
+    std::size_t buf_off,
+    std::size_t r,
+    std::size_t row_end,
+    const float* bias,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  constexpr std::size_t blk_bytes = (Bits == 3) ? 192 : 128;
+  const __m512i mask2 = _mm512_set1_epi8(0x03);
+  const __m512i vfour = _mm512_set1_epi8(0x04);
+  __m512 af[Tm];
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (WriteDirect) af[k] = _mm512_setzero_ps();
+    else af[k] = _mm512_load_ps(acc_buf[buf_off + k]);
+  }
+  for (std::size_t b = b_begin; b < b_end; ++b) {
+    const std::uint8_t* p0 = wp0 + b * blk_bytes;
+    const std::uint8_t* p1 = wp1 + b * blk_bytes;
+    if (b + 2 < b_end) {
+      _mm_prefetch(reinterpret_cast<const char*>(wp0 + (b + 2) * blk_bytes), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(wp1 + (b + 2) * blk_bytes), _MM_HINT_T0);
+    }
+    __m512i ai[Tm];
+    for (std::size_t k = 0; k < Tm; ++k) ai[k] = _mm512_setzero_si512();
+    const std::uint8_t* hi0 = p0 + 128;
+    const std::uint8_t* hi1 = p1 + 128;
+    for (std::size_t g = 0; g < 4; ++g) {
+      const __m512i q = _mm512_inserti64x4(
+          _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32))),
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + g * 32)), 1);
+      for (std::size_t lane = 0; lane < 4; ++lane) {
+        __m512i w = (lane == 0)
+            ? _mm512_and_si512(q, mask2)
+            : _mm512_and_si512(_mm512_srli_epi16(q, static_cast<int>(lane * 2)), mask2);
+        if constexpr (Bits == 3) {
+          std::uint32_t m_lo = 0, m_hi = 0;
+          std::memcpy(&m_lo, hi0 + g * 16 + lane * 4, 4);
+          std::memcpy(&m_hi, hi1 + g * 16 + lane * 4, 4);
+          const __mmask64 km = static_cast<__mmask64>(m_lo) | (static_cast<__mmask64>(m_hi) << 32);
+          w = _mm512_mask_add_epi8(w, km, w, vfour);
+        }
+        for (std::size_t k = 0; k < Tm; ++k) {
+          std::int32_t vx;
+          std::memcpy(&vx, x_q_m4 + (m0 + k) * K + b * 64 + lane * 16 + g * 4, 4);
+          ai[k] = _mm512_dpbusd_epi32(ai[k], w, _mm512_set1_epi32(vx));
+        }
+      }
+    }
+    const __m256i hs = _mm256_set_m128i(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws1 + b * 8)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws0 + b * 8)));
+    const __m512 vws = _mm512_cvtph_ps(hs);
+    for (std::size_t k = 0; k < Tm; ++k) {
+      __m512i vxsum = _mm512_set1_epi32(x_sums2[(m0 + k) * nb + b]);
+      if constexpr (Bits == 3) vxsum = _mm512_slli_epi32(vxsum, 1);
+      const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
+      const __m512 f = _mm512_cvtepi32_ps(_mm512_sub_epi32(ai[k], vxsum));
+      af[k] = _mm512_fmadd_ps(f, _mm512_mul_ps(vws, vxs), af[k]);
+    }
+  }
+  for (std::size_t k = 0; k < Tm; ++k) {
+    if constexpr (WriteDirect) store16Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+    else _mm512_store_ps(acc_buf[buf_off + k], af[k]);
+  }
+}
+
 }  // namespace
 
 void matmulQ4N8K8RangeAvx512(
@@ -1897,8 +2050,9 @@ void matmulQ4N8K8RangeAvx512(
     const float* bias, std::size_t row_begin, std::size_t row_end,
     float* out, std::size_t out_stride, float accum_weight, bool accum) noexcept {
   const std::size_t nb = K / 64;
-  const __m512i mask_lo = _mm512_set1_epi8(0x0F);
   const __m256i mask_lo256 = _mm256_set1_epi8(0x0F);
+  constexpr std::size_t kMBlk = 36;
+  constexpr std::size_t kKb = 16;
 
   std::size_t r = row_begin;
   for (; r + 16 <= row_end; r += 16) {
@@ -1907,57 +2061,39 @@ void matmulQ4N8K8RangeAvx512(
     const std::uint8_t* wp1 = wp0 + nb * 256;
     const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
     const std::uint16_t* ws1 = ws0 + nb * 8;
-    for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-      const std::size_t tm = std::min<std::size_t>(12, M - m0);
-      dispatchM12(tm, [&]<std::size_t Tm>() {
-        __m512 af[Tm];
-        for (std::size_t k = 0; k < Tm; ++k) af[k] = _mm512_setzero_ps();
-        for (std::size_t b = 0; b < nb; ++b) {
-          const std::uint8_t* p0 = wp0 + b * 256;
-          const std::uint8_t* p1 = wp1 + b * 256;
-          __m512i ai[Tm];
-          for (std::size_t k = 0; k < Tm; ++k) ai[k] = _mm512_setzero_si512();
-          for (std::size_t g = 0; g < 8; ++g) {
-            const __m512i q = _mm512_inserti64x4(
-                _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32))),
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + g * 32)), 1);
-            const __m512i we = _mm512_and_si512(q, mask_lo);
-            for (std::size_t k = 0; k < Tm; ++k) {
-              std::int32_t ve;
-              std::memcpy(&ve, x_q_eo + (m0 + k) * K + b * 64 + g * 4, 4);
-              ai[k] = _mm512_dpbusd_epi32(ai[k], we, _mm512_set1_epi32(ve));
-            }
-            const __m512i wo = _mm512_and_si512(_mm512_srli_epi16(q, 4), mask_lo);
-            for (std::size_t k = 0; k < Tm; ++k) {
-              std::int32_t vo;
-              std::memcpy(&vo, x_q_eo + (m0 + k) * K + b * 64 + 32 + g * 4, 4);
-              ai[k] = _mm512_dpbusd_epi32(ai[k], wo, _mm512_set1_epi32(vo));
-            }
-          }
-          const __m256i hs = _mm256_set_m128i(
-              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws1 + b * 8)),
-              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws0 + b * 8)));
-          const __m512 vws = _mm512_cvtph_ps(hs);
-          for (std::size_t k = 0; k < Tm; ++k) {
-            const __m512i vxsum = _mm512_set1_epi32(x_sums8[(m0 + k) * nb + b]);
-            const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
-            const __m512 f = _mm512_cvtepi32_ps(_mm512_sub_epi32(ai[k], vxsum));
-            af[k] = _mm512_fmadd_ps(f, _mm512_mul_ps(vws, vxs), af[k]);
+    if (M > 6 && nb > kKb) {
+      for (std::size_t m_outer = 0; m_outer < M; m_outer += kMBlk) {
+        const std::size_t m_cnt = std::min<std::size_t>(kMBlk, M - m_outer);
+        alignas(64) float acc_buf[kMBlk][16] = {};
+        for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
+          const std::size_t b_end = std::min<std::size_t>(nb, b0 + kKb);
+          for (std::size_t mk = 0; mk < m_cnt; mk += 12) {
+            const std::size_t tm = std::min<std::size_t>(12, m_cnt - mk);
+            dispatchM12(tm, [&]<std::size_t Tm>() {
+              runQ4N8K8DualMicroAvx512<Tm, false>(x_q_eo, x_scales, x_sums8, K, nb, m_outer + mk, b0, b_end, wp0, wp1, ws0, ws1, acc_buf, mk, r, row_end, bias, out, out_stride, accum_weight, accum);
+            });
           }
         }
-        for (std::size_t k = 0; k < Tm; ++k) {
-          store16Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+        for (std::size_t mk = 0; mk < m_cnt; ++mk) {
+          store16Avx512(m_outer + mk, r, row_end, bias, out, out_stride, accum_weight, accum, _mm512_load_ps(acc_buf[mk]));
         }
-      });
+      }
+    } else {
+      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+        const std::size_t tm = std::min<std::size_t>(12, M - m0);
+        dispatchM12(tm, [&]<std::size_t Tm>() {
+          runQ4N8K8DualMicroAvx512<Tm, true>(x_q_eo, x_scales, x_sums8, K, nb, m0, 0, nb, wp0, wp1, ws0, ws1, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
+        });
+      }
     }
   }
   for (; r < row_end; r += 8) {
     const std::size_t rn = r / 8;
     const std::uint8_t* wp = w_n8k8 + rn * nb * 256;
     const std::uint16_t* ws = w_scales_t + rn * nb * 8;
-    for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-      const std::size_t tm = std::min<std::size_t>(12, M - m0);
-      dispatchM12(tm, [&]<std::size_t Tm>() {
+    for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+      const std::size_t tm = std::min<std::size_t>(6, M - m0);
+      dispatchM6(tm, [&]<std::size_t Tm>() {
         __m256 af[Tm];
         for (std::size_t k = 0; k < Tm; ++k) af[k] = _mm256_setzero_ps();
         for (std::size_t b = 0; b < nb; ++b) {
@@ -2001,10 +2137,10 @@ inline void matmulQ2OrQ3N8K16RangeAvx512Impl(
     float* out, std::size_t out_stride, float accum_weight, bool accum) noexcept {
   const std::size_t nb = K / 64;
   constexpr std::size_t blk_bytes = (Bits == 3) ? 192 : 128;
-  const __m512i mask2 = _mm512_set1_epi8(0x03);
-  const __m512i vfour = _mm512_set1_epi8(0x04);
   const __m256i mask2_256 = _mm256_set1_epi8(0x03);
   const __m256i vfour_256 = _mm256_set1_epi8(0x04);
+  constexpr std::size_t kMBlk = 36;
+  constexpr std::size_t kKb = 16;
 
   std::size_t r = row_begin;
   for (; r + 16 <= row_end; r += 16) {
@@ -2013,65 +2149,39 @@ inline void matmulQ2OrQ3N8K16RangeAvx512Impl(
     const std::uint8_t* wp1 = wp0 + nb * blk_bytes;
     const std::uint16_t* ws0 = w_scales_t + rn * nb * 8;
     const std::uint16_t* ws1 = ws0 + nb * 8;
-    for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-      const std::size_t tm = std::min<std::size_t>(12, M - m0);
-      dispatchM12(tm, [&]<std::size_t Tm>() {
-        __m512 af[Tm];
-        for (std::size_t k = 0; k < Tm; ++k) af[k] = _mm512_setzero_ps();
-        for (std::size_t b = 0; b < nb; ++b) {
-          const std::uint8_t* p0 = wp0 + b * blk_bytes;
-          const std::uint8_t* p1 = wp1 + b * blk_bytes;
-          __m512i ai[Tm];
-          for (std::size_t k = 0; k < Tm; ++k) ai[k] = _mm512_setzero_si512();
-          const std::uint8_t* hi0 = p0 + 128;
-          const std::uint8_t* hi1 = p1 + 128;
-          for (std::size_t g = 0; g < 4; ++g) {
-            const __m512i q = _mm512_inserti64x4(
-                _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32))),
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + g * 32)), 1);
-            for (std::size_t lane = 0; lane < 4; ++lane) {
-              __m512i w = (lane == 0)
-                  ? _mm512_and_si512(q, mask2)
-                  : _mm512_and_si512(_mm512_srli_epi16(q, static_cast<int>(lane * 2)), mask2);
-              if constexpr (Bits == 3) {
-                std::uint32_t m_lo = 0, m_hi = 0;
-                std::memcpy(&m_lo, hi0 + g * 16 + lane * 4, 4);
-                std::memcpy(&m_hi, hi1 + g * 16 + lane * 4, 4);
-                const __mmask64 km = static_cast<__mmask64>(m_lo) | (static_cast<__mmask64>(m_hi) << 32);
-                w = _mm512_mask_add_epi8(w, km, w, vfour);
-              }
-              for (std::size_t k = 0; k < Tm; ++k) {
-                std::int32_t vx;
-                std::memcpy(&vx, x_q_m4 + (m0 + k) * K + b * 64 + lane * 16 + g * 4, 4);
-                ai[k] = _mm512_dpbusd_epi32(ai[k], w, _mm512_set1_epi32(vx));
-              }
-            }
-          }
-          const __m256i hs = _mm256_set_m128i(
-              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws1 + b * 8)),
-              _mm_loadu_si128(reinterpret_cast<const __m128i*>(ws0 + b * 8)));
-          const __m512 vws = _mm512_cvtph_ps(hs);
-          for (std::size_t k = 0; k < Tm; ++k) {
-            __m512i vxsum = _mm512_set1_epi32(x_sums2[(m0 + k) * nb + b]);
-            if constexpr (Bits == 3) vxsum = _mm512_slli_epi32(vxsum, 1);
-            const __m512 vxs = _mm512_set1_ps(x_scales[(m0 + k) * nb + b]);
-            const __m512 f = _mm512_cvtepi32_ps(_mm512_sub_epi32(ai[k], vxsum));
-            af[k] = _mm512_fmadd_ps(f, _mm512_mul_ps(vws, vxs), af[k]);
+    if (M > 6 && nb > kKb) {
+      for (std::size_t m_outer = 0; m_outer < M; m_outer += kMBlk) {
+        const std::size_t m_cnt = std::min<std::size_t>(kMBlk, M - m_outer);
+        alignas(64) float acc_buf[kMBlk][16] = {};
+        for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
+          const std::size_t b_end = std::min<std::size_t>(nb, b0 + kKb);
+          for (std::size_t mk = 0; mk < m_cnt; mk += 12) {
+            const std::size_t tm = std::min<std::size_t>(12, m_cnt - mk);
+            dispatchM12(tm, [&]<std::size_t Tm>() {
+              runQ2OrQ3N8K16DualMicroAvx512<Tm, false, Bits>(x_q_m4, x_scales, x_sums2, K, nb, m_outer + mk, b0, b_end, wp0, wp1, ws0, ws1, acc_buf, mk, r, row_end, bias, out, out_stride, accum_weight, accum);
+            });
           }
         }
-        for (std::size_t k = 0; k < Tm; ++k) {
-          store16Avx512(m0 + k, r, row_end, bias, out, out_stride, accum_weight, accum, af[k]);
+        for (std::size_t mk = 0; mk < m_cnt; ++mk) {
+          store16Avx512(m_outer + mk, r, row_end, bias, out, out_stride, accum_weight, accum, _mm512_load_ps(acc_buf[mk]));
         }
-      });
+      }
+    } else {
+      for (std::size_t m0 = 0; m0 < M; m0 += 12) {
+        const std::size_t tm = std::min<std::size_t>(12, M - m0);
+        dispatchM12(tm, [&]<std::size_t Tm>() {
+          runQ2OrQ3N8K16DualMicroAvx512<Tm, true, Bits>(x_q_m4, x_scales, x_sums2, K, nb, m0, 0, nb, wp0, wp1, ws0, ws1, nullptr, 0, r, row_end, bias, out, out_stride, accum_weight, accum);
+        });
+      }
     }
   }
   for (; r < row_end; r += 8) {
     const std::size_t rn = r / 8;
     const std::uint8_t* wp = w_n8k16 + rn * nb * blk_bytes;
     const std::uint16_t* ws = w_scales_t + rn * nb * 8;
-    for (std::size_t m0 = 0; m0 < M; m0 += 12) {
-      const std::size_t tm = std::min<std::size_t>(12, M - m0);
-      dispatchM12(tm, [&]<std::size_t Tm>() {
+    for (std::size_t m0 = 0; m0 < M; m0 += 6) {
+      const std::size_t tm = std::min<std::size_t>(6, M - m0);
+      dispatchM6(tm, [&]<std::size_t Tm>() {
         __m256 af[Tm];
         for (std::size_t k = 0; k < Tm; ++k) af[k] = _mm256_setzero_ps();
         for (std::size_t b = 0; b < nb; ++b) {
@@ -2421,6 +2531,10 @@ void lmHeadN8K8ScoreTileAvx512(
         for (std::size_t b = 0; b < nb; ++b) {
           const std::uint8_t* p0 = wp0 + b * 256;
           const std::uint8_t* p1 = wp1 + b * 256;
+          if (b + 2 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(wp0 + (b + 2) * 256), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(wp1 + (b + 2) * 256), _MM_HINT_T0);
+          }
           __m512i ai[Tm];
           for (std::size_t j = 0; j < Tm; ++j) ai[j] = _mm512_setzero_si512();
           for (std::size_t g = 0; g < 8; ++g) {
@@ -2459,9 +2573,9 @@ void lmHeadN8K8ScoreTileAvx512(
     const std::size_t rn = r / 8;
     const std::uint8_t* wp = w_n8k8 + rn * nb * 256;
     const std::uint16_t* ws = w_scales_t + rn * nb * 8;
-    for (std::size_t k0 = 0; k0 < K_tile; k0 += 12) {
-      const std::size_t tk = std::min<std::size_t>(12, K_tile - k0);
-      dispatchM12(tk, [&]<std::size_t Tm>() {
+    for (std::size_t k0 = 0; k0 < K_tile; k0 += 6) {
+      const std::size_t tk = std::min<std::size_t>(6, K_tile - k0);
+      dispatchM6(tk, [&]<std::size_t Tm>() {
         __m256 af[Tm];
         for (std::size_t j = 0; j < Tm; ++j) af[j] = _mm256_setzero_ps();
         for (std::size_t b = 0; b < nb; ++b) {
@@ -2530,6 +2644,10 @@ void lmHeadN16K8ScoreTileAvx512(
         for (std::size_t j = 0; j < Tm; ++j) af[j] = _mm512_setzero_ps();
         for (std::size_t b = 0; b < nb; ++b) {
           const std::uint8_t* p = wp + b * 512;
+          if (b + 2 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(wp + (b + 2) * 512), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(wp + (b + 2) * 512 + 256), _MM_HINT_T0);
+          }
           __m512i ai[Tm];
           for (std::size_t j = 0; j < Tm; ++j) ai[j] = _mm512_setzero_si512();
           for (std::size_t g = 0; g < 8; ++g) {
