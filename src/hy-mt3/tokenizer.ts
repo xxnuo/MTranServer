@@ -691,18 +691,135 @@ export class HyMt3Tokenizer {
     };
   }
 
+  private readonly lexPairCache = new Map<string, Promise<LoadedLexPair | null>>();
+  private readonly loadedLexPairs = new Map<string, LoadedLexPair | null>();
+  private readonly pairPrefixCache = new Map<string, Int32Array>();
+  private readonly invariantHeadCache = new Map<string, Int32Array>();
+  private readonly prioritizedBaseCache = new WeakMap<Int32Array, Map<string, Int32Array>>();
+  private seenScratch: Uint8Array | null = null;
+  private zhCharToMultiHan: Map<string, Int32Array> | null = null;
+
+  private getInvariantShortlistHead(
+    toLang: string,
+    cjkMode: HyMt3ShortlistMode,
+    options?: number | TargetShortlistOptions
+  ): { key: string; head: Int32Array } | null {
+    const entry = resolveHyMt3Language(toLang);
+    if (!entry || entry.script === 'other') return null;
+    const isCjk = entry.script === 'zh' || entry.script === 'jpan' || entry.script === 'hang';
+    const key = isCjk ? `${entry.script}:${cjkMode}` : entry.code;
+    const cached = this.invariantHeadCache.get(key);
+    if (cached) return { key, head: cached };
+
+    const headLimit = 2048;
+    const staticBase = buildTargetShortlist(this.shortlistIndex, toLang, undefined, options);
+    if (!staticBase || staticBase.length <= headLimit) return null;
+
+    // Restrict invariant head elements strictly to staticBase so every member is guaranteed present in any superset shortlist.
+    const seen = (this.seenScratch && this.seenScratch.length >= this.vocabSize)
+      ? this.seenScratch
+      : (this.seenScratch = new Uint8Array(this.vocabSize));
+    seen.fill(0);
+    for (let i = 0; i < staticBase.length; i++) seen[staticBase[i]] = 1;
+
+    const headArr: number[] = [];
+    const pushed = new Uint8Array(this.vocabSize);
+    const pushId = (id: number) => {
+      if (id < 0 || id >= this.vocabSize || seen[id] === 0 || pushed[id] !== 0 || headArr.length >= headLimit) return;
+      pushed[id] = 1;
+      headArr.push(id);
+    };
+
+    const cjk = this.shortlistIndex.cjkTieredTokens?.get(entry.script);
+    if (isCjk && cjk) {
+      pushId(this.eosTokenId);
+      for (let i = 0; i < this.stopTokenIds.length; i++) pushId(this.stopTokenIds[i]);
+      const baseTokens = this.shortlistIndex.tightBaseIds ?? this.shortlistIndex.baseIds;
+      for (let i = 0; i < baseTokens.length && headArr.length < 256; i++) pushId(baseTokens[i]);
+      if (entry.script === 'jpan') {
+        for (let i = 0; i < cjk.pureScript.length && headArr.length < 640; i++) pushId(cjk.pureScript[i]);
+      } else if (entry.script === 'hang') {
+        for (let i = 0; i < cjk.pureScript.length && headArr.length < 1300; i++) pushId(cjk.pureScript[i]);
+      }
+      // Merge priority + multiHan in ascending BPE ID (merge frequency order) up to 2048.
+      let ip = 0;
+      let im = 0;
+      while ((ip < cjk.priority.length || im < cjk.multiHan.length) && headArr.length < headLimit) {
+        const vp = ip < cjk.priority.length ? cjk.priority[ip] : 0x7fffffff;
+        const vm = im < cjk.multiHan.length ? cjk.multiHan[im] : 0x7fffffff;
+        if (vp <= vm) {
+          pushId(vp);
+          ip++;
+        } else {
+          pushId(vm);
+          im++;
+        }
+      }
+    }
+    for (let i = 0; i < staticBase.length && headArr.length < headLimit; i++) {
+      pushId(staticBase[i]);
+    }
+    headArr.sort((a, b) => a - b);
+    const built = Int32Array.from(headArr);
+    this.invariantHeadCache.set(key, built);
+    return { key, head: built };
+  }
+
+  private applyInvariantShortlistHead(
+    toLang: string,
+    cjkMode: HyMt3ShortlistMode,
+    raw: Int32Array | null,
+    options?: number | TargetShortlistOptions
+  ): Int32Array | null {
+    if (!raw || raw.length <= 2048) return raw;
+    const headInfo = this.getInvariantShortlistHead(toLang, cjkMode, options);
+    if (!headInfo || raw.length <= headInfo.head.length) return raw;
+
+    // Preserve === reference identity when buildTargetShortlist returned an unextended cached base Int32Array.
+    const entry = resolveHyMt3Language(toLang);
+    const cacheKey = entry ? `${entry.code}:${cjkMode}:${raw.length}` : `${toLang}:${cjkMode}:${raw.length}`;
+    let byKey = this.prioritizedBaseCache.get(raw);
+    const hit = byKey?.get(cacheKey);
+    if (hit) return hit;
+
+    const seen = (this.seenScratch && this.seenScratch.length >= this.vocabSize)
+      ? this.seenScratch
+      : (this.seenScratch = new Uint8Array(this.vocabSize));
+    seen.fill(0);
+
+    const out = new Int32Array(raw.length);
+    const head = headInfo.head;
+    let pos = 0;
+    for (let i = 0; i < head.length; i++) {
+      const id = head[i];
+      out[pos++] = id;
+      seen[id] = 1;
+    }
+    for (let i = 0; i < raw.length; i++) {
+      const id = raw[i];
+      if (seen[id] !== 0) continue;
+      seen[id] = 1;
+      out[pos++] = id;
+    }
+    const finalOut = pos === out.length ? out : out.subarray(0, pos);
+    if (!byKey) {
+      byKey = new Map<string, Int32Array>();
+      this.prioritizedBaseCache.set(raw, byKey);
+    }
+    byKey.set(cacheKey, finalOut);
+    return finalOut;
+  }
+
   buildShortlist(
     toLang: string,
     sourceIds?: ArrayLike<number>,
     options?: number | TargetShortlistOptions
   ): Int32Array | null {
-    return buildTargetShortlist(this.shortlistIndex, toLang, sourceIds, options);
+    const raw = buildTargetShortlist(this.shortlistIndex, toLang, sourceIds, options);
+    const mode: HyMt3ShortlistMode =
+      typeof options === 'object' && options?.cjkMode ? options.cjkMode : 'safe';
+    return this.applyInvariantShortlistHead(toLang, mode, raw, options);
   }
-
-  private readonly lexPairCache = new Map<string, Promise<LoadedLexPair | null>>();
-  private readonly loadedLexPairs = new Map<string, LoadedLexPair | null>();
-  private readonly pairPrefixCache = new Map<string, Int32Array>();
-  private zhCharToMultiHan: Map<string, Int32Array> | null = null;
 
   private getZhCharToMultiHanMap(): Map<string, Int32Array> {
     if (this.zhCharToMultiHan) return this.zhCharToMultiHan;
@@ -838,7 +955,18 @@ export class HyMt3Tokenizer {
         }
       }
     }
-    if (resolvedMode === 'lexical' && targetEntry?.script === 'zh' && expandChars.size > 0 && this.vocabSize > 1000) {
+    if (resolvedMode === 'lexical' && targetEntry?.script === 'hang') {
+      // Ensure Korean lexical shortlist retains common digits/subwords + top Hanja/CJK chars (~5.4k total, zero chrF++ loss).
+      const tightBase = this.shortlistIndex.tightBaseIds;
+      if (tightBase) {
+        for (let i = 0; i < tightBase.length; i++) extraIds.push(tightBase[i]);
+      }
+      const koPrio = this.shortlistIndex.cjkTieredTokens?.get('hang')?.priority;
+      if (koPrio) {
+        const lim = Math.min(1500, koPrio.length);
+        for (let i = 0; i < lim; i++) extraIds.push(koPrio[i]);
+      }
+    } else if (resolvedMode === 'lexical' && targetEntry?.script === 'zh' && expandChars.size > 0 && this.vocabSize > 1000) {
       const charMap = this.getZhCharToMultiHanMap();
       for (const ch of expandChars) {
         const multiList = charMap.get(ch);
@@ -848,12 +976,16 @@ export class HyMt3Tokenizer {
       }
     }
 
-    return buildTargetShortlist(this.shortlistIndex, toLang, sourceIds, {
+    const baseOpts: TargetShortlistOptions = {
       cjkMode: resolvedMode,
       ...(maxFraction !== undefined ? { maxFraction } : {}),
       ...(cjkCap !== undefined ? { cjkCap } : {}),
+    };
+    const raw = buildTargetShortlist(this.shortlistIndex, toLang, sourceIds, {
+      ...baseOpts,
       ...(extraIds.length > 0 ? { extraTargetIds: extraIds } : {}),
     });
+    return this.applyInvariantShortlistHead(toLang, resolvedMode, raw, baseOpts);
   }
 }
 

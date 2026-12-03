@@ -98,6 +98,8 @@ interface LlmBackendSession {
     tokens: Int32Array[];
     meanMaxProb?: number;
     minMaxProb?: number;
+    itemMeanMaxProbs?: Float32Array;
+    itemMinMaxProbs?: Float32Array;
   }>;
   close(): Promise<void>;
 }
@@ -113,7 +115,8 @@ export function defaultIntraOpThreads(): number {
 
 export function resolveEngineLlmTuning(
   overrides?: Partial<NativeLlmEnvDefaults>,
-  hasDraftBatchProvider = false
+  hasDraftBatchProvider = false,
+  isMoe = false
 ): NativeLlmEnvDefaults {
   const env = resolveNativeLlmEnvDefaults();
   const hasEnvThreshold = (process.env.MTRAN_LLM_MOE_TOPK_THRESHOLD?.trim() ?? '') !== '';
@@ -122,14 +125,15 @@ export function resolveEngineLlmTuning(
   const hasEnvUncertain = (process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN?.trim() ?? '') !== '';
   const hasEnvFullPass = (process.env.MTRAN_LLM_SPEC_FULL_PASS?.trim() ?? '') !== '';
   const forcedZeroMargin = hasEnvMargin && env.specJudgeMargin === 0;
-  const defaultCalib = hasDraftBatchProvider && !forcedZeroMargin;
+  // On 30B MoE cascades, target verification stays lossless (margin=0) unless explicitly overridden.
+  const defaultCalib = hasDraftBatchProvider && !isMoe && !forcedZeroMargin;
   return {
     prefixCacheCapacity: overrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
-    specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (hasDraftBatchProvider ? 2.2 : 0.0)),
+    specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (defaultCalib ? 3.2 : 0.0)),
     moeTopKThreshold: overrides?.moeTopKThreshold ?? (hasEnvThreshold ? env.moeTopKThreshold : 0.9),
     moeMinTopK: overrides?.moeMinTopK ?? env.moeMinTopK,
-    specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? (hasEnvStrict ? env.specJudgeStrictMargin : (defaultCalib ? 1.2 : 0.0)),
-    specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? (hasEnvUncertain ? env.specJudgeUncertainMargin : (defaultCalib ? 3.0 : 0.0)),
+    specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? (hasEnvStrict ? env.specJudgeStrictMargin : (defaultCalib ? 2.4 : 0.0)),
+    specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? (hasEnvUncertain ? env.specJudgeUncertainMargin : (defaultCalib ? 4.2 : 0.0)),
     specFullPassAccept: overrides?.specFullPassAccept ?? (hasEnvFullPass ? env.specFullPassAccept : defaultCalib),
   };
 }
@@ -809,6 +813,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   private draftBatchProvider?: HyMt3DraftBatchProvider;
   private draftTokenIdsBatchProvider?: HyMt3DraftTokenBatchProvider;
   private cascadeConfidenceThreshold: number;
+  private cascadeMeanConfidenceThreshold: number;
   private readonly pendingGroups = new Map<string, CoalesceGroup>();
   private readonly groupQueue: string[] = [];
   private drainImmediate: ReturnType<typeof setImmediate> | null = null;
@@ -844,9 +849,21 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     this.llmTuningOverrides = llmTuningOverrides;
     this.shortlistMode = extraOptions?.shortlistMode;
     this.draftTokenIdsBatchProvider = extraOptions?.draftTokenIdsBatchProvider;
-    const envSkip = Number(process.env.MTRAN_HY_MT3_CASCADE_SKIP_PROB ?? 0);
-    this.cascadeConfidenceThreshold =
-      extraOptions?.cascadeConfidenceThreshold ?? (Number.isFinite(envSkip) && envSkip > 0 ? envSkip : 0);
+    const envSkipRaw = process.env.MTRAN_HY_MT3_CASCADE_SKIP_PROB?.trim();
+    const envSkipMeanRaw = process.env.MTRAN_HY_MT3_CASCADE_SKIP_MEAN_PROB?.trim();
+    const envSkip = envSkipRaw ? Number(envSkipRaw) : NaN;
+    const envSkipMean = envSkipMeanRaw ? Number(envSkipMeanRaw) : NaN;
+    if (extraOptions?.cascadeConfidenceThreshold !== undefined) {
+      this.cascadeConfidenceThreshold = extraOptions.cascadeConfidenceThreshold;
+      this.cascadeMeanConfidenceThreshold = Number.isFinite(envSkipMean) && envSkipMean > 0 ? envSkipMean : 0;
+    } else if (envSkipRaw !== undefined && Number.isFinite(envSkip)) {
+      this.cascadeConfidenceThreshold = envSkip;
+      this.cascadeMeanConfidenceThreshold = Number.isFinite(envSkipMean) && envSkipMean > 0 ? envSkipMean : 0;
+    } else {
+      // Lossless default calibrated from 1.8B->30B Unseen-30 prob curves (keeps Unseen-30 >= 78.7).
+      this.cascadeConfidenceThreshold = 0.6;
+      this.cascadeMeanConfidenceThreshold = Number.isFinite(envSkipMean) && envSkipMean > 0 ? envSkipMean : 0.94;
+    }
     this.maxBatch =
       runtimeInfo.runtime === 'native-llm' ||
       runtimeInfo.runtime === 'native-cuda' ||
@@ -877,7 +894,8 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   private resolveLlmTuning(): NativeLlmEnvDefaults {
     return resolveEngineLlmTuning(
       this.llmTuningOverrides,
-      Boolean(this.draftBatchProvider || this.draftTokenIdsBatchProvider)
+      Boolean(this.draftBatchProvider || this.draftTokenIdsBatchProvider),
+      this.prepared.config.arch === 'hunyuan-moe'
     );
   }
 
@@ -892,6 +910,11 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       return batchSize <= 16 ? 32 : 24;
     }
     if (this.prepared.config.arch === 'hunyuan-moe') {
+      if (this.draftTokenIdsBatchProvider) {
+        if (batchSize <= 8) return 48;
+        if (batchSize <= 16) return 32;
+        return 24;
+      }
       return batchSize <= 3 ? 8 : 16;
     }
     if (batchSize <= 4) return 48;
@@ -1106,7 +1129,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
                 this.cascadeConfidenceThreshold > 0 &&
                 itemRes.text &&
                 itemRes.minMaxProb !== undefined &&
-                itemRes.minMaxProb >= this.cascadeConfidenceThreshold
+                itemRes.minMaxProb >= this.cascadeConfidenceThreshold &&
+                (this.cascadeMeanConfidenceThreshold <= 0 ||
+                  (itemRes.meanMaxProb !== undefined && itemRes.meanMaxProb >= this.cascadeMeanConfidenceThreshold))
               ) {
                 fastAcceptTexts[idx] = itemRes.text;
               } else {
@@ -1533,11 +1558,15 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           let tokenOutputs: Int32Array[];
           let meanMaxProb: number | undefined;
           let minMaxProb: number | undefined;
+          let itemMeanMaxProbs: Float32Array | undefined;
+          let itemMinMaxProbs: Float32Array | undefined;
           if (this.session.translateBatchWithStats) {
             const batchOut = await this.session.translateBatchWithStats(wave.batchRequest!);
             tokenOutputs = batchOut.tokens;
             meanMaxProb = batchOut.meanMaxProb;
             minMaxProb = batchOut.minMaxProb;
+            itemMeanMaxProbs = batchOut.itemMeanMaxProbs;
+            itemMinMaxProbs = batchOut.itemMinMaxProbs;
           } else {
             tokenOutputs = await this.session.translateBatch(wave.batchRequest!);
           }
@@ -1547,9 +1576,13 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
             const decoded = this.tokenizer.decode(outTokens, {
               skipSpecialTokens: true,
             });
+            const itemMean = itemMeanMaxProbs?.[k];
+            const itemMin = itemMinMaxProbs?.[k];
+            const effMean = itemMean !== undefined && Number.isFinite(itemMean) ? itemMean : meanMaxProb;
+            const effMin = itemMin !== undefined && Number.isFinite(itemMin) ? itemMin : minMaxProb;
             if (item.onChatComplete) item.onChatComplete(decoded, outTokens.length);
             else if (item.onTokensComplete) {
-              item.onTokensComplete(outTokens, item.before + decoded + item.after, meanMaxProb, minMaxProb);
+              item.onTokensComplete(outTokens, item.before + decoded + item.after, effMean, effMin);
             } else item.resolve(item.before + decoded + item.after);
           }
         }
@@ -1986,17 +2019,28 @@ async function tryCpuSession(
             specJudgeUncertainMargin: req.specJudgeUncertainMargin,
             specFullPassAccept: req.specFullPassAccept,
           });
+          const stats = res.stats as {
+            meanMaxProb?: number;
+            minMaxProb?: number;
+            itemMeanMaxProbs?: Float32Array;
+            itemMinMaxProbs?: Float32Array;
+          } | undefined;
           return {
             tokens: res.tokens,
-            meanMaxProb: res.stats?.meanMaxProb,
-            minMaxProb: res.stats?.minMaxProb,
+            meanMaxProb: stats?.meanMaxProb,
+            minMaxProb: stats?.minMaxProb,
+            itemMeanMaxProbs: stats?.itemMeanMaxProbs,
+            itemMinMaxProbs: stats?.itemMinMaxProbs,
           };
         }
         const tokens: Int32Array[] = [];
+        const itemMeanMaxProbs = new Float32Array(req.items.length);
+        const itemMinMaxProbs = new Float32Array(req.items.length);
         let meanSum = 0;
         let meanCount = 0;
         let minProb = Infinity;
-        for (const item of req.items) {
+        for (let i = 0; i < req.items.length; i++) {
+          const item = req.items[i];
           const res = await native.translate({
             prefixIds: item.prefixIds ?? req.sharedPrefixIds,
             suffixIds: item.suffixIds,
@@ -2016,6 +2060,8 @@ async function tryCpuSession(
             specFullPassAccept: req.specFullPassAccept,
           });
           tokens.push(res.tokens);
+          itemMeanMaxProbs[i] = res.stats?.meanMaxProb ?? NaN;
+          itemMinMaxProbs[i] = res.stats?.minMaxProb ?? NaN;
           if (res.stats?.meanMaxProb !== undefined) {
             meanSum += res.stats.meanMaxProb;
             meanCount++;
@@ -2028,6 +2074,8 @@ async function tryCpuSession(
           tokens,
           ...(meanCount > 0 ? { meanMaxProb: meanSum / meanCount } : {}),
           ...(Number.isFinite(minProb) ? { minMaxProb: minProb } : {}),
+          itemMeanMaxProbs,
+          itemMinMaxProbs,
         };
       };
       return {
@@ -2208,7 +2256,8 @@ export async function createHyMt3Engine(
   };
   const resolvedTuning = resolveEngineLlmTuning(
     tuningOverrides,
-    Boolean(options.draftBatchProvider || options.draftTokenIdsBatchProvider)
+    Boolean(options.draftBatchProvider || options.draftTokenIdsBatchProvider),
+    prepared.config.arch === 'hunyuan-moe'
   );
 
   const session = await selectBackendSession(
@@ -2388,7 +2437,7 @@ export function discoverCascadeDraftSpec(
   }
 
   const parentDir = targetSpec.localDir ? path.dirname(targetSpec.localDir) : undefined;
-  const candidates = ['hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q2g16', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
+  const candidates = ['hy-mt3-1.8b-q2g16', 'hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
   for (const base of [modelDir, ...(parentDir ? [parentDir] : [])]) {
     if (!base) continue;
     for (const dirName of candidates) {

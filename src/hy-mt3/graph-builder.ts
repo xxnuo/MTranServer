@@ -557,32 +557,27 @@ export function quantizeRowBlock64Q2G16(
       let bestErr = Infinity;
       for (let m = 0; m < 2; m++) {
         let s = gRms * Q2_G16_MULTS[m];
-        for (let it = 0; it < 3 && s !== 0; it++) {
+        let lastNum = 0;
+        for (let it = 0; it < 2 && s !== 0; it++) {
           let num = 0;
           let den = 0;
           const inv = 1 / s;
           for (let j = gs; j < ge; j++) {
             const v = row[j];
-            let q = Math.round(v * inv) + 2;
-            if (q < 0) q = 0;
-            else if (q > 3) q = 3;
-            const c = q - 2;
+            const t = v * inv;
+            let c = t >= 0 ? ((t + 0.5) | 0) : -((-t + 0.5) | 0);
+            if (c < -2) c = -2;
+            else if (c > 1) c = 1;
             num += v * c;
             den += c * c;
           }
-          if (den > 0) s = num / den;
+          if (den > 0) {
+            s = num / den;
+            lastNum = num;
+          }
         }
         if (s !== 0) {
-          let err = 0;
-          const inv = 1 / s;
-          for (let j = gs; j < ge; j++) {
-            const v = row[j];
-            let q = Math.round(v * inv) + 2;
-            if (q < 0) q = 0;
-            else if (q > 3) q = 3;
-            const d = (q - 2) * s - v;
-            err += d * d;
-          }
+          const err = gSumSq - s * lastNum;
           if (err < bestErr) {
             bestErr = err;
             bestScale = s;
@@ -628,14 +623,18 @@ export function quantizeRowBlock64Q2G16(
       if (gs + 16 <= end) {
         for (let j = 0; j < 4; j++) {
           const p = gs + (j << 2);
-          let q0 = Math.round(row[p] * inv) + 2;
-          let q1 = Math.round(row[p + 1] * inv) + 2;
-          let q2 = Math.round(row[p + 2] * inv) + 2;
-          let q3 = Math.round(row[p + 3] * inv) + 2;
-          if (q0 < 0) q0 = 0; else if (q0 > 3) q0 = 3;
-          if (q1 < 0) q1 = 0; else if (q1 > 3) q1 = 3;
-          if (q2 < 0) q2 = 0; else if (q2 > 3) q2 = 3;
-          if (q3 < 0) q3 = 0; else if (q3 > 3) q3 = 3;
+          const t0 = row[p] * inv + 2.5;
+          const t1 = row[p + 1] * inv + 2.5;
+          const t2 = row[p + 2] * inv + 2.5;
+          const t3 = row[p + 3] * inv + 2.5;
+          let q0 = t0 < 0 ? 0 : (t0 | 0);
+          let q1 = t1 < 0 ? 0 : (t1 | 0);
+          let q2 = t2 < 0 ? 0 : (t2 | 0);
+          let q3 = t3 < 0 ? 0 : (t3 | 0);
+          if (q0 > 3) q0 = 3;
+          if (q1 > 3) q1 = 3;
+          if (q2 > 3) q2 = 3;
+          if (q3 > 3) q3 = 3;
           qOut[gByteBase + j] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
         }
       } else {
