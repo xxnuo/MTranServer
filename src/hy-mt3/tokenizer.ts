@@ -798,6 +798,19 @@ export class HyMt3Tokenizer {
     if (lexEntry && sourceTexts && sourceTexts.length > 0) {
       lexEntry.collectTargetIds(sourceTexts, extraIds, lexTopK, resolvedMode === 'lexical' ? expandChars : undefined);
     }
+    if (sourceTexts && sourceTexts.length > 0 && resolvedMode !== 'safe') {
+      const stop = new Set(['the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our', 'out', 'has', 'his', 'how', 'man', 'new', 'now', 'old', 'see', 'two', 'way', 'who', 'did', 'its', 'let', 'put', 'say', 'she', 'too', 'use', 'with', 'that', 'this', 'from', 'they', 'have', 'were', 'been', 'will', 'what', 'when', 'make', 'like', 'time', 'just', 'know', 'take', 'into', 'year', 'your', 'good', 'some', 'them', 'than', 'then', 'look', 'only', 'come', 'over', 'also']);
+      for (let i = 0; i < sourceTexts.length; i++) {
+        const matches = sourceTexts[i].match(/[A-Za-z]{2,12}|[0-9]{1,4}/g);
+        if (!matches) continue;
+        for (let j = 0; j < matches.length; j++) {
+          const m = matches[j];
+          if (/^[a-z]+$/.test(m) && stop.has(m)) continue;
+          for (const id of this.encodePlain(m)) extraIds.push(id);
+          for (const id of this.encodePlain(' ' + m)) extraIds.push(id);
+        }
+      }
+    }
     if (draftTexts && hasDraft) {
       const seenChars = new Set<string>();
       for (let i = 0; i < draftTexts.length; i++) {
@@ -805,7 +818,16 @@ export class HyMt3Tokenizer {
         if (!d) continue;
         const draftIds = this.encodePlain(d);
         for (let j = 0; j < draftIds.length; j++) extraIds.push(draftIds[j]);
-        for (const ch of d) {
+        const dChars = Array.from(d);
+        if (resolvedMode !== 'safe') {
+          for (let s = 0; s < dChars.length; s++) {
+            for (let len = 2; len <= 4 && s + len <= dChars.length; len++) {
+              const id = this.tokenToId.get(bytesToGpt2String(TEXT_ENCODER.encode(dChars.slice(s, s + len).join(''))));
+              if (id !== undefined) extraIds.push(id);
+            }
+          }
+        }
+        for (const ch of dChars) {
           if (ch.codePointAt(0)! >= 0x4e00 && resolvedMode === 'lexical') {
             expandChars.add(ch);
           }
@@ -821,7 +843,7 @@ export class HyMt3Tokenizer {
       for (const ch of expandChars) {
         const multiList = charMap.get(ch);
         if (!multiList) continue;
-        const lim = Math.min(40, multiList.length);
+        const lim = Math.min(80, multiList.length);
         for (let i = 0; i < lim; i++) extraIds.push(multiList[i]);
       }
     }

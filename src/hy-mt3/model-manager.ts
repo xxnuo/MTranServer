@@ -55,6 +55,12 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     recommendedRepetitionPenalty: 1.05,
     defaultExpertBits: 4,
   },
+  '1.8b-q2g16': {
+    variant: '1.8b-q2g16',
+    packageDirName: 'hy-mt3-1.8b-q2g16',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+  },
   '30b': {
     variant: '30b-a3b',
     packageDirName: 'hy-mt3-30b-a3b',
@@ -76,6 +82,18 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
   '30b-a3b-q2': {
     variant: '30b-q2',
     packageDirName: 'hy-mt3-30b-a3b-q2',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+  },
+  '30b-q2g16': {
+    variant: '30b-q2g16',
+    packageDirName: 'hy-mt3-30b-a3b-q2g16',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+  },
+  '30b-a3b-q2g16': {
+    variant: '30b-q2g16',
+    packageDirName: 'hy-mt3-30b-a3b-q2g16',
     recommendedRepetitionPenalty: 1.0,
     defaultExpertBits: 2,
   },

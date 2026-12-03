@@ -12,7 +12,12 @@ import {
   quantizeRowBlock64Q2,
   quantizeRowBlock64Q4,
 } from '../src/hy-mt3/gguf.js';
-import { convertGgufToOnnx, quantizeRowBlock64Asym, quantizeRowBlock64Q3 } from '../src/hy-mt3/graph-builder.js';
+import {
+  convertGgufToOnnx,
+  quantizeRowBlock64Asym,
+  quantizeRowBlock64Q2G16,
+  quantizeRowBlock64Q3,
+} from '../src/hy-mt3/graph-builder.js';
 import {
   HY_MT3_LANGUAGES,
   GpuWorkerClient,
@@ -33,7 +38,13 @@ import {
   resolveHyMt3Variant,
   shouldUseChinesePrompt,
 } from '../src/hy-mt3/index.js';
-import { defaultIntraOpThreads, resolveEngineLlmTuning, shouldUseBergamotFastPath } from '../src/hy-mt3/engine.js';
+import {
+  defaultIntraOpThreads,
+  discoverCascadeDraftSpec,
+  normalizeBergamotCjkDraft,
+  resolveEngineLlmTuning,
+  shouldUseBergamotFastPath,
+} from '../src/hy-mt3/engine.js';
 import { buildTargetShortlist, unionSourceTokensIntoShortlist } from '../src/hy-mt3/languages.js';
 import { GgmlType, GgufValueType } from '../src/hy-mt3/types.js';
 
@@ -1359,6 +1370,38 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     const q0 = bin[4096] & 0x03;
     // iq2sRow all zero payload -> grid[0]=8, db0=0.25*0.5*0.25=0.03125 -> 0.03125 * 8 = 0.25 -> (q0 - 2)*s0 ~= 0.25
     expect((q0 - 2) * s0).toBeCloseTo(0.25, 2);
+
+    // Also verify Q2_G16 MoE export (flags=7, 20 bytes/block: 16B lo2 + 4B int8 sub-scales)
+    const g16Onnx = path.join(TEST_TMP_ROOT, 'hy-v3-g16.onnx');
+    const g16Data = path.join(TEST_TMP_ROOT, 'hy-v3-g16.onnx.data');
+    const g16Experts = path.join(TEST_TMP_ROOT, 'hy-v3-g16-experts.mtran.bin');
+    const g16Reader = await GgufReader.open(ggufPath);
+    const g16Res = await convertGgufToOnnx(g16Reader, {
+      onnxPath: g16Onnx,
+      externalDataPath: g16Data,
+      expertsPath: `${g16Experts}.staging`,
+      customOps: true,
+      expertBits: 2,
+      q2Group16: true,
+    });
+    await g16Reader.close();
+    await fs.rename(`${g16Experts}.staging`, g16Experts);
+    expect(g16Res.hasExperts).toBe(true);
+
+    const g16Bin = await fs.readFile(g16Experts);
+    expect(g16Bin.subarray(0, 8).toString('ascii')).toBe('MTMOE001');
+    expect(g16Bin.readUInt32LE(48)).toBe(7); // flags: fp16_scales(1) | fused_gu(2) | group16(4)
+    const g16GuQBytes = 2 * moeInter * nbH * 20;
+    const g16DownQBytes = H * nbE * 20;
+    const g16RawExpert = g16GuQBytes + guSBytes + g16DownQBytes + downSBytes;
+    const g16Stride = (g16RawExpert + 63) & ~63;
+    expect(g16Bin.length).toBe(4096 + E * g16Stride);
+
+    // Check super-scale and int8 sub-scale reconstruct ~0.25 on constant block (superScale already encodes /63)
+    const g16Super = fp16ToFloat32(g16Bin.readUInt16LE(4096 + g16GuQBytes));
+    const g16Sub0 = g16Bin.readInt8(4096 + 16);
+    const g16Q0 = (g16Bin[4096] & 0x03) - 2;
+    expect(g16Super * g16Sub0 * g16Q0).toBeCloseTo(0.25, 1);
   });
 
   test('downloadStreaming uses parallel HTTP Range requests and falls back cleanly without Range', async () => {
@@ -2695,6 +2738,23 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       expect(layerBits.includes(3)).toBe(false);
       expect(resCompact.tensors.l2_qkv_q4.bits).toBe(4);
       expect(resCompact.tensors.l2_d_q4.bits).toBe(4);
+
+      // Q2_G16 export: 20B/blk [16B lo2 + 4B int8_t sub[-63..63]] + float16 super-scale
+      const resG16 = await convertGgufToOnnx(gguf, {
+        onnxPath: path.join(outDir, 'g16.onnx'),
+        externalDataPath: path.join(outDir, 'g16.onnx.data'),
+        quantMode: 'g16',
+        fp16Scales: true,
+        customOps: true,
+      });
+      expect(resG16.tensors.l0_gu_q4.bits).toBe(4);
+      const g16GuCount = [2, 3].filter(l => resG16.tensors[`l${l}_gu_q4`].qformat === 'q2_g16').length;
+      expect(g16GuCount).toBeGreaterThanOrEqual(1);
+      const g16SampleL = [2, 3].find(l => resG16.tensors[`l${l}_gu_q4`].qformat === 'q2_g16')!;
+      expect(resG16.tensors[`l${g16SampleL}_gu_q4`].bits).toBe(2);
+      expect(resG16.tensors[`l${g16SampleL}_gu_q4`].dims.at(-1)).toBe(20);
+      expect(resG16.tensors[`l${g16SampleL}_gu_scales`].dtype).toBe('float16');
+      expect(resG16.tensors[`l${g16SampleL}_d_q4`].bits).toBe(4);
     } finally {
       await gguf.close();
     }
@@ -2841,15 +2901,38 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       await cascadeEng.destroy();
     }
 
-    // Selective Bergamot fast-path structural guard & 30b-q2 variant resolution
-    expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '今天的天气真好。' }, 'The weather is great today.')).toBe(true);
+    // Selective Bergamot fast-path (ko->en, fr->en), CJK draft norm, Q2_G16 quant helper & cascade discovery
+    expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '今天的天气真好。' }, 'The weather is great today.')).toBe(false);
+    expect(shouldUseBergamotFastPath({ fromLang: 'ko', toLang: 'en', content: '오늘 날씨가 참 좋습니다.' }, 'The weather is really nice today.')).toBe(true);
     expect(shouldUseBergamotFastPath({ fromLang: 'fr', toLang: 'en', content: 'Le temps est beau.' }, 'The weather is nice.')).toBe(true);
     expect(shouldUseBergamotFastPath({ fromLang: 'de', toLang: 'en', content: 'Das Wetter ist heute gut.' }, 'The weather is good today.')).toBe(false);
     expect(shouldUseBergamotFastPath({ fromLang: 'en', toLang: 'zh-Hans', content: 'The weather is great.' }, '天气很好。')).toBe(false);
     expect(shouldUseBergamotFastPath({ fromLang: 'fr', toLang: 'de', content: 'Le temps est beau.' }, 'Das Wetter ist schoen.')).toBe(false);
-    expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '2026年发布了新版本。' }, 'A new version was released in 2026.')).toBe(false);
-    expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '今天的天气真好。', glossary: { 天气: 'climate' } }, 'The weather is great today.')).toBe(false);
+    expect(shouldUseBergamotFastPath({ fromLang: 'ko', toLang: 'en', content: '2026년에 출시되었습니다.' }, 'Released in 2026.')).toBe(false);
+    expect(shouldUseBergamotFastPath({ fromLang: 'fr', toLang: 'en', content: 'Le temps est beau.', glossary: { temps: 'weather' } }, 'The weather is nice.')).toBe(false);
+    expect(normalizeBergamotCjkDraft('你 好, 世界. 圆周率是 3.14!', 'zh-Hans')).toBe('你好，世界。圆周率是 3.14！');
+    expect(normalizeBergamotCjkDraft('Hello, world.', 'en')).toBe('Hello, world.');
+
+    const g16Row = new Float32Array(64);
+    for (let i = 0; i < 64; i++) g16Row[i] = (i < 16 ? 2.5 : -0.4) * Math.sin(i + 1);
+    const g16Q = new Uint8Array(20);
+    const g16S = new Uint16Array(1);
+    quantizeRowBlock64Q2G16(g16Row, 64, g16Q, 0, g16S, 0);
+    expect(fp16ToFloat32(g16S[0])).toBeGreaterThan(0);
+    for (let g = 0; g < 4; g++) {
+      const sSigned = (g16Q[16 + g] << 24) >> 24;
+      expect(Math.abs(sSigned)).toBeLessThanOrEqual(63);
+    }
+
+    const cascDir = path.join(outDir, 'cascade-discovery');
+    await fs.mkdir(path.join(cascDir, 'hy-mt3-1.8b-mixed'), { recursive: true });
+    await fs.writeFile(path.join(cascDir, 'hy-mt3-1.8b-mixed', 'manifest.json'), '{}');
+    expect(discoverCascadeDraftSpec(resolveHyMt3Variant('30b-a3b', cascDir), cascDir)).toBe('1.8b-mixed');
+    expect(discoverCascadeDraftSpec(resolveHyMt3Variant('30b-a3b', cascDir), cascDir, false)).toBeUndefined();
+
     expect(resolveHyMt3Variant('30b-q2')).toMatchObject({ variant: '30b-q2', packageDirName: 'hy-mt3-30b-a3b-q2', defaultExpertBits: 2 });
-    expect(resolveExportSource('30b-a3b-q2')).toMatchObject({ variant: '30b-q2', filename: 'Hy-MT3-30B-A3B-IQ2.gguf', defaultExpertBits: 2 });
+    expect(resolveHyMt3Variant('1.8b-q2g16')).toMatchObject({ variant: '1.8b-q2g16', packageDirName: 'hy-mt3-1.8b-q2g16', defaultExpertBits: 4 });
+    expect(resolveHyMt3Variant('30b-q2g16')).toMatchObject({ variant: '30b-q2g16', packageDirName: 'hy-mt3-30b-a3b-q2g16', defaultExpertBits: 2 });
+    expect(resolveExportSource('30b-a3b-q2g16')).toMatchObject({ variant: '30b-q2g16', filename: 'Hy-MT3-30B-A3B-IQ2.gguf', defaultExpertBits: 2, defaultQ2Group16: true });
   });
 });

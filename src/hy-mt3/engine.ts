@@ -686,6 +686,22 @@ function splitOuterWhitespace(text: string): { before: string; content: string; 
   return { before: match[1], content: match[2], after: match[3] };
 }
 
+const CJK_DRAFT_NORM_LANGS = new Set(['zh-Hans', 'zh-Hant', 'yue', 'ja']);
+
+export function normalizeBergamotCjkDraft(text: string, toLang: string): string {
+  const normTo = resolveHyMt3Language(toLang)?.code ?? toLang;
+  if (!text || !CJK_DRAFT_NORM_LANGS.has(normTo) || !/[\u4e00-\u9fff\u3040-\u30ff]/.test(text)) return text;
+  return text
+    .replace(/([\u4e00-\u9fff\u3040-\u30ff])\s+([\u4e00-\u9fff\u3040-\u30ff])/g, '$1$2')
+    .replace(/([\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9)])\s*,\s*(?!\d)(?=$|[\u4e00-\u9fff\u3040-\u30ff\sA-Za-z0-9])/g, '$1，')
+    .replace(/([\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9)])\s*\.\s*(?=$|[\u4e00-\u9fff\u3040-\u30ff\s])/g, '$1。')
+    .replace(/([\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9)])\s*\?\s*(?=$|[\u4e00-\u9fff\u3040-\u30ff\s])/g, '$1？')
+    .replace(/([\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9)])\s*!\s*(?=$|[\u4e00-\u9fff\u3040-\u30ff\s])/g, '$1！')
+    .replace(/([\u4e00-\u9fff\u3040-\u30ff])\s*:\s*/g, '$1：')
+    .replace(/([\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9)])\s*;\s*(?=$|[\u4e00-\u9fff\u3040-\u30ff\s])/g, '$1；')
+    .replace(/([，。？！：；、])\s+/g, '$1');
+}
+
 export function shouldUseBergamotFastPath(
   item: {
     fromLang: string;
@@ -705,7 +721,7 @@ export function shouldUseBergamotFastPath(
   }
   const normFrom = resolveHyMt3Language(item.fromLang)?.code ?? item.fromLang;
   const normTo = resolveHyMt3Language(item.toLang)?.code ?? item.toLang;
-  if (!normFrom || !normTo || normFrom === 'auto' || normFrom === normTo) return false;
+  if (!normFrom || !normTo || normFrom === 'auto' || normFrom === normTo || normTo !== 'en') return false;
 
   const src = item.content.trim();
   const out = draftText.trim();
@@ -714,18 +730,16 @@ export function shouldUseBergamotFastPath(
   if (/[0-9`{}[\]()<>\\/|+=@#^*~"“”'‘’「」『』【】《》]/.test(src)) return false;
   if ((src.match(/[，。；！？,.;!?、：:]/g) ?? []).length > 2) return false;
 
-  const isSourceCjk = normFrom === 'zh-Hans' || normFrom === 'zh-Hant' || normFrom === 'ja' || normFrom === 'ko';
-  if (normTo === 'en') {
-    if (isSourceCjk) {
-      if (src.length > 90 || /[A-Za-z]/.test(src)) return false;
-      if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(out)) return false;
-      return out.length >= 2 && out.length <= Math.max(24, src.length * 4.5);
-    }
-    if (normFrom === 'fr') {
-      const words = src.split(/\s+/);
-      if (src.length > 100 || words.length > 16) return false;
-      return out.length >= 2 && out.length <= Math.max(24, src.length * 2.5);
-    }
+  // Strictly verified +chrF++ / zero-loss Bergamot fast-path pairs (ko->en, fr->en); zh->en/ja->en need LLM verification.
+  if (normFrom === 'ko') {
+    if (src.length > 90 || /[A-Za-z]/.test(src)) return false;
+    if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(out)) return false;
+    return out.length >= 2 && out.length <= Math.max(24, src.length * 4.5);
+  }
+  if (normFrom === 'fr') {
+    const words = src.split(/\s+/);
+    if (src.length > 100 || words.length > 16) return false;
+    return out.length >= 2 && out.length <= Math.max(24, src.length * 2.5);
   }
 
   return false;
@@ -1118,13 +1132,14 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         this.resolveLlmTuning().specJudgeMargin > 0 && process.env.MTRAN_LLM_BERGAMOT_FASTPATH?.trim() === '1';
       for (let k = 0; k < missingIndices.length; k++) {
         const idx = missingIndices[k];
-        const t = texts[k];
-        if (t && t.trim()) {
-          if (enableFastPath && shouldUseBergamotFastPath(items[idx], t)) {
-            fastAcceptTexts[idx] = t;
+        const rawDraft = texts[k];
+        if (rawDraft && rawDraft.trim()) {
+          const normalized = normalizeBergamotCjkDraft(rawDraft, items[idx].toLang);
+          if (enableFastPath && shouldUseBergamotFastPath(items[idx], normalized)) {
+            fastAcceptTexts[idx] = normalized;
           }
-          draftTexts[idx] = t;
-          draftIds[idx] = this.tokenizer.encodePlain(t);
+          draftTexts[idx] = normalized;
+          draftIds[idx] = this.tokenizer.encodePlain(normalized);
         }
       }
     }
@@ -2353,9 +2368,74 @@ function applyDraftProviders(engine: HyMt3EngineImpl, resolved: GetSharedHyMt3En
   }
 }
 
+export function discoverCascadeDraftSpec(
+  targetSpec: ReturnType<typeof resolveHyMt3Variant>,
+  modelDir: string,
+  cascadeOverride?: string | false
+): string | undefined {
+  const is30B =
+    targetSpec.variant.toLowerCase().includes('30b') ||
+    targetSpec.packageDirName.toLowerCase().includes('30b');
+  if (!is30B || cascadeOverride === false) return undefined;
+  const rawToggle = (process.env.MTRAN_HY_MT3_CASCADE ?? '').trim().toLowerCase();
+  if (rawToggle === '0' || rawToggle === 'false' || rawToggle === 'off') return undefined;
+
+  const explicit = typeof cascadeOverride === 'string' && cascadeOverride.trim()
+    ? cascadeOverride.trim()
+    : process.env.MTRAN_HY_MT3_CASCADE_SPEC?.trim();
+  if (explicit) {
+    return explicit.toLowerCase().includes('30b') ? undefined : explicit;
+  }
+
+  const parentDir = targetSpec.localDir ? path.dirname(targetSpec.localDir) : undefined;
+  const candidates = ['hy-mt3-1.8b-mixed', 'hy-mt3-1.8b', 'hy-mt3-1.8b-q2g16', 'hy-mt3-1.8b-q3', 'hy-mt3-1.8b-compact'];
+  for (const base of [modelDir, ...(parentDir ? [parentDir] : [])]) {
+    if (!base) continue;
+    for (const dirName of candidates) {
+      if (existsSync(path.join(base, dirName, 'manifest.json'))) {
+        return base === modelDir ? dirName.replace(/^hy-mt3-/, '') : path.join(base, dirName);
+      }
+    }
+  }
+  return undefined;
+}
+
 export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions = {}): Promise<HyMt3ServiceEngine> {
-  const resolved = await resolveDefaultOptions(options);
-  const spec = resolveHyMt3Variant(resolved.spec, resolved.modelDir);
+  const resolvedBase = await resolveDefaultOptions(options);
+  const spec = resolveHyMt3Variant(resolvedBase.spec, resolvedBase.modelDir);
+  const cascadeSpec =
+    resolvedBase.draftTokenIdsBatchProvider === undefined
+      ? discoverCascadeDraftSpec(spec, resolvedBase.modelDir, resolvedBase.cascadeDraftSpec)
+      : undefined;
+  const resolved: GetSharedHyMt3EngineOptions & { modelDir: string; idleTimeoutSec: number } =
+    cascadeSpec && resolvedBase.draftTokenIdsBatchProvider === undefined
+      ? {
+          ...resolvedBase,
+          cascadeDraftSpec: cascadeSpec,
+          draftTokenIdsBatchProvider: async (fromLang: string, toLang: string, texts: string[]) => {
+            const draftEng = await getSharedHyMt3Engine({
+              spec: cascadeSpec,
+              modelDir: resolvedBase.modelDir,
+              offline: resolvedBase.offline,
+              memLimitMb: resolvedBase.memLimitMb,
+              intraOpThreads: resolvedBase.intraOpThreads,
+              useLutGemm: resolvedBase.useLutGemm,
+              customOps: resolvedBase.customOps,
+              device: resolvedBase.device,
+              url: resolvedBase.url,
+              idleTimeoutSec: resolvedBase.idleTimeoutSec,
+              draftProvider: resolvedBase.draftProvider,
+              draftBatchProvider: resolvedBase.draftBatchProvider,
+              cascadeDraftSpec: false,
+            });
+            if (draftEng.translateTokenBatchForCascade) {
+              return draftEng.translateTokenBatchForCascade(fromLang, toLang, texts);
+            }
+            const outs = await draftEng.translateBatchAsync?.(fromLang, toLang, texts);
+            return outs ? outs.map(text => ({ tokenIds: null, text })) : [];
+          },
+        }
+      : resolvedBase;
   const effectiveDevice = process.env.MT_CPU_ONLY === 'true' ? 'cpu' : (resolved.device ?? 'auto');
   const key = `${spec.localDir ?? spec.packageDirName}|${path.resolve(resolved.modelDir)}|mem=${resolved.memLimitMb ?? 0}|dev=${effectiveDevice}|url=${resolved.url ?? ''}`;
   const idleTimeoutMs = Math.max(0, Number(resolved.idleTimeoutSec) || 0) * 1000;

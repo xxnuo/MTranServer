@@ -47,9 +47,9 @@ export interface HyMt3LanguageEntry {
   tier: 'core33' | 'minority5' | 'extended64';
 }
 
-export type HyMt3QuantFormat = 'q2_b64' | 'q3_b64' | 'q4_b64';
+export type HyMt3QuantFormat = 'q2_b64' | 'q2_g16' | 'q3_b64' | 'q4_b64';
 
-export type HyMt3QuantMode = 'q4' | 'q3' | 'mixed' | 'compact';
+export type HyMt3QuantMode = 'q4' | 'q3' | 'mixed' | 'compact' | 'g16';
 
 export type HyMt3ShortlistMode = 'safe' | 'tight' | 'lexical';
 

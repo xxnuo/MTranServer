@@ -17,6 +17,7 @@ interface ExportSourceSpec {
   recommendedRepetitionPenalty: number;
   defaultExpertBits: 2 | 3 | 4;
   defaultQuantMode?: HyMt3QuantMode;
+  defaultQ2Group16?: boolean;
 }
 
 const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
@@ -68,6 +69,15 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     defaultExpertBits: 4,
     defaultQuantMode: 'compact',
   },
+  '1.8b-q2g16': {
+    variant: '1.8b-q2g16',
+    repoId: 'tencent/Hy-MT3-1.8B-GGUF',
+    filename: 'Hy-MT3-1.8B-Q8_0.gguf',
+    recommendedRepetitionPenalty: 1.05,
+    defaultExpertBits: 4,
+    defaultQuantMode: 'g16',
+    defaultQ2Group16: true,
+  },
   '30b': {
     variant: '30b-a3b',
     repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
@@ -99,6 +109,24 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     recommendedRepetitionPenalty: 1.0,
     defaultExpertBits: 2,
     defaultQuantMode: 'q4',
+  },
+  '30b-q2g16': {
+    variant: '30b-q2g16',
+    repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
+    filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+    defaultQuantMode: 'q4',
+    defaultQ2Group16: true,
+  },
+  '30b-a3b-q2g16': {
+    variant: '30b-q2g16',
+    repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
+    filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+    defaultQuantMode: 'q4',
+    defaultQ2Group16: true,
   },
   '30b-q4': {
     variant: '30b-q4',
@@ -394,6 +422,7 @@ export interface ExportHyMt3ModelOptions {
   outputDir: string;
   expertBits?: 2 | 3 | 4;
   asymmetricMoe?: boolean;
+  q2Group16?: boolean;
   quantMode?: HyMt3QuantMode;
   fp16Scales?: boolean;
   cacheDir?: string;
@@ -402,7 +431,7 @@ export interface ExportHyMt3ModelOptions {
 
 function parseEnvQuantMode(): HyMt3QuantMode | undefined {
   const raw = process.env.MTRAN_EXPORT_QUANT?.trim().toLowerCase();
-  if (raw === 'q4' || raw === 'q3' || raw === 'mixed' || raw === 'compact') {
+  if (raw === 'q4' || raw === 'q3' || raw === 'mixed' || raw === 'compact' || raw === 'g16') {
     return raw;
   }
   return undefined;
@@ -415,6 +444,7 @@ export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promis
     envBitsRaw === '2' ? 2 : envBitsRaw === '3' ? 3 : envBitsRaw === '4' ? 4 : undefined;
   const expertBits = options.expertBits ?? envBits ?? spec.defaultExpertBits;
   const quantMode = options.quantMode ?? parseEnvQuantMode() ?? spec.defaultQuantMode ?? 'q4';
+  const q2Group16 = options.q2Group16 ?? spec.defaultQ2Group16 ?? (quantMode === 'g16');
   const fp16Env = process.env.MTRAN_EXPORT_FP16_SCALES?.trim().toLowerCase();
   const fp16Scales =
     options.fp16Scales ??
@@ -490,6 +520,7 @@ export async function exportHyMt3Model(options: ExportHyMt3ModelOptions): Promis
       repetitionPenalty: spec.recommendedRepetitionPenalty,
       expertBits,
       asymmetricMoe,
+      q2Group16,
       quantMode,
       fp16Scales,
     });
