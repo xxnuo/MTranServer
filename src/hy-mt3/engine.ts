@@ -125,11 +125,11 @@ export function resolveEngineLlmTuning(
   const hasEnvUncertain = (process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN?.trim() ?? '') !== '';
   const hasEnvFullPass = (process.env.MTRAN_LLM_SPEC_FULL_PASS?.trim() ?? '') !== '';
   const forcedZeroMargin = hasEnvMargin && env.specJudgeMargin === 0;
-  // Dense 1.8B uses guarded (3.2/2.4/4.2); 30B MoE restores Wave 4 (2.2/1.2/3.0) calibrated defaults.
+  // Dense 1.8B uses calibrated (2.8/2.0/3.6); 30B MoE keeps Wave 4 (2.2/1.2/3.0) defaults.
   const defaultCalib = hasDraftBatchProvider && !forcedZeroMargin;
-  const defMid = isMoe ? 2.2 : 3.2;
-  const defStrict = isMoe ? 1.2 : 2.4;
-  const defUnc = isMoe ? 3.0 : 4.2;
+  const defMid = isMoe ? 2.2 : 2.8;
+  const defStrict = isMoe ? 1.2 : 2.0;
+  const defUnc = isMoe ? 3.0 : 3.6;
   return {
     prefixCacheCapacity: overrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
     specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (defaultCalib ? defMid : 0.0)),

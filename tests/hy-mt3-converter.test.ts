@@ -1872,9 +1872,9 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(frames[1].oneShotDraftPrefill).toBe(true);
     expect(frames[1].hasTrailer).toBe(true);
     expect(frames[1].hasSpecTrailer).toBe(true);
-    expect(frames[1].specJudgeMargin).toBeCloseTo(3.2, 4);
-    expect(frames[1].specJudgeStrictMargin).toBeCloseTo(2.4, 4);
-    expect(frames[1].specJudgeUncertainMargin).toBeCloseTo(4.2, 4);
+    expect(frames[1].specJudgeMargin).toBeCloseTo(2.8, 4);
+    expect(frames[1].specJudgeStrictMargin).toBeCloseTo(2.0, 4);
+    expect(frames[1].specJudgeUncertainMargin).toBeCloseTo(3.6, 4);
     expect(frames[1].specFullPassAccept).toBe(true);
     expect(frames[1].moeTopKThreshold).toBeCloseTo(0.9, 4);
     // Frame 4: cross-language co-batch -> flags & 8u per-item prefixIds & shortlistIds
@@ -2135,9 +2135,9 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
 
       const withDraft = resolveEngineLlmTuning(undefined, true);
       expect(withDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
-      expect(withDraft.specJudgeMargin).toBeCloseTo(3.2, 6);
-      expect(withDraft.specJudgeStrictMargin).toBeCloseTo(2.4, 6);
-      expect(withDraft.specJudgeUncertainMargin).toBeCloseTo(4.2, 6);
+      expect(withDraft.specJudgeMargin).toBeCloseTo(2.8, 6);
+      expect(withDraft.specJudgeStrictMargin).toBeCloseTo(2.0, 6);
+      expect(withDraft.specJudgeUncertainMargin).toBeCloseTo(3.6, 6);
       expect(withDraft.specFullPassAccept).toBe(true);
 
       const withoutDraft = resolveEngineLlmTuning(undefined, false);
