@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -298,7 +299,7 @@ void testMmapMoe(std::uint32_t bits) {
   constexpr std::size_t B = 1;
   constexpr std::size_t S = 3;
 
-  const std::size_t bpb = bits == 4 ? 32 : 16;
+  const std::size_t bpb = bits == 4 ? 32 : (bits == 3 ? 24 : 16);
   const std::size_t nb_h = H / 64;
   const std::size_t nb_i = I / 64;
   const std::size_t gate_q_bytes = I * nb_h * bpb;
@@ -388,6 +389,16 @@ void testMmapMoe(std::uint32_t bits) {
             bs += static_cast<float>(static_cast<int>(qp[j] & 0x0Fu) - 8) * xb[2 * j] +
                   static_cast<float>(static_cast<int>(qp[j] >> 4) - 8) * xb[2 * j + 1];
           }
+        } else if (bits == 3) {
+          std::uint16_t hi1[4];
+          std::memcpy(hi1, qp + 16, sizeof(hi1));
+          for (std::size_t j = 0; j < 16; ++j) {
+            for (int k = 0; k < 4; ++k) {
+              const int q = static_cast<int>((qp[j] >> (2 * k)) & 0x03u) |
+                            (static_cast<int>((hi1[k] >> j) & 1u) << 2);
+              bs += static_cast<float>(q - 4) * xb[4 * j + k];
+            }
+          }
         } else {
           for (std::size_t j = 0; j < 16; ++j) {
             for (int k = 0; k < 4; ++k) {
@@ -461,7 +472,7 @@ void testMmapMoeFlags3(std::uint32_t bits) {
   constexpr std::size_t B = 1;
   constexpr std::size_t S = 3;
 
-  const std::size_t bpb = bits == 4 ? 32 : 16;
+  const std::size_t bpb = bits == 4 ? 32 : (bits == 3 ? 24 : 16);
   const std::size_t nb_h = H / 64;
   const std::size_t nb_i = I / 64;
   const std::size_t gu_q_bytes = 2 * I * nb_h * bpb;
@@ -544,6 +555,16 @@ void testMmapMoeFlags3(std::uint32_t bits) {
           for (std::size_t j = 0; j < 32; ++j) {
             bs += static_cast<float>(static_cast<int>(qp[j] & 0x0Fu) - 8) * xb[2 * j] +
                   static_cast<float>(static_cast<int>(qp[j] >> 4) - 8) * xb[2 * j + 1];
+          }
+        } else if (bits == 3) {
+          std::uint16_t hi1[4];
+          std::memcpy(hi1, qp + 16, sizeof(hi1));
+          for (std::size_t j = 0; j < 16; ++j) {
+            for (int k = 0; k < 4; ++k) {
+              const int q = static_cast<int>((qp[j] >> (2 * k)) & 0x03u) |
+                            (static_cast<int>((hi1[k] >> j) & 1u) << 2);
+              bs += static_cast<float>(q - 4) * xb[4 * j + k];
+            }
           }
         } else {
           for (std::size_t j = 0; j < 16; ++j) {
@@ -1199,6 +1220,516 @@ void testGqaPrefixAndFusedOps() {
   std::cout << "[PASS] testGqaPrefixAndFusedOps\n";
 }
 
+void testQ3AndN16Kernels() {
+  std::mt19937 rng(20261203);
+  std::uniform_real_distribution<float> fdist(-1.2f, 1.2f);
+  std::uniform_int_distribution<int> bdist(0, 255);
+
+  auto test_matmul_suite = [&](std::size_t N, std::size_t K, bool fp16_sc) {
+    const std::size_t nb = K / 64;
+    const std::size_t stride = N + 5;
+
+    std::vector<std::uint8_t> w_q3(N * nb * 24);
+    std::vector<std::uint8_t> w_q4(N * nb * 32);
+    std::vector<std::uint8_t> w_q2(N * nb * 16);
+    std::vector<float> w_sc_f32(N * nb);
+    std::vector<std::uint16_t> w_sc_f16(N * nb);
+    std::vector<float> bias(N);
+    for (auto& b : w_q3) b = static_cast<std::uint8_t>(bdist(rng));
+    for (auto& b : w_q4) b = static_cast<std::uint8_t>(bdist(rng));
+    for (auto& b : w_q2) b = static_cast<std::uint8_t>(bdist(rng));
+    for (std::size_t i = 0; i < N * nb; ++i) {
+      const float sc = 0.01f + std::abs(fdist(rng)) * 0.05f;
+      w_sc_f16[i] = mtran::hy_mt3::gpu::fp32ToFp16(sc);
+      w_sc_f32[i] = fp16_sc ? mtran::hy_mt3::gpu::fp16ToFp32(w_sc_f16[i]) : sc;
+    }
+    for (std::size_t r = 0; r < N; ++r) bias[r] = fdist(rng) * 0.25f;
+    const void* sc_ptr = fp16_sc ? static_cast<const void*>(w_sc_f16.data())
+                                 : static_cast<const void*>(w_sc_f32.data());
+
+    std::vector<std::uint8_t> q3_n8, q3_n16, q4_n16, q2_n16;
+    std::vector<std::uint16_t> q3_s8, q3_s16, q4_s16, q2_s16;
+    packQ3Block64ToN8K16(w_q3.data(), sc_ptr, fp16_sc, N, K, q3_n8, q3_s8);
+    packQ3Block64ToN16K16(w_q3.data(), sc_ptr, fp16_sc, N, K, q3_n16, q3_s16);
+    packQ4Block64ToN16K8Eo(w_q4.data(), sc_ptr, fp16_sc, N, K, q4_n16, q4_s16);
+    packQ2Block64ToN16K16(w_q2.data(), sc_ptr, fp16_sc, N, K, q2_n16, q2_s16);
+
+    const std::size_t M_cases[] = {1, 2, 5, 7, 13, 35, 65};
+    for (std::size_t M : M_cases) {
+      if (K > 512 && (M == 2 || M == 5 || M == 13)) continue;
+      std::vector<float> x(M * K);
+      for (float& v : x) v = fdist(rng);
+
+      std::vector<std::int8_t> x_q_eo(M * K), x_q_m4(M * K);
+      std::vector<float> x_sc_eo(M * nb), x_sc_m4(M * nb);
+      std::vector<std::int32_t> x_sums8(M * (K / 8)), x_sums2(M * nb);
+      for (std::size_t m = 0; m < M; ++m) {
+        quantizeRowBlock64EvenOdd(x.data() + m * K, K, x_q_eo.data() + m * K, x_sc_eo.data() + m * nb, x_sums8.data() + m * (K / 8));
+        quantizeRowBlock64Mod4(x.data() + m * K, K, x_q_m4.data() + m * K, x_sc_m4.data() + m * nb, x_sums2.data() + m * nb);
+      }
+
+      // Exact Q3 reference over quantized inputs.
+      auto compute_q3_ref = [&](const float* bptr, std::size_t r_beg, std::size_t r_end,
+                                float* dst, float accum_w, bool acc) {
+        for (std::size_t m = 0; m < M; ++m) {
+          for (std::size_t r = r_beg; r < r_end; ++r) {
+            float sum = bptr ? bptr[r] : 0.0f;
+            for (std::size_t b = 0; b < nb; ++b) {
+              const std::uint8_t* qp = w_q3.data() + (r * nb + b) * 24;
+              std::uint16_t hi1[4];
+              std::memcpy(hi1, qp + 16, sizeof(hi1));
+              const std::int8_t* xq = x_q_m4.data() + m * K + b * 64;
+              std::int32_t dot = 0;
+              for (std::size_t j = 0; j < 16; ++j) {
+                const std::uint8_t p = qp[j];
+                for (int l = 0; l < 4; ++l) {
+                  const int q = static_cast<int>((p >> (2 * l)) & 0x03u) |
+                                (static_cast<int>((hi1[l] >> j) & 1u) << 2);
+                  dot += q * static_cast<int>(xq[l * 16 + j]);
+                }
+              }
+              dot -= 2 * x_sums2[m * nb + b];
+              sum += static_cast<float>(dot) * (x_sc_m4[m * nb + b] * w_sc_f32[r * nb + b]);
+            }
+            if (acc) dst[m * stride + r] += accum_w * sum;
+            else dst[m * stride + r] = sum * accum_w;
+          }
+        }
+      };
+
+      for (bool use_accum : {false, true}) {
+        const float acc_w = use_accum ? 0.65f : 1.0f;
+        const float* bptr = use_accum ? nullptr : bias.data();
+        std::vector<float> init_buf(M * stride, 0.0f);
+        for (std::size_t i = 0; i < init_buf.size(); ++i) init_buf[i] = 0.2f * std::sin(0.03f * static_cast<float>(i));
+
+        std::vector<float> out_ref = init_buf;
+        std::vector<float> out_q3b = init_buf;
+        std::vector<float> out_q3n8 = init_buf;
+        std::vector<float> out_q3n16 = init_buf;
+        compute_q3_ref(bptr, 0, N, out_ref.data(), acc_w, use_accum);
+        matmulQ3Block64Range(
+            x_q_m4.data(), x_sc_m4.data(), x_sums2.data(), M, K,
+            w_q3.data(), sc_ptr, fp16_sc, bptr, 0, N, out_q3b.data(), stride, acc_w, use_accum);
+        matmulQ3N8K16Range(
+            x_q_m4.data(), x_sc_m4.data(), x_sums2.data(), M, K,
+            q3_n8.data(), q3_s8.data(), bptr, 0, N, out_q3n8.data(), stride, acc_w, use_accum);
+        matmulQ3N16K16Range(
+            x_q_m4.data(), x_sc_m4.data(), x_sums2.data(), M, K,
+            q3_n16.data(), q3_s16.data(), bptr, 0, N, out_q3n16.data(), stride, acc_w, use_accum);
+
+        const float tol = fp16_sc ? 5e-2f : 5e-3f;
+        for (std::size_t m = 0; m < M; ++m) {
+          for (std::size_t r = 0; r < N; ++r) {
+            assert(std::fabs(out_q3b[m * stride + r] - out_ref[m * stride + r]) < 5e-3f);
+            assert(std::fabs(out_q3n8[m * stride + r] - out_ref[m * stride + r]) < tol);
+            assert(std::fabs(out_q3n16[m * stride + r] - out_ref[m * stride + r]) < tol);
+          }
+        }
+      }
+
+      // Partial row_begin = 16 .. N (aligned to N16 & N8) for N16 kernels.
+      std::vector<float> out_q3_part_ref(M * stride, 0.0f), out_q3_part_n16(M * stride, 0.0f);
+      compute_q3_ref(bias.data(), 16, N, out_q3_part_ref.data(), 1.0f, false);
+      matmulQ3N16K16Range(
+          x_q_m4.data(), x_sc_m4.data(), x_sums2.data(), M, K,
+          q3_n16.data(), q3_s16.data(), bias.data(), 16, N, out_q3_part_n16.data(), stride, 1.0f, false);
+      for (std::size_t m = 0; m < M; ++m) {
+        for (std::size_t r = 16; r < N; ++r) {
+          assert(std::fabs(out_q3_part_n16[m * stride + r] - out_q3_part_ref[m * stride + r]) < (fp16_sc ? 5e-2f : 5e-3f));
+        }
+      }
+
+      // Q4 N16K8 vs Q4 Block64 and Q2 N16K16 vs Q2 Block64.
+      if (M == 1 || M == 7 || M == 35 || M == 65) {
+        std::vector<float> out_q4b(M * stride, 0.0f), out_q4n16(M * stride, 0.0f);
+        std::vector<float> out_q2b(M * stride, 0.0f), out_q2n16(M * stride, 0.0f);
+        matmulQ4Block64Range(
+            x_q_eo.data(), x_sc_eo.data(), x_sums8.data(), M, K,
+            w_q4.data(), sc_ptr, fp16_sc, bias.data(), 0, N, out_q4b.data(), stride, 1.0f, false);
+        matmulQ4N16K8Range(
+            x_q_eo.data(), x_sc_eo.data(), x_sums8.data(), M, K,
+            q4_n16.data(), q4_s16.data(), bias.data(), 0, N, out_q4n16.data(), stride, 1.0f, false);
+        matmulQ2Block64Range(
+            x_q_m4.data(), x_sc_m4.data(), x_sums2.data(), M, K,
+            w_q2.data(), sc_ptr, fp16_sc, bias.data(), 0, N, out_q2b.data(), stride, 1.0f, false);
+        matmulQ2N16K16Range(
+            x_q_m4.data(), x_sc_m4.data(), x_sums2.data(), M, K,
+            q2_n16.data(), q2_s16.data(), bias.data(), 0, N, out_q2n16.data(), stride, 1.0f, false);
+        const float tol42 = fp16_sc ? 8e-2f : 5e-2f;
+        for (std::size_t m = 0; m < M; ++m) {
+          for (std::size_t r = 0; r < N; ++r) {
+            assert(std::fabs(out_q4n16[m * stride + r] - out_q4b[m * stride + r]) < tol42);
+            assert(std::fabs(out_q2n16[m * stride + r] - out_q2b[m * stride + r]) < tol42);
+          }
+        }
+      }
+    }
+  };
+
+  test_matmul_suite(37, 256, false);
+  test_matmul_suite(37, 256, true);
+  test_matmul_suite(37, 1536, true);  // Hits nb=24 > 16 K-blocking + N16/N8 tails.
+
+  // Shortlist N16K8 LM head vs N8K8 LM head.
+  {
+    const std::size_t H = 256;
+    const std::size_t V = 96;
+    const std::size_t nb = H / 64;
+    std::vector<std::uint8_t> lm_q4(V * (H / 2));
+    std::vector<float> lm_scales(V * nb);
+    for (auto& b : lm_q4) b = static_cast<std::uint8_t>(bdist(rng));
+    for (float& s : lm_scales) {
+      s = mtran::hy_mt3::gpu::fp16ToFp32(mtran::hy_mt3::gpu::fp32ToFp16(0.02f + std::abs(fdist(rng)) * 0.03f));
+    }
+
+    const std::size_t num_rows = 4;
+    std::vector<std::vector<float>> rows_fp32(num_rows, std::vector<float>(H));
+    std::vector<std::vector<std::int8_t>> rows_q(num_rows, std::vector<std::int8_t>(H));
+    std::vector<std::vector<float>> rows_sc(num_rows, std::vector<float>(nb));
+    std::vector<std::vector<std::int32_t>> rows_s8(num_rows, std::vector<std::int32_t>(H / 8));
+    std::vector<std::vector<std::uint64_t>> rows_pen(num_rows, std::vector<std::uint64_t>((V + 63) / 64, 0));
+    std::vector<const float*> rp32(num_rows);
+    std::vector<const std::int8_t*> rpq(num_rows);
+    std::vector<const float*> rps(num_rows);
+    std::vector<const std::int32_t*> rpsum(num_rows);
+    std::vector<const std::uint64_t*> rppen(num_rows);
+    std::vector<const std::int32_t*> rpex(num_rows, nullptr);
+    std::vector<std::size_t> rexcnt(num_rows, 0);
+    for (std::size_t r = 0; r < num_rows; ++r) {
+      for (std::size_t h = 0; h < H; ++h) rows_fp32[r][h] = fdist(rng);
+      quantizeRowBlock64EvenOdd(rows_fp32[r].data(), H, rows_q[r].data(), rows_sc[r].data(), rows_s8[r].data());
+      rows_pen[r][0] = (std::uint64_t{1} << (r * 9 + 3));
+      rp32[r] = rows_fp32[r].data();
+      rpq[r] = rows_q[r].data();
+      rps[r] = rows_sc[r].data();
+      rpsum[r] = rows_s8[r].data();
+      rppen[r] = rows_pen[r].data();
+    }
+
+    std::vector<std::int32_t> shortlist;
+    for (std::int32_t id = 1; id < 90; id += 3) shortlist.push_back(id);  // 30 entries -> 1 N16 + 14 tail
+    std::vector<std::uint8_t> pq8, pq16;
+    std::vector<std::uint16_t> ps8, ps16;
+    packQ4ShortlistToN8K8Eo(lm_q4.data(), lm_scales.data(), shortlist.data(), shortlist.size(), H, pq8, ps8);
+    packQ4ShortlistToN16K8Eo(lm_q4.data(), lm_scales.data(), shortlist.data(), shortlist.size(), H, pq16, ps16);
+
+    std::vector<std::int32_t> draft_ids{1, 10, 22, 40};
+    std::vector<std::int32_t> tok8(num_rows), tok16(num_rows);
+    std::vector<float> max8(num_rows), max16(num_rows), tgt8(num_rows), tgt16(num_rows), p8(num_rows), p16(num_rows);
+    shortlistLmHeadN8K8Quantized(
+        rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), num_rows,
+        lm_q4.data(), lm_scales.data(), pq8.data(), ps8.data(), H, V, shortlist.data(), shortlist.size(),
+        1.12f, tok8.data(), {}, draft_ids.data(), max8.data(), tgt8.data(), p8.data());
+    shortlistLmHeadN16K8Quantized(
+        rp32.data(), rpq.data(), rps.data(), rpsum.data(), rppen.data(), rpex.data(), rexcnt.data(), num_rows,
+        lm_q4.data(), lm_scales.data(), pq16.data(), ps16.data(), H, V, shortlist.data(), shortlist.size(),
+        1.12f, tok16.data(), {}, draft_ids.data(), max16.data(), tgt16.data(), p16.data());
+    for (std::size_t r = 0; r < num_rows; ++r) {
+      assert(tok8[r] == tok16[r]);
+      assert(std::fabs(max8[r] - max16[r]) < 1e-4f);
+      assert(std::fabs(tgt8[r] - tgt16[r]) < 1e-4f);
+      assert(std::fabs(p8[r] - p16[r]) < 1e-4f);
+    }
+  }
+  std::cout << "[PASS] testQ3AndN16Kernels\n";
+}
+
+void testSkipRmsMod4AndInt8Kv() {
+  // 1. skipRmsNormQuantizeBlock64Mod4 vs skipRmsNormRow + quantizeRowBlock64Mod4
+  for (std::size_t H : {std::size_t{256}, std::size_t{1536}}) {
+    std::vector<float> res_ref(H), res_fused(H), branch(H), w(H);
+    for (std::size_t i = 0; i < H; ++i) {
+      res_ref[i] = res_fused[i] = std::sin(0.13f * static_cast<float>(i));
+      branch[i] = std::cos(0.09f * static_cast<float>(i)) * 0.4f;
+      w[i] = 0.7f + 0.02f * static_cast<float>(i % 17);
+    }
+    std::vector<float> norm_ref(H), norm_fused(H);
+    std::vector<std::int8_t> q_ref(H), q_fused(H);
+    std::vector<float> sc_ref(H / 64), sc_fused(H / 64);
+    std::vector<std::int32_t> sum_ref(H / 64), sum_fused(H / 64);
+    skipRmsNormRow(res_ref.data(), branch.data(), w.data(), H, 1e-6f, norm_ref.data());
+    quantizeRowBlock64Mod4(norm_ref.data(), H, q_ref.data(), sc_ref.data(), sum_ref.data());
+    skipRmsNormQuantizeBlock64Mod4(
+        res_fused.data(), branch.data(), w.data(), H, 1e-6f,
+        norm_fused.data(), q_fused.data(), sc_fused.data(), sum_fused.data());
+    for (std::size_t i = 0; i < H; ++i) {
+      assert(std::fabs(res_ref[i] - res_fused[i]) < 1e-5f);
+      assert(std::fabs(norm_ref[i] - norm_fused[i]) < 1e-5f);
+      assert(std::abs(static_cast<int>(q_ref[i]) - static_cast<int>(q_fused[i])) <= 1);
+    }
+    for (std::size_t b = 0; b < H / 64; ++b) {
+      assert(std::fabs(sc_ref[b] - sc_fused[b]) < 1e-5f);
+      assert(std::abs(sum_ref[b] - sum_fused[b]) <= 64);
+    }
+  }
+
+  // 2. ropeQkNormWriteKvI8 vs ropeQkNormWriteKvF16
+  {
+    constexpr std::size_t M = 3;
+    constexpr std::size_t nqh = 8;
+    constexpr std::size_t nkvh = 2;
+    constexpr std::size_t hd = 128;
+    constexpr std::size_t max_pos = 16;
+    constexpr std::size_t kv_stride = 12;
+    const std::size_t qkv_dim = (nqh + 2 * nkvh) * hd;
+
+    std::vector<float> qkv(M * qkv_dim), cos_c(max_pos * (hd / 2)), sin_c(max_pos * (hd / 2));
+    std::vector<float> qw(hd), kw(hd);
+    for (std::size_t i = 0; i < qkv.size(); ++i) qkv[i] = std::sin(0.07f * static_cast<float>(i)) * 1.5f;
+    for (std::size_t p = 0; p < max_pos; ++p) {
+      for (std::size_t d = 0; d < hd / 2; ++d) {
+        const float th = static_cast<float>(p + 1) * 0.03f * static_cast<float>(d);
+        cos_c[p * (hd / 2) + d] = std::cos(th);
+        sin_c[p * (hd / 2) + d] = std::sin(th);
+      }
+    }
+    for (std::size_t d = 0; d < hd; ++d) {
+      qw[d] = 0.9f + 0.01f * static_cast<float>(d % 9);
+      kw[d] = 1.1f - 0.01f * static_cast<float>(d % 11);
+    }
+    std::vector<std::int64_t> pos_ids{2, 5, 9};
+    std::vector<std::size_t> write_pos{2, 5, 9};
+
+    std::vector<float> q_f16(M * nqh * hd), q_i8(M * nqh * hd);
+    std::vector<std::uint16_t> kf16(nkvh * kv_stride * hd, 0), vf16(nkvh * kv_stride * hd, 0);
+    std::vector<std::int8_t> ki8(nkvh * kv_stride * hd, 0), vi8(nkvh * kv_stride * hd, 0);
+    std::vector<std::uint16_t> ksc(nkvh * kv_stride, 0), vsc(nkvh * kv_stride, 0);
+    std::vector<std::uint16_t*> kf16_p(M, kf16.data()), vf16_p(M, vf16.data());
+    std::vector<std::uint16_t*> ksc_p(M, ksc.data()), vsc_p(M, vsc.data());
+    std::vector<std::int8_t*> ki8_p(M, ki8.data()), vi8_p(M, vi8.data());
+
+    ropeQkNormWriteKvF16(
+        qkv.data(), pos_ids.data(), cos_c.data(), sin_c.data(), max_pos,
+        qw.data(), kw.data(), M, nqh, nkvh, hd, 1e-6f,
+        q_f16.data(), kf16_p.data(), vf16_p.data(), kv_stride, write_pos.data());
+    ropeQkNormWriteKvI8(
+        qkv.data(), pos_ids.data(), cos_c.data(), sin_c.data(), max_pos,
+        qw.data(), kw.data(), M, nqh, nkvh, hd, 1e-6f,
+        q_i8.data(), ki8_p.data(), ksc_p.data(), vi8_p.data(), vsc_p.data(), kv_stride, write_pos.data());
+    for (std::size_t i = 0; i < q_f16.size(); ++i) {
+      assert(std::fabs(q_f16[i] - q_i8[i]) < 1e-4f);
+    }
+    for (std::size_t h = 0; h < nkvh; ++h) {
+      for (std::size_t wp : write_pos) {
+        const float ks = mtran::hy_mt3::gpu::fp16ToFp32(ksc[h * kv_stride + wp]);
+        const float vs = mtran::hy_mt3::gpu::fp16ToFp32(vsc[h * kv_stride + wp]);
+        for (std::size_t d = 0; d < hd; ++d) {
+          const std::size_t off = (h * kv_stride + wp) * hd + d;
+          const float kd = static_cast<float>(ki8[off]) * ks;
+          const float vd = static_cast<float>(vi8[off]) * vs;
+          assert(std::fabs(kd - mtran::hy_mt3::gpu::fp16ToFp32(kf16[off])) < 0.04f);
+          assert(std::fabs(vd - mtran::hy_mt3::gpu::fp16ToFp32(vf16[off])) < 0.04f);
+        }
+      }
+    }
+  }
+
+  // 3. INT8 GQA single / batch / splitK vs exact reference
+  {
+    const std::size_t hd = 128;
+    const std::size_t num_q = 4;
+    const std::size_t prefix_len = 11;
+    const std::size_t max_suf = 7;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    std::vector<std::int8_t> pk(prefix_len * hd), pv(prefix_len * hd), sk(max_suf * hd), sv(max_suf * hd);
+    std::vector<std::uint16_t> pks(prefix_len), pvs(prefix_len), sks(max_suf), svs(max_suf);
+    for (std::size_t t = 0; t < prefix_len; ++t) {
+      pks[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.02f + 0.005f * static_cast<float>(t % 5));
+      pvs[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.015f + 0.004f * static_cast<float>(t % 7));
+      for (std::size_t d = 0; d < hd; ++d) {
+        pk[t * hd + d] = static_cast<std::int8_t>(static_cast<int>((t * 17 + d * 13) % 201) - 100);
+        pv[t * hd + d] = static_cast<std::int8_t>(static_cast<int>((t * 23 + d * 7) % 201) - 100);
+      }
+    }
+    for (std::size_t t = 0; t < max_suf; ++t) {
+      sks[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.025f + 0.003f * static_cast<float>(t % 4));
+      svs[t] = mtran::hy_mt3::gpu::fp32ToFp16(0.018f + 0.005f * static_cast<float>(t % 6));
+      for (std::size_t d = 0; d < hd; ++d) {
+        sk[t * hd + d] = static_cast<std::int8_t>(static_cast<int>((t * 31 + d * 11) % 201) - 100);
+        sv[t * hd + d] = static_cast<std::int8_t>(static_cast<int>((t * 19 + d * 29) % 201) - 100);
+      }
+    }
+
+    auto ref_gqa_i8 = [&](const float* q_tok, std::size_t suf_len, std::vector<float>& out) {
+      out.assign(num_q * hd, 0.0f);
+      const std::size_t tot = prefix_len + suf_len;
+      for (std::size_t g = 0; g < num_q; ++g) {
+        std::vector<double> scores(tot, 0.0);
+        double mx = -1e30;
+        for (std::size_t pos = 0; pos < tot; ++pos) {
+          const bool pre = pos < prefix_len;
+          const std::size_t t = pre ? pos : (pos - prefix_len);
+          const std::int8_t* kt = (pre ? pk.data() : sk.data()) + t * hd;
+          const float ks = mtran::hy_mt3::gpu::fp16ToFp32((pre ? pks.data() : sks.data())[t]);
+          double dot = 0.0;
+          for (std::size_t d = 0; d < hd; ++d) dot += static_cast<double>(q_tok[g * hd + d]) * static_cast<double>(kt[d]) * ks;
+          scores[pos] = dot * scale;
+          mx = std::max(mx, scores[pos]);
+        }
+        double denom = 0.0;
+        std::vector<double> acc(hd, 0.0);
+        for (std::size_t pos = 0; pos < tot; ++pos) {
+          const bool pre = pos < prefix_len;
+          const std::size_t t = pre ? pos : (pos - prefix_len);
+          const std::int8_t* vt = (pre ? pv.data() : sv.data()) + t * hd;
+          const float vs = mtran::hy_mt3::gpu::fp16ToFp32((pre ? pvs.data() : svs.data())[t]);
+          const double w = std::exp(scores[pos] - mx);
+          denom += w;
+          for (std::size_t d = 0; d < hd; ++d) acc[d] += w * static_cast<double>(vt[d]) * vs;
+        }
+        for (std::size_t d = 0; d < hd; ++d) out[g * hd + d] = static_cast<float>(acc[d] / denom);
+      }
+    };
+
+    const std::size_t M = 5;
+    std::vector<std::vector<float>> qs(M, std::vector<float>(num_q * hd));
+    std::vector<std::vector<float>> out_single(M, std::vector<float>(num_q * hd, 0.0f));
+    std::vector<std::vector<float>> out_batch(M, std::vector<float>(num_q * hd, 0.0f));
+    std::vector<const float*> q_ptrs(M);
+    std::vector<float*> ob_ptrs(M);
+    std::vector<std::size_t> valid_sl{2, 4, 5, 6, 7};
+    for (std::size_t m = 0; m < M; ++m) {
+      for (std::size_t i = 0; i < num_q * hd; ++i) qs[m][i] = std::sin(0.06f * static_cast<float>(m * 53 + i));
+      q_ptrs[m] = qs[m].data();
+      ob_ptrs[m] = out_batch[m].data();
+      gqaAttentionGroupI8Prefix(
+          qs[m].data(), pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+          sk.data(), sks.data(), sv.data(), svs.data(), valid_sl[m],
+          num_q, 0, hd, scale, out_single[m].data());
+    }
+    gqaAttentionBatchGroupI8Prefix(
+        q_ptrs.data(), valid_sl.data(), M,
+        pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+        sk.data(), sks.data(), sv.data(), svs.data(), max_suf,
+        num_q, 0, hd, scale, ob_ptrs.data());
+
+    for (std::size_t m = 0; m < M; ++m) {
+      std::vector<float> ref;
+      ref_gqa_i8(qs[m].data(), valid_sl[m], ref);
+      for (std::size_t i = 0; i < num_q * hd; ++i) {
+        assert(std::fabs(out_single[m][i] - ref[i]) < 5e-4f);
+        assert(std::fabs(out_batch[m][i] - ref[i]) < 5e-4f);
+      }
+    }
+
+    // SplitK + merge on token 4
+    const std::size_t tot4 = prefix_len + valid_sl[4];
+    std::vector<float> po(2 * num_q * hd, 0.0f), pm(2 * num_q, -1e30f), pl(2 * num_q, 0.0f);
+    gqaAttentionSplitKI8Prefix(
+        qs[4].data(), pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+        sk.data(), sks.data(), sv.data(), svs.data(), valid_sl[4],
+        0, 9, num_q, 0, hd, scale, po.data(), pm.data(), pl.data());
+    gqaAttentionSplitKI8Prefix(
+        qs[4].data(), pk.data(), pks.data(), pv.data(), pvs.data(), prefix_len,
+        sk.data(), sks.data(), sv.data(), svs.data(), valid_sl[4],
+        9, tot4, num_q, 0, hd, scale, po.data() + num_q * hd, pm.data() + num_q, pl.data() + num_q);
+    std::vector<float> out_split(num_q * hd, 0.0f);
+    gqaAttentionMergeSplitsF16(po.data(), pm.data(), pl.data(), 2, num_q, 0, hd, out_split.data());
+    for (std::size_t i = 0; i < num_q * hd; ++i) {
+      assert(std::fabs(out_split[i] - out_single[4][i]) < 1e-4f);
+    }
+  }
+  std::cout << "[PASS] testSkipRmsMod4AndInt8Kv\n";
+}
+
+void maybeRunMicrobench() {
+  const char* env_bench = std::getenv("MTRAN_BENCH");
+  if (!env_bench || std::strcmp(env_bench, "1") != 0) return;
+
+  auto time_us = [](int iters, auto&& fn) -> double {
+    fn();  // warmup
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) fn();
+    const auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(iters);
+  };
+
+  constexpr std::size_t K = 2560;
+  constexpr std::size_t N = 2560;
+  constexpr std::size_t nb = K / 64;
+  constexpr std::size_t maxM = 64;
+  std::vector<float> x(maxM * K, 0.1f), x_sc(maxM * nb, 0.01f), out(maxM * N, 0.0f), bias(N, 0.0f);
+  std::vector<std::int8_t> x_q_eo(maxM * K, 3), x_q_m4(maxM * K, 3);
+  std::vector<std::int32_t> x_s8(maxM * (K / 8), 24), x_s2(maxM * nb, 192);
+  std::vector<std::uint8_t> w_q4(N * nb * 32, 0x5Au), w_q3(N * nb * 24, 0x33u), w_q2(N * nb * 16, 0x55u);
+  std::vector<std::uint16_t> w_sc16(N * nb, mtran::hy_mt3::gpu::fp32ToFp16(0.02f));
+  std::vector<std::uint8_t> q4_n8, q4_n16, q3_n8, q3_n16, q2_n8, q2_n16;
+  std::vector<std::uint16_t> s4_n8, s4_n16, s3_n8, s3_n16, s2_n8, s2_n16;
+  packQ4Block64ToN8K8Eo(w_q4.data(), w_sc16.data(), true, N, K, q4_n8, s4_n8);
+  packQ4Block64ToN16K8Eo(w_q4.data(), w_sc16.data(), true, N, K, q4_n16, s4_n16);
+  packQ3Block64ToN8K16(w_q3.data(), w_sc16.data(), true, N, K, q3_n8, s3_n8);
+  packQ3Block64ToN16K16(w_q3.data(), w_sc16.data(), true, N, K, q3_n16, s3_n16);
+  packQ2Block64ToN8K16(w_q2.data(), w_sc16.data(), true, N, K, q2_n8, s2_n8);
+  packQ2Block64ToN16K16(w_q2.data(), w_sc16.data(), true, N, K, q2_n16, s2_n16);
+
+  std::cout << "\n[BENCH] backend=" << llmBackend() << " N=" << N << " K=" << K << "\n";
+  for (std::size_t M : {std::size_t{1}, std::size_t{16}, std::size_t{64}}) {
+    const int iters = M == 1 ? 80 : (M == 16 ? 25 : 10);
+    const double us_q4_n8 = time_us(iters, [&] {
+      matmulQ4N8K8Range(x_q_eo.data(), x_sc.data(), x_s8.data(), M, K, q4_n8.data(), s4_n8.data(), bias.data(), 0, N, out.data(), N);
+    });
+    const double us_q4_n16 = time_us(iters, [&] {
+      matmulQ4N16K8Range(x_q_eo.data(), x_sc.data(), x_s8.data(), M, K, q4_n16.data(), s4_n16.data(), bias.data(), 0, N, out.data(), N);
+    });
+    const double us_q3_n8 = time_us(iters, [&] {
+      matmulQ3N8K16Range(x_q_m4.data(), x_sc.data(), x_s2.data(), M, K, q3_n8.data(), s3_n8.data(), bias.data(), 0, N, out.data(), N);
+    });
+    const double us_q3_n16 = time_us(iters, [&] {
+      matmulQ3N16K16Range(x_q_m4.data(), x_sc.data(), x_s2.data(), M, K, q3_n16.data(), s3_n16.data(), bias.data(), 0, N, out.data(), N);
+    });
+    const double us_q2_n8 = time_us(iters, [&] {
+      matmulQ2N8K16Range(x_q_m4.data(), x_sc.data(), x_s2.data(), M, K, q2_n8.data(), s2_n8.data(), bias.data(), 0, N, out.data(), N);
+    });
+    const double us_q2_n16 = time_us(iters, [&] {
+      matmulQ2N16K16Range(x_q_m4.data(), x_sc.data(), x_s2.data(), M, K, q2_n16.data(), s2_n16.data(), bias.data(), 0, N, out.data(), N);
+    });
+    std::cout << "  M=" << M
+              << " Q4_N8K8=" << us_q4_n8 << "us Q4_N16K8=" << us_q4_n16 << "us"
+              << " Q3_N8K16=" << us_q3_n8 << "us Q3_N16K16=" << us_q3_n16 << "us"
+              << " Q2_N8K16=" << us_q2_n8 << "us Q2_N16K16=" << us_q2_n16 << "us\n";
+  }
+
+  // GQA F16 vs I8 bench (ctx=512, hd=128, nq=4)
+  constexpr std::size_t ctx = 512, hd = 128, nq = 4;
+  std::vector<float> q(maxM * nq * hd, 0.2f), att(maxM * nq * hd, 0.0f);
+  std::vector<std::uint16_t> kf16(ctx * hd, 0x3800u), vf16(ctx * hd, 0x3800u);
+  std::vector<std::int8_t> ki8(ctx * hd, 42), vi8(ctx * hd, 42);
+  std::vector<std::uint16_t> ksc(ctx, 0x3000u), vsc(ctx, 0x3000u);
+  const double us_gqa_f16 = time_us(200, [&] {
+    gqaAttentionGroupF16Prefix(q.data(), kf16.data(), vf16.data(), ctx, nullptr, nullptr, 0, nq, 0, hd, 0.088f, att.data());
+  });
+  const double us_gqa_i8 = time_us(200, [&] {
+    gqaAttentionGroupI8Prefix(q.data(), ki8.data(), ksc.data(), vi8.data(), vsc.data(), ctx, nullptr, nullptr, nullptr, nullptr, 0, nq, 0, hd, 0.088f, att.data());
+  });
+  std::vector<const float*> qps(16);
+  std::vector<float*> aps(16);
+  std::vector<std::size_t> sls(16, 16);
+  for (std::size_t i = 0; i < 16; ++i) {
+    qps[i] = q.data() + i * nq * hd;
+    aps[i] = att.data() + i * nq * hd;
+  }
+  const double us_bgqa_f16 = time_us(50, [&] {
+    gqaAttentionBatchGroupF16Prefix(qps.data(), sls.data(), 16, kf16.data(), vf16.data(), ctx - 16, kf16.data(), vf16.data(), 16, nq, 0, hd, 0.088f, aps.data());
+  });
+  const double us_bgqa_i8 = time_us(50, [&] {
+    gqaAttentionBatchGroupI8Prefix(qps.data(), sls.data(), 16, ki8.data(), ksc.data(), vi8.data(), vsc.data(), ctx - 16, ki8.data(), ksc.data(), vi8.data(), vsc.data(), 16, nq, 0, hd, 0.088f, aps.data());
+  });
+  std::cout << "  GQA(ctx=512,nq=4): M1_F16=" << us_gqa_f16 << "us M1_I8=" << us_gqa_i8
+            << "us M16_F16=" << us_bgqa_f16 << "us M16_I8=" << us_bgqa_i8 << "us\n";
+
+  // Fused norm/swiglu bench (H=2560, inter=6912)
+  std::vector<float> res(6912, 0.5f), br(6912, 0.2f), nw(6912, 1.0f), nout(6912);
+  const double us_srms = time_us(500, [&] {
+    skipRmsNormQuantizeBlock64Mod4(res.data(), br.data(), nw.data(), K, 1e-6f, nout.data(), x_q_m4.data(), x_sc.data(), x_s2.data());
+  });
+  const double us_swig = time_us(200, [&] {
+    swigluQuantizeBlock64Mod4(res.data(), br.data(), 6912, x_q_m4.data(), x_sc.data(), x_s2.data());
+  });
+  std::cout << "  Fused: SkipRmsMod4(2560)=" << us_srms << "us SwiGLUMod4(6912)=" << us_swig << "us\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1207,13 +1738,18 @@ int main() {
   testSwiGLU();
   testShortlistLmHeadQ4();
   testMmapMoe(4);
+  testMmapMoe(3);
   testMmapMoe(2);
   testMmapMoeFlags3(4);
+  testMmapMoeFlags3(3);
   testMmapMoeFlags3(2);
   testQuantizedMatmulAndGqaF16();
   testN8K8MatmulAndRouter();
   testN8K8ShortlistLmHead();
   testGqaPrefixAndFusedOps();
+  testQ3AndN16Kernels();
+  testSkipRmsMod4AndInt8Kv();
   std::cout << "ALL LLM OPS TESTS PASSED\n";
+  maybeRunMicrobench();
   return 0;
 }

@@ -1481,4 +1481,561 @@ void gqaAttentionSplitKF16PrefixAvx2(
   }
 }
 
+void skipRmsNormQuantizeBlock64Mod4Avx2(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept {
+  __m256 sq0 = _mm256_setzero_ps();
+  __m256 sq1 = _mm256_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 16 <= H; i += 16) {
+    const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(residual + i), _mm256_loadu_ps(branch_out + i));
+    const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(residual + i + 8), _mm256_loadu_ps(branch_out + i + 8));
+    _mm256_storeu_ps(residual + i, s0);
+    _mm256_storeu_ps(residual + i + 8, s1);
+    sq0 = _mm256_fmadd_ps(s0, s0, sq0);
+    sq1 = _mm256_fmadd_ps(s1, s1, sq1);
+  }
+  __m256 sq = _mm256_add_ps(sq0, sq1);
+  for (; i + 8 <= H; i += 8) {
+    const __m256 s = _mm256_add_ps(_mm256_loadu_ps(residual + i), _mm256_loadu_ps(branch_out + i));
+    _mm256_storeu_ps(residual + i, s);
+    sq = _mm256_fmadd_ps(s, s, sq);
+  }
+  float sum_sq = hsum256Ps(sq);
+  for (; i < H; ++i) {
+    const float s = residual[i] + branch_out[i];
+    residual[i] = s;
+    sum_sq += s * s;
+  }
+  const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(H) + eps);
+  const __m256 vinv = _mm256_set1_ps(inv);
+  const std::size_t nb = H / 64;
+  for (std::size_t b = 0; b < nb; ++b) {
+    alignas(32) float blk[64];
+    const std::size_t off = b * 64;
+    for (std::size_t j = 0; j < 64; j += 16) {
+      const __m256 n0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(residual + off + j), vinv), _mm256_loadu_ps(w + off + j));
+      const __m256 n1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(residual + off + j + 8), vinv), _mm256_loadu_ps(w + off + j + 8));
+      _mm256_store_ps(blk + j, n0);
+      _mm256_store_ps(blk + j + 8, n1);
+      _mm256_storeu_ps(normed_out + off + j, n0);
+      _mm256_storeu_ps(normed_out + off + j + 8, n1);
+    }
+    quantizeRowBlock64Mod4Avx2(blk, 64, x_q_m4 + off, x_scales + b, x_sums2 + b);
+  }
+}
+
+namespace {
+
+inline __m256i expandHi32Avx2(std::uint32_t m) noexcept {
+  const __m256i shuf_m = _mm256_setr_epi8(
+      0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+      2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+  const __m256i bit_m = _mm256_setr_epi8(
+      1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+      1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+  const __m256i four = _mm256_set1_epi8(4);
+  const __m256i vm = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(m)), shuf_m);
+  const __m256i hit = _mm256_cmpeq_epi8(_mm256_and_si256(vm, bit_m), bit_m);
+  return _mm256_and_si256(hit, four);
+}
+
+template <bool Fp16Scales>
+void matmulQ3Block64RangeAvx2Impl(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 24;
+  const __m128i mask2 = _mm_set1_epi8(0x03);
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  auto unpackQ3 = [&](const std::uint8_t* ptr, __m256i& w01, __m256i& w23) noexcept {
+    const __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+    const __m256i lo01 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_and_si128(p, mask2)),
+        _mm_and_si128(_mm_srli_epi16(p, 2), mask2), 1);
+    const __m256i lo23 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_and_si128(_mm_srli_epi16(p, 4), mask2)),
+        _mm_and_si128(_mm_srli_epi16(p, 6), mask2), 1);
+    std::uint32_t h01 = 0, h23 = 0;
+    std::memcpy(&h01, ptr + 16, 4);
+    std::memcpy(&h23, ptr + 20, 4);
+    w01 = _mm256_or_si256(lo01, expandHi32Avx2(h01));
+    w23 = _mm256_or_si256(lo23, expandHi32Avx2(h23));
+  };
+  auto dotQ3 = [&](__m256i w01, __m256i w23, __m256i x01, __m256i x23) noexcept {
+    const __m256i d16 = _mm256_add_epi16(_mm256_maddubs_epi16(w01, x01), _mm256_maddubs_epi16(w23, x23));
+    return _mm256_madd_epi16(d16, ones16);
+  };
+  auto writeOut = [&](std::size_t m, std::size_t r, float v) noexcept {
+    if (bias) v += bias[r];
+    float& dst = out[m * out_stride + r];
+    if (accum) dst += accum_weight * v;
+    else dst = v;
+  };
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q3 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    for (std::size_t m0 = 0; m0 < M; m0 += 4) {
+      const std::size_t tile = std::min<std::size_t>(4, M - m0);
+      if (tile == 4) {
+        __m128 acc = _mm_setzero_ps();
+        for (std::size_t b = 0; b < nb; ++b) {
+          __m256i w01, w23;
+          unpackQ3(wq + b * 24, w01, w23);
+          __m256i d[4];
+          for (std::size_t k = 0; k < 4; ++k) {
+            const std::int8_t* xq = x_q_m4 + (m0 + k) * K + b * 64;
+            d[k] = dotQ3(w01, w23, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq)),
+                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32)));
+          }
+          const __m128i xsum4 = _mm_setr_epi32(
+              x_sums2[(m0 + 0) * nb + b] * 2, x_sums2[(m0 + 1) * nb + b] * 2,
+              x_sums2[(m0 + 2) * nb + b] * 2, x_sums2[(m0 + 3) * nb + b] * 2);
+          const __m128 xs4 = _mm_setr_ps(
+              x_scales[(m0 + 0) * nb + b], x_scales[(m0 + 1) * nb + b],
+              x_scales[(m0 + 2) * nb + b], x_scales[(m0 + 3) * nb + b]);
+          const __m128i sum = _mm_sub_epi32(hsum4x256Epi32Avx2(d[0], d[1], d[2], d[3]), xsum4);
+          acc = _mm_fmadd_ps(_mm_cvtepi32_ps(sum), _mm_mul_ps(xs4, _mm_set1_ps(readScaleAvx2<Fp16Scales>(w_scales, sb + b))), acc);
+        }
+        alignas(16) float res[4];
+        _mm_store_ps(res, acc);
+        for (std::size_t k = 0; k < 4; ++k) writeOut(m0 + k, r, res[k]);
+      } else {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (std::size_t b = 0; b < nb; ++b) {
+          __m256i w01, w23;
+          unpackQ3(wq + b * 24, w01, w23);
+          const float ws = readScaleAvx2<Fp16Scales>(w_scales, sb + b);
+          for (std::size_t k = 0; k < tile; ++k) {
+            const std::int8_t* xq = x_q_m4 + (m0 + k) * K + b * 64;
+            const __m256i d = dotQ3(w01, w23, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32)));
+            const std::int32_t dot = hsum256Epi32(d) - x_sums2[(m0 + k) * nb + b] * 2;
+            acc[k] += static_cast<float>(dot) * (x_scales[(m0 + k) * nb + b] * ws);
+          }
+        }
+        for (std::size_t k = 0; k < tile; ++k) writeOut(m0 + k, r, acc[k]);
+      }
+    }
+  }
+}
+
+inline std::uint16_t quantizeVec128ToI8Avx2(const float* src, std::int8_t* dst) noexcept {
+  const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  __m256 vmax = _mm256_setzero_ps();
+  for (std::size_t i = 0; i < 128; i += 8) {
+    vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(src + i), abs_mask));
+  }
+  __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+  m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+  m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+  const float mx = _mm_cvtss_f32(m4);
+  const float scale = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+  std::uint16_t s16 = 0;
+  f32ToF16VecAvx2(&scale, &s16, 1);
+  const float eff_scale = fp16ToFp32Avx2Scalar(s16);
+  const float inv = eff_scale > 0.0f ? (1.0f / eff_scale) : 0.0f;
+  const __m256 vinv = _mm256_set1_ps(inv);
+  const __m256 vmin = _mm256_set1_ps(-127.0f);
+  const __m256 vmax_q = _mm256_set1_ps(127.0f);
+  const __m256i perm_contig = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  for (std::size_t base = 0; base < 128; base += 32) {
+    __m256i qi[4];
+    for (int g = 0; g < 4; ++g) {
+      __m256 v = _mm256_mul_ps(_mm256_loadu_ps(src + base + g * 8), vinv);
+      v = _mm256_max_ps(vmin, _mm256_min_ps(vmax_q, v));
+      v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      qi[g] = _mm256_cvtps_epi32(v);
+    }
+    const __m256i packed = _mm256_packs_epi16(_mm256_packs_epi32(qi[0], qi[1]), _mm256_packs_epi32(qi[2], qi[3]));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + base), _mm256_permutevar8x32_epi32(packed, perm_contig));
+  }
+  return s16;
+}
+
+inline void gqaScanSegment128I8Avx2(
+    const float q_buf[8][128],
+    float o_buf[8][128],
+    __m256& vm,
+    __m256& vl,
+    const std::int8_t* k_head_base,
+    const std::uint16_t* k_scales,
+    const std::int8_t* v_head_base,
+    const std::uint16_t* v_scales,
+    std::size_t t_begin,
+    std::size_t t_end,
+    std::size_t num_q_in_group,
+    float scale) noexcept {
+  for (std::size_t t = t_begin; t < t_end; ++t) {
+    const std::int8_t* kt = k_head_base + t * 128;
+    const float ks = scale * fp16ToFp32Avx2Scalar(k_scales[t]);
+    const float vs = fp16ToFp32Avx2Scalar(v_scales[t]);
+    __m256 kf[16];
+    for (std::size_t d = 0; d < 16; ++d) {
+      kf[d] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(kt + d * 8))));
+    }
+    alignas(32) float scores[8] = {};
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      __m256 s0 = _mm256_setzero_ps();
+      __m256 s1 = _mm256_setzero_ps();
+      for (std::size_t d = 0; d < 16; d += 2) {
+        s0 = _mm256_fmadd_ps(_mm256_load_ps(q_buf[g] + d * 8), kf[d], s0);
+        s1 = _mm256_fmadd_ps(_mm256_load_ps(q_buf[g] + (d + 1) * 8), kf[d + 1], s1);
+      }
+      scores[g] = hsum256Ps(_mm256_add_ps(s0, s1)) * ks;
+    }
+    const __m256 vscore = _mm256_load_ps(scores);
+    const __m256 vm_new = _mm256_max_ps(vm, vscore);
+    const __m256 valpha = fastExp256(_mm256_sub_ps(vm, vm_new));
+    const __m256 vbeta = fastExp256(_mm256_sub_ps(vscore, vm_new));
+    vl = _mm256_fmadd_ps(vl, valpha, vbeta);
+    vm = vm_new;
+    alignas(32) float alphas[8], betas[8];
+    _mm256_store_ps(alphas, valpha);
+    _mm256_store_ps(betas, _mm256_mul_ps(vbeta, _mm256_set1_ps(vs)));
+    const std::int8_t* vt = v_head_base + t * 128;
+    for (std::size_t d = 0; d < 128; d += 8) {
+      const __m256 vv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(vt + d))));
+      for (std::size_t g = 0; g < num_q_in_group; ++g) {
+        const __m256 vo = _mm256_load_ps(o_buf[g] + d);
+        _mm256_store_ps(o_buf[g] + d,
+                        _mm256_fmadd_ps(_mm256_set1_ps(betas[g]), vv,
+                                        _mm256_mul_ps(vo, _mm256_set1_ps(alphas[g]))));
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void matmulQ3Block64RangeAvx2(
+    const std::int8_t* x_q_m4, const float* x_scales, const std::int32_t* x_sums2,
+    std::size_t M, std::size_t K, const std::uint8_t* w_q3, const void* w_scales, bool fp16_scales,
+    const float* bias, std::size_t row_begin, std::size_t row_end,
+    float* out, std::size_t out_stride, float accum_weight, bool accum) noexcept {
+  if (fp16_scales) {
+    matmulQ3Block64RangeAvx2Impl<true>(x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, bias, row_begin, row_end, out, out_stride, accum_weight, accum);
+  } else {
+    matmulQ3Block64RangeAvx2Impl<false>(x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, bias, row_begin, row_end, out, out_stride, accum_weight, accum);
+  }
+}
+
+void ropeQkNormWriteKvI8Token128Avx2(
+    const float* qkv,
+    const float* cos_row,
+    const float* sin_row,
+    const float* q_w,
+    const float* k_w,
+    std::size_t num_q_heads,
+    std::size_t num_kv_heads,
+    float eps,
+    float* q_out,
+    std::int8_t* k_cache_base,
+    std::uint16_t* k_scale_base,
+    std::int8_t* v_cache_base,
+    std::uint16_t* v_scale_base,
+    std::size_t kv_head_stride,
+    std::size_t kv_wpos,
+    bool qk_norm_before_rope) noexcept {
+  const std::size_t q_dim = num_q_heads * 128;
+  const std::size_t kv_dim = num_kv_heads * 128;
+  for (std::size_t h = 0; h < num_q_heads; ++h) {
+    ropeNormSingleHead128(qkv + h * 128, cos_row, sin_row, q_w, eps, q_out + h * 128, qk_norm_before_rope);
+  }
+  const float* k_in = qkv + q_dim;
+  const float* v_in = qkv + q_dim + kv_dim;
+  alignas(32) float k_tmp[128];
+  for (std::size_t h = 0; h < num_kv_heads; ++h) {
+    ropeNormSingleHead128(k_in + h * 128, cos_row, sin_row, k_w, eps, k_tmp, qk_norm_before_rope);
+    const std::size_t scale_off = h * kv_head_stride + kv_wpos;
+    const std::size_t cache_off = scale_off * 128;
+    k_scale_base[scale_off] = quantizeVec128ToI8Avx2(k_tmp, k_cache_base + cache_off);
+    v_scale_base[scale_off] = quantizeVec128ToI8Avx2(v_in + h * 128, v_cache_base + cache_off);
+  }
+}
+
+void gqaAttentionGroupI8PrefixAvx2(
+    const float* q_token,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept {
+  if (head_dim == 128 && num_q_in_group <= 8) {
+    alignas(32) float q_buf[8][128];
+    alignas(32) float o_buf[8][128];
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      std::memcpy(q_buf[g], q_token + (qh_start + g) * 128, 128 * sizeof(float));
+      std::memset(o_buf[g], 0, 128 * sizeof(float));
+    }
+    __m256 vm = _mm256_set1_ps(-1e30f);
+    __m256 vl = _mm256_setzero_ps();
+    if (prefix_len > 0 && prefix_k_head && prefix_v_head && prefix_k_scales && prefix_v_scales) {
+      gqaScanSegment128I8Avx2(q_buf, o_buf, vm, vl, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, 0, prefix_len, num_q_in_group, scale);
+    }
+    if (suffix_len > 0 && suffix_k_head && suffix_v_head && suffix_k_scales && suffix_v_scales) {
+      gqaScanSegment128I8Avx2(q_buf, o_buf, vm, vl, suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, 0, suffix_len, num_q_in_group, scale);
+    }
+    alignas(32) float l_arr[8];
+    _mm256_store_ps(l_arr, vl);
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      const __m256 vinv = _mm256_set1_ps(l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f);
+      float* dst = attn_token + (qh_start + g) * 128;
+      for (std::size_t d = 0; d < 128; d += 8) _mm256_storeu_ps(dst + d, _mm256_mul_ps(_mm256_load_ps(o_buf[g] + d), vinv));
+    }
+    return;
+  }
+  std::vector<float> o_buf(num_q_in_group * head_dim, 0.0f);
+  std::vector<float> m_arr(num_q_in_group, -1e30f);
+  std::vector<float> l_arr(num_q_in_group, 0.0f);
+  std::vector<float> kf(head_dim), vf(head_dim);
+  auto scan_generic = [&](const std::int8_t* kb, const std::uint16_t* ks_p,
+                          const std::int8_t* vb, const std::uint16_t* vs_p, std::size_t len) {
+    for (std::size_t t = 0; t < len; ++t) {
+      const std::int8_t* kt = kb + t * head_dim;
+      const std::int8_t* vt = vb + t * head_dim;
+      const float ks = fp16ToFp32Avx2Scalar(ks_p[t]);
+      const float vs = fp16ToFp32Avx2Scalar(vs_p[t]);
+      for (std::size_t d = 0; d < head_dim; ++d) {
+        kf[d] = static_cast<float>(kt[d]) * ks;
+        vf[d] = static_cast<float>(vt[d]) * vs;
+      }
+      for (std::size_t g = 0; g < num_q_in_group; ++g) {
+        const float score = dotF32Avx2(q_token + (qh_start + g) * head_dim, kf.data(), head_dim) * scale;
+        const float m_new = std::max(m_arr[g], score);
+        const float alpha = std::exp(m_arr[g] - m_new);
+        const float beta = std::exp(score - m_new);
+        l_arr[g] = l_arr[g] * alpha + beta;
+        m_arr[g] = m_new;
+        float* og = o_buf.data() + g * head_dim;
+        for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+      }
+    }
+  };
+  if (prefix_len > 0 && prefix_k_head && prefix_v_head) scan_generic(prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len);
+  if (suffix_len > 0 && suffix_k_head && suffix_v_head) scan_generic(suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len);
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    const float inv_l = l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f;
+    float* dst = attn_token + (qh_start + g) * head_dim;
+    const float* og = o_buf.data() + g * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) dst[d] = og[d] * inv_l;
+  }
+}
+
+void gqaAttentionBatchGroupI8PrefixAvx2(
+    const float* const* q_tokens,
+    const std::size_t* q_valid_suffix_lens,
+    std::size_t num_q_tokens,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t max_suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* const* attn_tokens) noexcept {
+  if (head_dim != 128 || num_q_in_group > 8 || num_q_tokens <= 1) {
+    for (std::size_t qt = 0; qt < num_q_tokens; ++qt) {
+      gqaAttentionGroupI8PrefixAvx2(
+          q_tokens[qt], prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+          suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, q_valid_suffix_lens[qt],
+          num_q_in_group, qh_start, head_dim, scale, attn_tokens[qt]);
+    }
+    return;
+  }
+  for (std::size_t q0 = 0; q0 < num_q_tokens; q0 += 4) {
+    const std::size_t qt_cnt = std::min<std::size_t>(4, num_q_tokens - q0);
+    alignas(32) float q_buf[4][8][128];
+    alignas(32) float o_buf[4][8][128];
+    __m256 vm[4], vl[4];
+    std::size_t tile_max_suf = 0;
+    for (std::size_t q = 0; q < qt_cnt; ++q) {
+      vm[q] = _mm256_set1_ps(-1e30f);
+      vl[q] = _mm256_setzero_ps();
+      tile_max_suf = std::max(tile_max_suf, q_valid_suffix_lens[q0 + q]);
+      for (std::size_t g = 0; g < num_q_in_group; ++g) {
+        std::memcpy(q_buf[q][g], q_tokens[q0 + q] + (qh_start + g) * 128, 128 * sizeof(float));
+        std::memset(o_buf[q][g], 0, 128 * sizeof(float));
+      }
+    }
+    auto process_kv = [&](const std::int8_t* kb, const std::uint16_t* ks_p,
+                          const std::int8_t* vb, const std::uint16_t* vs_p,
+                          std::size_t len, bool check_causal) {
+      for (std::size_t t = 0; t < len; ++t) {
+        const std::int8_t* kt = kb + t * 128;
+        const std::int8_t* vt = vb + t * 128;
+        const float ks = scale * fp16ToFp32Avx2Scalar(ks_p[t]);
+        const float vs = fp16ToFp32Avx2Scalar(vs_p[t]);
+        __m256 kf[16], vf[16];
+        for (std::size_t d = 0; d < 16; ++d) {
+          kf[d] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(kt + d * 8))));
+          vf[d] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(vt + d * 8))));
+        }
+        for (std::size_t q = 0; q < qt_cnt; ++q) {
+          if (check_causal && t >= q_valid_suffix_lens[q0 + q]) continue;
+          alignas(32) float scores[8] = {};
+          for (std::size_t g = 0; g < num_q_in_group; ++g) {
+            __m256 s0 = _mm256_setzero_ps();
+            __m256 s1 = _mm256_setzero_ps();
+            for (std::size_t d = 0; d < 16; d += 2) {
+              s0 = _mm256_fmadd_ps(_mm256_load_ps(q_buf[q][g] + d * 8), kf[d], s0);
+              s1 = _mm256_fmadd_ps(_mm256_load_ps(q_buf[q][g] + (d + 1) * 8), kf[d + 1], s1);
+            }
+            scores[g] = hsum256Ps(_mm256_add_ps(s0, s1)) * ks;
+          }
+          const __m256 vscore = _mm256_load_ps(scores);
+          const __m256 vm_new = _mm256_max_ps(vm[q], vscore);
+          const __m256 valpha = fastExp256(_mm256_sub_ps(vm[q], vm_new));
+          const __m256 vbeta = fastExp256(_mm256_sub_ps(vscore, vm_new));
+          vl[q] = _mm256_fmadd_ps(vl[q], valpha, vbeta);
+          vm[q] = vm_new;
+          alignas(32) float alphas[8], betas[8];
+          _mm256_store_ps(alphas, valpha);
+          _mm256_store_ps(betas, _mm256_mul_ps(vbeta, _mm256_set1_ps(vs)));
+          for (std::size_t g = 0; g < num_q_in_group; ++g) {
+            const __m256 va = _mm256_set1_ps(alphas[g]);
+            const __m256 vb = _mm256_set1_ps(betas[g]);
+            for (std::size_t d = 0; d < 16; ++d) {
+              const __m256 vo = _mm256_load_ps(o_buf[q][g] + d * 8);
+              _mm256_store_ps(o_buf[q][g] + d * 8, _mm256_fmadd_ps(vb, vf[d], _mm256_mul_ps(vo, va)));
+            }
+          }
+        }
+      }
+    };
+    if (prefix_len > 0 && prefix_k_head && prefix_v_head && prefix_k_scales && prefix_v_scales) {
+      process_kv(prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len, false);
+    }
+    const std::size_t suf_lim = std::min(max_suffix_len, tile_max_suf);
+    if (suf_lim > 0 && suffix_k_head && suffix_v_head && suffix_k_scales && suffix_v_scales) {
+      process_kv(suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suf_lim, true);
+    }
+    for (std::size_t q = 0; q < qt_cnt; ++q) {
+      alignas(32) float l_arr[8];
+      _mm256_store_ps(l_arr, vl[q]);
+      for (std::size_t g = 0; g < num_q_in_group; ++g) {
+        const __m256 vinv = _mm256_set1_ps(l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f);
+        float* dst = attn_tokens[q0 + q] + (qh_start + g) * 128;
+        for (std::size_t d = 0; d < 128; d += 8) _mm256_storeu_ps(dst + d, _mm256_mul_ps(_mm256_load_ps(o_buf[q][g] + d), vinv));
+      }
+    }
+  }
+}
+
+void gqaAttentionSplitKI8PrefixAvx2(
+    const float* q_token,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t suffix_len,
+    std::size_t pos_begin,
+    std::size_t pos_end,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l) noexcept {
+  if (head_dim == 128 && num_q_in_group <= 8) {
+    alignas(32) float q_buf[8][128];
+    alignas(32) float o_buf[8][128];
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      std::memcpy(q_buf[g], q_token + (qh_start + g) * 128, 128 * sizeof(float));
+      std::memset(o_buf[g], 0, 128 * sizeof(float));
+    }
+    __m256 vm = _mm256_set1_ps(-1e30f);
+    __m256 vl = _mm256_setzero_ps();
+    if (pos_begin < prefix_len && prefix_k_head && prefix_v_head && prefix_k_scales && prefix_v_scales) {
+      const std::size_t pe = std::min(pos_end, prefix_len);
+      if (pos_begin < pe) gqaScanSegment128I8Avx2(q_buf, o_buf, vm, vl, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, pos_begin, pe, num_q_in_group, scale);
+    }
+    if (pos_end > prefix_len && suffix_k_head && suffix_v_head && suffix_k_scales && suffix_v_scales) {
+      const std::size_t sb = pos_begin > prefix_len ? (pos_begin - prefix_len) : 0;
+      const std::size_t se = std::min(suffix_len, pos_end - prefix_len);
+      if (sb < se) gqaScanSegment128I8Avx2(q_buf, o_buf, vm, vl, suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, sb, se, num_q_in_group, scale);
+    }
+    alignas(32) float m_arr[8], l_arr[8];
+    _mm256_store_ps(m_arr, vm);
+    _mm256_store_ps(l_arr, vl);
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      partial_m[g] = m_arr[g];
+      partial_l[g] = l_arr[g];
+      std::memcpy(partial_o + g * 128, o_buf[g], 128 * sizeof(float));
+    }
+    return;
+  }
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    partial_m[g] = -1e30f;
+    partial_l[g] = 0.0f;
+    std::memset(partial_o + g * head_dim, 0, head_dim * sizeof(float));
+  }
+  std::vector<float> kf(head_dim), vf(head_dim);
+  for (std::size_t pos = pos_begin; pos < pos_end; ++pos) {
+    const bool is_pre = pos < prefix_len;
+    const std::size_t t = is_pre ? pos : (pos - prefix_len);
+    if (!is_pre && t >= suffix_len) break;
+    const std::int8_t* kt = (is_pre ? prefix_k_head : suffix_k_head) + t * head_dim;
+    const std::int8_t* vt = (is_pre ? prefix_v_head : suffix_v_head) + t * head_dim;
+    const float ks = fp16ToFp32Avx2Scalar((is_pre ? prefix_k_scales : suffix_k_scales)[t]);
+    const float vs = fp16ToFp32Avx2Scalar((is_pre ? prefix_v_scales : suffix_v_scales)[t]);
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      kf[d] = static_cast<float>(kt[d]) * ks;
+      vf[d] = static_cast<float>(vt[d]) * vs;
+    }
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      const float score = dotF32Avx2(q_token + (qh_start + g) * head_dim, kf.data(), head_dim) * scale;
+      const float m_new = std::max(partial_m[g], score);
+      const float alpha = std::exp(partial_m[g] - m_new);
+      const float beta = std::exp(score - m_new);
+      partial_l[g] = partial_l[g] * alpha + beta;
+      partial_m[g] = m_new;
+      float* og = partial_o + g * head_dim;
+      for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+    }
+  }
+}
+
 }  // namespace mtran::hy_mt3::ops::detail

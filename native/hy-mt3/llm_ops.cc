@@ -52,11 +52,13 @@ namespace {
 
 // --- Runtime CPUID feature detection (baseline-safe) ---
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(MTRAN_LLM_HAVE_AVX2) || defined(MTRAN_LLM_HAVE_VNNI))
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(MTRAN_LLM_HAVE_AVX2) || defined(MTRAN_LLM_HAVE_VNNI) || defined(MTRAN_LLM_HAVE_AVX512))
 struct CpuFeatures {
   bool avx2_fma = false;
   bool f16c = false;
   bool avx_vnni = false;
+  bool avx512_vnni = false;
+  bool avx512_vbmi = false;
 };
 
 CpuFeatures detectCpuFeatures() noexcept {
@@ -71,12 +73,22 @@ CpuFeatures detectCpuFeatures() noexcept {
   const bool has_f16c = (ecx1 & (1u << 29)) != 0;
   const std::uint64_t xcr0 = _xgetbv(0);
   if ((xcr0 & 0x6u) != 0x6u) return f;  // XMM + YMM state
+  const bool xcr0_zmm = (xcr0 & 0xE6u) == 0xE6u;  // OPMASK | ZMM_Hi256 | Hi16_ZMM
   __cpuidex(regs, 7, 0);
   const int max_subleaf = regs[0];
   const unsigned ebx7 = static_cast<unsigned>(regs[1]);
+  const unsigned ecx7 = static_cast<unsigned>(regs[2]);
   if ((ebx7 & (1u << 5)) == 0) return f;  // AVX2
   f.avx2_fma = true;
   f.f16c = has_f16c;
+  if (xcr0_zmm && has_f16c) {
+    // AVX512F(16) | AVX512DQ(17) | AVX512BW(30) | AVX512VL(31)
+    constexpr unsigned kAvx512Base = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+    if ((ebx7 & kAvx512Base) == kAvx512Base) {
+      f.avx512_vbmi = (ecx7 & (1u << 1)) != 0;
+      f.avx512_vnni = ((ecx7 & (1u << 11)) != 0) && f.avx512_vbmi;
+    }
+  }
   if (max_subleaf >= 1) {
     __cpuidex(regs, 7, 1);
     const unsigned eax71 = static_cast<unsigned>(regs[0]);
@@ -90,12 +102,34 @@ CpuFeatures detectCpuFeatures() noexcept {
   std::uint32_t xcr_lo = 0, xcr_hi = 0;
   __asm__ volatile("xgetbv" : "=a"(xcr_lo), "=d"(xcr_hi) : "c"(0));
   if ((xcr_lo & 0x6u) != 0x6u) return f;
+  const bool xcr0_zmm = (xcr_lo & 0xE6u) == 0xE6u;
   if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return f;
   if ((ebx & (1u << 5)) == 0) return f;  // AVX2
   f.avx2_fma = true;
   f.f16c = has_f16c;
+  if (xcr0_zmm && has_f16c) {
+    constexpr unsigned kAvx512Base = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+    if ((ebx & kAvx512Base) == kAvx512Base) {
+      f.avx512_vbmi = (ecx & (1u << 1)) != 0;
+      f.avx512_vnni = ((ecx & (1u << 11)) != 0) && f.avx512_vbmi;
+    }
+  }
   if (eax >= 1 && __get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) {
     if ((eax & (1u << 4)) != 0) f.avx_vnni = true;
+  }
+#endif
+#if !defined(_WIN32)
+  if (const char* forced = std::getenv("MTRAN_LLM_BACKEND")) {
+    if (std::strcmp(forced, "scalar") == 0) {
+      f = {};
+    } else if (std::strcmp(forced, "avx2") == 0) {
+      f.avx_vnni = false;
+      f.avx512_vnni = false;
+      f.avx512_vbmi = false;
+    } else if (std::strcmp(forced, "avxvnni") == 0) {
+      f.avx512_vnni = false;
+      f.avx512_vbmi = false;
+    }
   }
 #endif
   return f;
@@ -122,7 +156,31 @@ bool useAvx2() noexcept {
 bool useAvxVnni() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
 #ifdef MTRAN_LLM_HAVE_VNNI
-  return cpuFeatures().avx2_fma && cpuFeatures().avx_vnni;
+  return cpuFeatures().avx2_fma && cpuFeatures().f16c && cpuFeatures().avx_vnni;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+bool useAvx512Vnni() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+#ifdef MTRAN_LLM_HAVE_AVX512
+  return cpuFeatures().avx2_fma && cpuFeatures().f16c && cpuFeatures().avx512_vnni;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+bool useAvx512Vbmi() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+#ifdef MTRAN_LLM_HAVE_AVX512
+  return cpuFeatures().avx2_fma && cpuFeatures().f16c && cpuFeatures().avx512_vnni && cpuFeatures().avx512_vbmi;
 #else
   return false;
 #endif
@@ -461,6 +519,45 @@ void moeExpertMatvecQ2Fp32OrFp16Scalar(
                 static_cast<float>(static_cast<int>((p >> 2) & 0x03u) - 2) * xb[4 * j + 1] +
                 static_cast<float>(static_cast<int>((p >> 4) & 0x03u) - 2) * xb[4 * j + 2] +
                 static_cast<float>(static_cast<int>((p >> 6) & 0x03u) - 2) * xb[4 * j + 3];
+      }
+      const float sc = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
+      sum += bsum * sc;
+    }
+    out[r] = sum;
+  }
+}
+
+void moeExpertMatvecQ3Fp32OrFp16Scalar(
+    const float* x,
+    const std::uint8_t* qdata,
+    const void* scales,
+    bool fp16_scales,
+    std::size_t rows,
+    std::size_t cols,
+    float* out) noexcept {
+  const std::size_t nb = cols / 64;
+  const auto* s16 = static_cast<const std::uint16_t*>(scales);
+  const auto* s32 = static_cast<const float*>(scales);
+  for (std::size_t r = 0; r < rows; ++r) {
+    const std::uint8_t* rq = qdata + r * nb * 24;
+    const std::size_t sb = r * nb;
+    float sum = 0.0f;
+    for (std::size_t b = 0; b < nb; ++b) {
+      const std::uint8_t* qp = rq + b * 24;
+      std::uint16_t hi1[4];
+      std::memcpy(hi1, qp + 16, sizeof(hi1));
+      const float* xb = x + b * 64;
+      float bsum = 0.0f;
+      for (std::size_t j = 0; j < 16; ++j) {
+        const std::uint8_t p = qp[j];
+        const int h0 = static_cast<int>((hi1[0] >> j) & 1u) << 2;
+        const int h1 = static_cast<int>((hi1[1] >> j) & 1u) << 2;
+        const int h2 = static_cast<int>((hi1[2] >> j) & 1u) << 2;
+        const int h3 = static_cast<int>((hi1[3] >> j) & 1u) << 2;
+        bsum += static_cast<float>((static_cast<int>(p & 0x03u) | h0) - 4) * xb[4 * j + 0] +
+                static_cast<float>((static_cast<int>((p >> 2) & 0x03u) | h1) - 4) * xb[4 * j + 1] +
+                static_cast<float>((static_cast<int>((p >> 4) & 0x03u) | h2) - 4) * xb[4 * j + 2] +
+                static_cast<float>((static_cast<int>((p >> 6) & 0x03u) | h3) - 4) * xb[4 * j + 3];
       }
       const float sc = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
       sum += bsum * sc;
@@ -863,12 +960,12 @@ std::shared_ptr<MmapMoeArchive> MmapMoeArchive::open(const std::string& path) {
     throw std::runtime_error("MmapMoE unsupported version in " + path);
   }
   if (h.numLayers == 0 || h.numLayers > 504 || h.numExperts == 0 || h.hiddenSize == 0 ||
-      h.moeInterSize == 0 || h.blockSize != 64 || (h.bits != 2 && h.bits != 4) ||
+      h.moeInterSize == 0 || h.blockSize != 64 || (h.bits != 2 && h.bits != 3 && h.bits != 4) ||
       (h.hiddenSize % 64) != 0 || (h.moeInterSize % 64) != 0) {
     throw std::runtime_error("MmapMoE invalid header geometry in " + path);
   }
 
-  const std::size_t bytes_per_block = h.bits == 4 ? 32 : 16;
+  const std::size_t bytes_per_block = h.bits == 4 ? 32 : (h.bits == 3 ? 24 : 16);
   const std::size_t scale_bytes = (h.flags & 1u) ? sizeof(std::uint16_t) : sizeof(float);
   const bool fused_gu = (h.flags & 2u) != 0;
   const std::size_t nb_h = h.hiddenSize / 64;
@@ -981,6 +1078,7 @@ void hunyuanRopeQkNorm(
   const std::size_t kv_dim = num_kv_heads * head_dim;
   const std::size_t qkv_stride = q_dim + 2 * kv_dim;
   const std::size_t half_dim = head_dim / 2;
+  const bool avx512 = useAvx512Vnni() && head_dim == 128;
   const bool avx2 = useAvx2() && head_dim == 128;
 
   for (std::size_t t = 0; t < total_tokens; ++t) {
@@ -998,6 +1096,14 @@ void hunyuanRopeQkNorm(
     float* qo = q_out + t * q_dim;
     float* ko = k_out + t * kv_dim;
     float* vo = v_out + t * kv_dim;
+    if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+      detail::ropeQkNormToken128Avx512(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, eps, qo, ko, vo, qk_norm_before_rope);
+      return;
+#endif
+    }
     if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::ropeQkNormToken128Avx2(
@@ -1030,11 +1136,18 @@ void swiglu(
     float* out,
     const ParallelInvoker& par) {
   if (rows == 0 || inter == 0) return;
+  const bool avx512 = useAvx512Vnni();
   const bool avx2 = useAvx2();
   auto run_row = [&](std::size_t r) {
     const float* gate = gate_up + r * 2 * inter;
     const float* up = gate + inter;
     float* dst = out + r * inter;
+    if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+      detail::swigluRowAvx512(gate, up, inter, dst);
+      return;
+#endif
+    }
     if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::swigluRowAvx2(gate, up, inter, dst);
@@ -1083,6 +1196,7 @@ void shortlistLmHeadQ4(
   }
   const std::size_t nb = H / 64;
   const std::size_t row_qbytes = nb * 32;
+  const bool avx512 = useAvx512Vnni();
   const bool avx2 = useAvx2();
   const bool vnni = useAvxVnni();
 
@@ -1097,6 +1211,12 @@ void shortlistLmHeadQ4(
     std::int8_t* dq = x_q.data() + row * H;
     float* ds = x_scales.data() + row * nb;
     std::int32_t* dsum = x_sums8.data() + row * nb;
+    if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+      detail::quantizeRowBlock64EvenOddAvx512(src, H, dq, ds, dsum);
+      return;
+#endif
+    }
     if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::quantizeRowBlock64EvenOddAvx2(src, H, dq, ds, dsum);
@@ -1155,7 +1275,13 @@ void shortlistLmHeadQ4(
         const std::size_t len = end - begin;
         alignas(32) float logits[4 * kVocabChunk];
 
-        if (vnni) {
+        if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+          detail::lmHeadQ4ScoreTileAvx512(
+              ptr_q, ptr_s, ptr_sum, K_tile, H,
+              lm_q4, lm_scales, shortlist_ids, begin, end, logits, kVocabChunk);
+#endif
+        } else if (vnni) {
 #ifdef MTRAN_LLM_HAVE_VNNI
           detail::lmHeadQ4ScoreTileVnni(
               ptr_q, ptr_s, ptr_sum, K_tile, H,
@@ -1277,6 +1403,12 @@ void quantizeRowBlock64EvenOdd(
     std::int8_t* x_q_eo,
     float* x_scales,
     std::int32_t* x_sums8) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::quantizeRowBlock64EvenOddAvx512(x, H, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::quantizeRowBlock64EvenOddAvx2(x, H, x_q_eo, x_scales, x_sums8);
@@ -1292,6 +1424,12 @@ void quantizeRowBlock64Mod4(
     std::int8_t* x_q_m4,
     float* x_scales,
     std::int32_t* x_sums2) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::quantizeRowBlock64Mod4Avx512(x, H, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::quantizeRowBlock64Mod4Avx2(x, H, x_q_m4, x_scales, x_sums2);
@@ -1318,6 +1456,14 @@ void matmulQ4Block64Range(
     float accum_weight,
     bool accum) noexcept {
   if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ4Block64RangeAvx512(
+        x_q_eo, x_scales, x_sums8, M, K, w_q4, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
   if (useAvxVnni()) {
 #ifdef MTRAN_LLM_HAVE_VNNI
     detail::matmulQ4Block64RangeVnni(
@@ -1356,6 +1502,14 @@ void matmulQ2Block64Range(
     float accum_weight,
     bool accum) noexcept {
   if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ2Block64RangeAvx512(
+        x_q_m4, x_scales, x_sums2, M, K, w_q2, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
   if (useAvxVnni()) {
 #ifdef MTRAN_LLM_HAVE_VNNI
     detail::matmulQ2Block64RangeVnni(
@@ -1383,6 +1537,12 @@ void rmsNormRow(
     std::size_t H,
     float eps,
     float* out) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::rmsNormRowAvx512(x, w, H, eps, out);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::rmsNormRowAvx2(x, w, H, eps, out);
@@ -1399,6 +1559,12 @@ void skipRmsNormRow(
     std::size_t H,
     float eps,
     float* normed_out) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::skipRmsNormRowAvx512(residual, branch_out, w, H, eps, normed_out);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::skipRmsNormRowAvx2(residual, branch_out, w, H, eps, normed_out);
@@ -1409,6 +1575,12 @@ void skipRmsNormRow(
 }
 
 void f32ToF16Vec(const float* src, std::uint16_t* dst, std::size_t n) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::f32ToF16VecAvx512(src, dst, n);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::f32ToF16VecAvx2(src, dst, n);
@@ -1428,6 +1600,22 @@ void gqaAttentionGroupF16(
     std::size_t head_dim,
     float scale,
     float* attn_token) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::gqaAttentionGroupF16PrefixAvx512(
+        q_token, nullptr, nullptr, 0, k_head_base, v_head_base, valid_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::gqaAttentionGroupF16PrefixVnni(
+        q_token, nullptr, nullptr, 0, k_head_base, v_head_base, valid_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionGroupF16Avx2(
@@ -1550,7 +1738,7 @@ void shortlistLmHeadQuantizedCore(
       for (std::size_t sub = c_begin; sub < c_end; sub += kSubChunk) {
         const std::size_t sub_end = std::min(c_end, sub + kSubChunk);
         const std::size_t len = sub_end - sub;
-        alignas(32) float logits[16 * kSubChunk];
+        alignas(64) float logits[16 * kSubChunk];
         score_tile_fn(
             row_q_eo + r0, row_scales + r0, row_sums8 + r0, K_tile, sub, sub_end, logits, kSubChunk);
 
@@ -1700,6 +1888,7 @@ void shortlistLmHeadQ4Quantized(
     float* out_target_logits,
     float* out_max_probs) {
   const std::size_t count = N_short > 0 ? N_short : V;
+  const bool avx512 = useAvx512Vnni();
   const bool vnni = useAvxVnni();
   const bool avx2 = useAvx2();
   shortlistLmHeadQuantizedCore(
@@ -1708,6 +1897,13 @@ void shortlistLmHeadQ4Quantized(
       out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits, out_max_probs,
       [&](const std::int8_t* const* xq, const float* const* xs, const std::int32_t* const* xsum,
           std::size_t K_tile, std::size_t begin, std::size_t end, float* logits, std::size_t out_stride) {
+        if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+          detail::lmHeadQ4ScoreTileAvx512(
+              xq, xs, xsum, K_tile, H, lm_q4, lm_scales, shortlist_ids, begin, end, logits, out_stride);
+          return;
+#endif
+        }
         if (vnni) {
 #ifdef MTRAN_LLM_HAVE_VNNI
           detail::lmHeadQ4ScoreTileVnni(
@@ -1730,6 +1926,28 @@ void shortlistLmHeadQ4Quantized(
 bool hasAvxVnni() noexcept {
   return useAvxVnni();
 }
+
+bool hasAvx512Vnni() noexcept {
+  return useAvx512Vnni();
+}
+
+bool hasAvx512Vbmi() noexcept {
+  return useAvx512Vbmi();
+}
+
+bool hasFastInt8Matmul() noexcept {
+  return useAvx512Vnni() || useAvxVnni();
+}
+
+bool hasFastN16Matmul() noexcept {
+  return useAvx512Vnni();
+}
+
+int detectPcoreCount() noexcept {
+  return 0;
+}
+
+void applyPcoreQos() noexcept {}
 
 void packQ4Block64ToN8K8Eo(
     const std::uint8_t* w_q4,
@@ -1814,6 +2032,14 @@ void matmulQ4N8K8Range(
     float accum_weight,
     bool accum) noexcept {
   if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ4N8K8RangeAvx512(
+        x_q_eo, x_scales, x_sums8, M, K, w_n8k8, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
   if (useAvxVnni() && (row_begin % 8) == 0) {
 #ifdef MTRAN_LLM_HAVE_VNNI
     detail::matmulQ4N8K8RangeVnni(
@@ -1915,6 +2141,14 @@ void matmulQ8N8K8RouterRange(
     std::size_t out_stride) noexcept {
   (void)w_sum128_t;
   if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ8N8K8RouterAvx512(
+        x_q_eo, x_scales, M, K, w_n8k8, w_scales_t, w_sum128_t, bias,
+        row_begin, row_end, out, out_stride);
+    return;
+#endif
+  }
   if (useAvxVnni() && (row_begin % 8) == 0) {
 #ifdef MTRAN_LLM_HAVE_VNNI
     detail::matmulQ8N8K8RouterVnni(
@@ -1978,8 +2212,9 @@ void shortlistLmHeadN8K8Quantized(
     float* out_target_logits,
     float* out_max_probs) {
   const std::size_t count = N_short > 0 ? N_short : V;
+  const bool avx512 = useAvx512Vnni();
   const bool vnni = useAvxVnni();
-  if (!vnni) {
+  if (!avx512 && !vnni) {
     (void)w_n8k8;
     (void)w_scales_t;
     shortlistLmHeadQ4Quantized(
@@ -1994,6 +2229,13 @@ void shortlistLmHeadN8K8Quantized(
       out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits, out_max_probs,
       [&](const std::int8_t* const* xq, const float* const* xs, const std::int32_t* const* xsum,
           std::size_t K_tile, std::size_t begin, std::size_t end, float* logits, std::size_t out_stride) {
+        if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+          detail::lmHeadN8K8ScoreTileAvx512(
+              xq, xs, xsum, K_tile, H, w_n8k8, w_scales_t, begin, end, logits, out_stride);
+          return;
+#endif
+        }
 #ifdef MTRAN_LLM_HAVE_VNNI
         detail::lmHeadN8K8ScoreTileVnni(
             xq, xs, xsum, K_tile, H, w_n8k8, w_scales_t, begin, end, logits, out_stride);
@@ -2013,6 +2255,13 @@ void skipRmsNormQuantizeBlock64EvenOdd(
     std::int8_t* x_q_eo,
     float* x_scales,
     std::int32_t* x_sums8) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::skipRmsNormQuantizeBlock64EvenOddAvx512(
+        residual, branch_out, w, H, eps, normed_out, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::skipRmsNormQuantizeBlock64EvenOddAvx2(
@@ -2031,6 +2280,12 @@ void swigluQuantizeBlock64EvenOdd(
     std::int8_t* x_q_eo,
     float* x_scales,
     std::int32_t* x_sums8) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::swigluQuantizeBlock64EvenOddAvx512(gate, up, inter, x_q_eo, x_scales, x_sums8);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::swigluQuantizeBlock64EvenOddAvx2(gate, up, inter, x_q_eo, x_scales, x_sums8);
@@ -2057,6 +2312,12 @@ void swigluQuantizeBlock64Mod4(
     std::int8_t* x_q_m4,
     float* x_scales,
     std::int32_t* x_sums2) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::swigluQuantizeBlock64Mod4Avx512(gate, up, inter, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::swigluQuantizeBlock64Mod4Avx2(gate, up, inter, x_q_m4, x_scales, x_sums2);
@@ -2126,6 +2387,14 @@ void matmulQ2N8K16Range(
     float accum_weight,
     bool accum) noexcept {
   if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ2N8K16RangeAvx512(
+        x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
   if (useAvxVnni() && (row_begin % 8) == 0) {
 #ifdef MTRAN_LLM_HAVE_VNNI
     detail::matmulQ2N8K16RangeVnni(
@@ -2196,6 +2465,7 @@ void ropeQkNormWriteKvF16(
   const std::size_t kv_dim = num_kv_heads * head_dim;
   const std::size_t qkv_stride = q_dim + 2 * kv_dim;
   const std::size_t half_dim = head_dim / 2;
+  const bool avx512 = useAvx512Vnni() && head_dim == 128;
   const bool avx2 = useAvx2() && head_dim == 128;
 
   for (std::size_t t = 0; t < M; ++t) {
@@ -2214,6 +2484,14 @@ void ropeQkNormWriteKvF16(
     std::uint16_t* kc = k_cache_ptrs[t];
     std::uint16_t* vc = v_cache_ptrs[t];
     const std::size_t wpos = kv_write_pos[t];
+    if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+      detail::ropeQkNormWriteKvF16Token128Avx512(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, eps, qo, kc, vc, kv_head_stride, wpos, qk_norm_before_rope);
+      return;
+#endif
+    }
     if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::ropeQkNormWriteKvF16Token128Avx2(
@@ -2258,6 +2536,24 @@ void gqaAttentionGroupF16Prefix(
     std::size_t head_dim,
     float scale,
     float* attn_token) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::gqaAttentionGroupF16PrefixAvx512(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::gqaAttentionGroupF16PrefixVnni(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionGroupF16PrefixAvx2(
@@ -2317,6 +2613,16 @@ void gqaAttentionBatchGroupF16Prefix(
     std::size_t head_dim,
     float scale,
     float* const* attn_tokens) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::gqaAttentionBatchGroupF16PrefixAvx512(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionBatchGroupF16PrefixAvx2(
@@ -2353,6 +2659,24 @@ void gqaAttentionSplitKF16Prefix(
     float* partial_o,
     float* partial_m,
     float* partial_l) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::gqaAttentionSplitKF16PrefixAvx512(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len, pos_begin, pos_end,
+        num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::gqaAttentionSplitKF16PrefixVnni(
+        q_token, prefix_k_head, prefix_v_head, prefix_len,
+        suffix_k_head, suffix_v_head, suffix_len, pos_begin, pos_end,
+        num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::gqaAttentionSplitKF16PrefixAvx2(
@@ -2428,6 +2752,12 @@ void gqaAttentionMergeSplitsF16(
 }
 
 void vecAccumScaled(float* dst, const float* src, float w, std::size_t n) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::vecAccumScaledAvx512(dst, src, w, n);
+    return;
+#endif
+  }
   if (useAvx2()) {
 #ifdef MTRAN_LLM_HAVE_AVX2
     detail::vecAccumScaledAvx2(dst, src, w, n);
@@ -2435,6 +2765,995 @@ void vecAccumScaled(float* dst, const float* src, float w, std::size_t n) noexce
 #endif
   }
   for (std::size_t i = 0; i < n; ++i) dst[i] += w * src[i];
+}
+
+// --- Q3_Block64 + N8K16 + N16K8 / N16K16 + INT8 KV Implementations ---
+
+void skipRmsNormQuantizeBlock64Mod4(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::skipRmsNormQuantizeBlock64Mod4Avx512(
+        residual, branch_out, w, H, eps, normed_out, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::skipRmsNormQuantizeBlock64Mod4Avx2(
+        residual, branch_out, w, H, eps, normed_out, x_q_m4, x_scales, x_sums2);
+    return;
+#endif
+  }
+  skipRmsNormRowScalar(residual, branch_out, w, H, eps, normed_out);
+  quantizeRowBlock64Mod4Scalar(normed_out, H, x_q_m4, x_scales, x_sums2);
+}
+
+namespace {
+
+void matmulQ3Block64RangeScalar(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  const std::size_t nb = K / 64;
+  const std::size_t row_qbytes = nb * 24;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::uint8_t* wq = w_q3 + r * row_qbytes;
+    const std::size_t sb = r * nb;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum2 = x_sums2 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* qp = wq + b * 24;
+        const std::int8_t* xb = xq + b * 64;
+        std::uint16_t hi[4];
+        std::memcpy(hi, qp + 16, 8);
+        std::int32_t dot = 0;
+        for (std::size_t j = 0; j < 16; ++j) {
+          const std::uint8_t lo = qp[j];
+          const std::int32_t w0 = static_cast<std::int32_t>((lo & 0x03u) | (((hi[0] >> j) & 1u) << 2));
+          const std::int32_t w1 = static_cast<std::int32_t>(((lo >> 2) & 0x03u) | (((hi[1] >> j) & 1u) << 2));
+          const std::int32_t w2 = static_cast<std::int32_t>(((lo >> 4) & 0x03u) | (((hi[2] >> j) & 1u) << 2));
+          const std::int32_t w3 = static_cast<std::int32_t>(((lo >> 6) & 0x03u) | (((hi[3] >> j) & 1u) << 2));
+          dot += w0 * xb[j] + w1 * xb[16 + j] + w2 * xb[32 + j] + w3 * xb[48 + j];
+        }
+        dot -= xsum2[b] * 2;
+        const float ws = fp16_scales ? fp16ToFp32Ops(s16[sb + b]) : s32[sb + b];
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+}  // namespace
+
+void matmulQ3Block64Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ3Block64RangeAvx512(
+        x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::matmulQ3Block64RangeVnni(
+        x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::matmulQ3Block64RangeAvx2(
+        x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  matmulQ3Block64RangeScalar(
+      x_q_m4, x_scales, x_sums2, M, K, w_q3, w_scales, fp16_scales, bias,
+      row_begin, row_end, out, out_stride, accum_weight, accum);
+}
+
+void packQ3Block64ToN8K16(
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q3,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (N + 7) / 8;
+  // 192B per [8 rows, 64 K]: 128B lo2 (g=0..3 x 32B) + 64B hi1 (g=0..3 x 4 x uint32_t).
+  // Neutral padded weight value = 4 -> lo2 = 0x00, hi1 = 0xFF (bit=1 -> value 4).
+  out_q3.assign(panels * nb * 192, 0);
+  out_scales_f16.assign(panels * nb * 8, 0);
+  const std::size_t row_qbytes = nb * 24;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 8; ++r_off) {
+      const std::size_t r = pn * 8 + r_off;
+      for (std::size_t b = 0; b < nb; ++b) {
+        std::uint8_t* dst_blk = out_q3.data() + (pn * nb + b) * 192;
+        std::uint8_t* dst_hi = dst_blk + 128;
+        if (r >= N) {
+          for (std::size_t g = 0; g < 4; ++g) {
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+              std::uint32_t m = 0;
+              std::memcpy(&m, dst_hi + g * 16 + lane * 4, 4);
+              m |= (0xFu << (r_off * 4));
+              std::memcpy(dst_hi + g * 16 + lane * 4, &m, 4);
+            }
+          }
+          continue;
+        }
+        const std::uint8_t* sb_q = w_q3 + r * row_qbytes + b * 24;
+        std::uint16_t row_hi[4];
+        std::memcpy(row_hi, sb_q + 16, 8);
+        for (std::size_t g = 0; g < 4; ++g) {
+          std::memcpy(dst_blk + g * 32 + r_off * 4, sb_q + g * 4, 4);
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            const std::uint32_t nib = static_cast<std::uint32_t>((row_hi[lane] >> (g * 4)) & 0x0Fu);
+            std::uint32_t m = 0;
+            std::memcpy(&m, dst_hi + g * 16 + lane * 4, 4);
+            m |= (nib << (r_off * 4));
+            std::memcpy(dst_hi + g * 16 + lane * 4, &m, 4);
+          }
+        }
+        const std::uint16_t sc16 = fp16_scales ? s16[r * nb + b] : fp32ToFp16Ops(s32[r * nb + b]);
+        out_scales_f16[(pn * nb + b) * 8 + r_off] = sc16;
+      }
+    }
+  }
+}
+
+void matmulQ3N8K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ3N8K16RangeAvx512(
+        x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  if (useAvxVnni() && (row_begin % 8) == 0) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::matmulQ3N8K16RangeVnni(
+        x_q_m4, x_scales, x_sums2, M, K, w_n8k16, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  const std::size_t nb = K / 64;
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::size_t pn = r / 8;
+    const std::size_t r_off = r % 8;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum2 = x_sums2 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = w_n8k16 + (pn * nb + b) * 192;
+        const std::uint8_t* hi = blk + 128;
+        const std::int8_t* xb = xq + b * 64;
+        std::int32_t dot = 0;
+        for (std::size_t g = 0; g < 4; ++g) {
+          const std::uint8_t* gp = blk + g * 32 + r_off * 4;
+          std::uint32_t h[4];
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            std::uint32_t m_hi = 0;
+            std::memcpy(&m_hi, hi + g * 16 + lane * 4, 4);
+            h[lane] = (m_hi >> (r_off * 4)) & 0x0Fu;
+          }
+          for (std::size_t t = 0; t < 4; ++t) {
+            const std::uint8_t p = gp[t];
+            const std::size_t j = g * 4 + t;
+            const std::int32_t w0 = static_cast<std::int32_t>((p & 0x03u) | (((h[0] >> t) & 1u) << 2));
+            const std::int32_t w1 = static_cast<std::int32_t>(((p >> 2) & 0x03u) | (((h[1] >> t) & 1u) << 2));
+            const std::int32_t w2 = static_cast<std::int32_t>(((p >> 4) & 0x03u) | (((h[2] >> t) & 1u) << 2));
+            const std::int32_t w3 = static_cast<std::int32_t>(((p >> 6) & 0x03u) | (((h[3] >> t) & 1u) << 2));
+            dot += w0 * xb[j] + w1 * xb[16 + j] + w2 * xb[32 + j] + w3 * xb[48 + j];
+          }
+        }
+        dot -= xsum2[b] * 2;
+        const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 8 + r_off]);
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+void packQ4Block64ToN16K8Eo(
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q4,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (N + 15) / 16;
+  out_q4.assign(panels * nb * 512, 0x88u);
+  out_scales_f16.assign(panels * nb * 16, 0);
+  const std::size_t row_qbytes = nb * 32;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 16; ++r_off) {
+      const std::size_t r = pn * 16 + r_off;
+      if (r >= N) break;
+      const std::uint8_t* src_q = w_q4 + r * row_qbytes;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* sb_q = src_q + b * 32;
+        std::uint8_t* dst_blk = out_q4.data() + (pn * nb + b) * 512;
+        for (std::size_t g = 0; g < 8; ++g) {
+          std::memcpy(dst_blk + g * 64 + r_off * 4, sb_q + g * 4, 4);
+        }
+        const std::uint16_t sc16 = fp16_scales ? s16[r * nb + b] : fp32ToFp16Ops(s32[r * nb + b]);
+        out_scales_f16[(pn * nb + b) * 16 + r_off] = sc16;
+      }
+    }
+  }
+}
+
+void packQ4ShortlistToN16K8Eo(
+    const std::uint8_t* w_q4,
+    const float* w_scales,
+    const std::int32_t* shortlist_ids,
+    std::size_t count,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q4,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (count + 15) / 16;
+  out_q4.assign(panels * nb * 512, 0x88u);
+  out_scales_f16.assign(panels * nb * 16, 0);
+  const std::size_t row_qbytes = nb * 32;
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 16; ++r_off) {
+      const std::size_t idx = pn * 16 + r_off;
+      if (idx >= count) break;
+      const std::size_t v = shortlist_ids ? static_cast<std::size_t>(shortlist_ids[idx]) : idx;
+      const std::uint8_t* src_q = w_q4 + v * row_qbytes;
+      const float* src_s = w_scales + v * nb;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* sb_q = src_q + b * 32;
+        std::uint8_t* dst_blk = out_q4.data() + (pn * nb + b) * 512;
+        for (std::size_t g = 0; g < 8; ++g) {
+          std::memcpy(dst_blk + g * 64 + r_off * 4, sb_q + g * 4, 4);
+        }
+        out_scales_f16[(pn * nb + b) * 16 + r_off] = fp32ToFp16Ops(src_s[b]);
+      }
+    }
+  }
+}
+
+void matmulQ4N16K8Range(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n16k8,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni() && (row_begin % 16) == 0) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ4N16K8RangeAvx512(
+        x_q_eo, x_scales, x_sums8, M, K, w_n16k8, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  const std::size_t nb = K / 64;
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::size_t pn = r / 16;
+    const std::size_t r_off = r % 16;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_eo + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = x_sums8 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = w_n16k8 + (pn * nb + b) * 512;
+        const std::int8_t* xe = xq + b * 64;
+        const std::int8_t* xo = xe + 32;
+        std::int32_t dot = 0;
+        for (std::size_t g = 0; g < 8; ++g) {
+          const std::uint8_t* gp = blk + g * 64 + r_off * 4;
+          for (std::size_t t = 0; t < 4; ++t) {
+            const std::uint8_t p = gp[t];
+            dot += static_cast<std::int32_t>(p & 0x0Fu) * static_cast<std::int32_t>(xe[g * 4 + t]) +
+                   static_cast<std::int32_t>(p >> 4) * static_cast<std::int32_t>(xo[g * 4 + t]);
+          }
+        }
+        dot -= xsum[b];
+        const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 16 + r_off]);
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+void shortlistLmHeadN16K8Quantized(
+    const float* const* row_fp32,
+    const std::int8_t* const* row_q_eo,
+    const float* const* row_scales,
+    const std::int32_t* const* row_sums8,
+    const std::uint64_t* const* row_pen_bits,
+    const std::int32_t* const* row_extra_pen,
+    const std::size_t* row_extra_pen_count,
+    std::size_t num_rows,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    const std::uint8_t* w_n16k8,
+    const std::uint16_t* w_scales_t,
+    std::size_t H,
+    std::size_t V,
+    const std::int32_t* shortlist_ids,
+    std::size_t N_short,
+    float repetition_penalty,
+    std::int32_t* out_next_tokens,
+    const ParallelInvoker& par,
+    const std::int32_t* target_draft_ids,
+    float* out_max_logits,
+    float* out_target_logits,
+    float* out_max_probs) {
+  const std::size_t count = N_short > 0 ? N_short : V;
+  if (!useAvx512Vnni()) {
+    (void)w_n16k8;
+    (void)w_scales_t;
+    shortlistLmHeadQ4Quantized(
+        row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
+        num_rows, lm_q4, lm_scales, H, V, shortlist_ids, N_short, repetition_penalty,
+        out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits, out_max_probs);
+    return;
+  }
+  shortlistLmHeadQuantizedCore(
+      row_fp32, row_q_eo, row_scales, row_sums8, row_pen_bits, row_extra_pen, row_extra_pen_count,
+      num_rows, lm_q4, lm_scales, H, V, shortlist_ids, count, repetition_penalty,
+      out_next_tokens, par, target_draft_ids, out_max_logits, out_target_logits, out_max_probs,
+      [&](const std::int8_t* const* xq, const float* const* xs, const std::int32_t* const* xsum,
+          std::size_t K_tile, std::size_t begin, std::size_t end, float* logits, std::size_t out_stride) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+        detail::lmHeadN16K8ScoreTileAvx512(
+            xq, xs, xsum, K_tile, H, w_n16k8, w_scales_t, begin, end, logits, out_stride);
+#else
+        (void)xq; (void)xs; (void)xsum; (void)K_tile; (void)begin; (void)end; (void)logits; (void)out_stride;
+#endif
+      });
+}
+
+void packQ2Block64ToN16K16(
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q2,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (N + 15) / 16;
+  out_q2.assign(panels * nb * 256, 0xAAu);
+  out_scales_f16.assign(panels * nb * 16, 0);
+  const std::size_t row_qbytes = nb * 16;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 16; ++r_off) {
+      const std::size_t r = pn * 16 + r_off;
+      if (r >= N) break;
+      const std::uint8_t* src_q = w_q2 + r * row_qbytes;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* sb_q = src_q + b * 16;
+        std::uint8_t* dst_blk = out_q2.data() + (pn * nb + b) * 256;
+        for (std::size_t g = 0; g < 4; ++g) {
+          std::memcpy(dst_blk + g * 64 + r_off * 4, sb_q + g * 4, 4);
+        }
+        const std::uint16_t sc16 = fp16_scales ? s16[r * nb + b] : fp32ToFp16Ops(s32[r * nb + b]);
+        out_scales_f16[(pn * nb + b) * 16 + r_off] = sc16;
+      }
+    }
+  }
+}
+
+void matmulQ2N16K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n16k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni() && (row_begin % 16) == 0) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ2N16K16RangeAvx512(
+        x_q_m4, x_scales, x_sums2, M, K, w_n16k16, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  const std::size_t nb = K / 64;
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::size_t pn = r / 16;
+    const std::size_t r_off = r % 16;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum = x_sums2 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = w_n16k16 + (pn * nb + b) * 256;
+        const std::int8_t* xb = xq + b * 64;
+        std::int32_t dot = 0;
+        for (std::size_t g = 0; g < 4; ++g) {
+          const std::uint8_t* gp = blk + g * 64 + r_off * 4;
+          for (std::size_t t = 0; t < 4; ++t) {
+            const std::uint8_t p = gp[t];
+            const std::size_t j = g * 4 + t;
+            dot += static_cast<std::int32_t>(p & 0x03u) * static_cast<std::int32_t>(xb[j]) +
+                   static_cast<std::int32_t>((p >> 2) & 0x03u) * static_cast<std::int32_t>(xb[16 + j]) +
+                   static_cast<std::int32_t>((p >> 4) & 0x03u) * static_cast<std::int32_t>(xb[32 + j]) +
+                   static_cast<std::int32_t>((p >> 6) & 0x03u) * static_cast<std::int32_t>(xb[48 + j]);
+          }
+        }
+        dot -= xsum[b];
+        const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 16 + r_off]);
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+void packQ3Block64ToN16K16(
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q3,
+    std::vector<std::uint16_t>& out_scales_f16) {
+  const std::size_t nb = K / 64;
+  const std::size_t panels = (N + 15) / 16;
+  // 384B per [16 rows, 64 K]: 256B lo2 (g=0..3 x 64B) + 128B hi1 (g=0..3 x 4 x uint64_t).
+  out_q3.assign(panels * nb * 384, 0);
+  out_scales_f16.assign(panels * nb * 16, 0);
+  const std::size_t row_qbytes = nb * 24;
+  const auto* s16 = static_cast<const std::uint16_t*>(w_scales);
+  const auto* s32 = static_cast<const float*>(w_scales);
+
+  for (std::size_t pn = 0; pn < panels; ++pn) {
+    for (std::size_t r_off = 0; r_off < 16; ++r_off) {
+      const std::size_t r = pn * 16 + r_off;
+      for (std::size_t b = 0; b < nb; ++b) {
+        std::uint8_t* dst_blk = out_q3.data() + (pn * nb + b) * 384;
+        std::uint8_t* dst_hi = dst_blk + 256;
+        if (r >= N) {
+          for (std::size_t g = 0; g < 4; ++g) {
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+              std::uint64_t m = 0;
+              std::memcpy(&m, dst_hi + g * 32 + lane * 8, 8);
+              m |= (std::uint64_t{0xFu} << (r_off * 4));
+              std::memcpy(dst_hi + g * 32 + lane * 8, &m, 8);
+            }
+          }
+          continue;
+        }
+        const std::uint8_t* sb_q = w_q3 + r * row_qbytes + b * 24;
+        std::uint16_t row_hi[4];
+        std::memcpy(row_hi, sb_q + 16, 8);
+        for (std::size_t g = 0; g < 4; ++g) {
+          std::memcpy(dst_blk + g * 64 + r_off * 4, sb_q + g * 4, 4);
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            const std::uint64_t nib = static_cast<std::uint64_t>((row_hi[lane] >> (g * 4)) & 0x0Fu);
+            std::uint64_t m = 0;
+            std::memcpy(&m, dst_hi + g * 32 + lane * 8, 8);
+            m |= (nib << (r_off * 4));
+            std::memcpy(dst_hi + g * 32 + lane * 8, &m, 8);
+          }
+        }
+        const std::uint16_t sc16 = fp16_scales ? s16[r * nb + b] : fp32ToFp16Ops(s32[r * nb + b]);
+        out_scales_f16[(pn * nb + b) * 16 + r_off] = sc16;
+      }
+    }
+  }
+}
+
+void matmulQ3N16K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n16k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight,
+    bool accum) noexcept {
+  if (M == 0 || row_begin >= row_end) return;
+  if (useAvx512Vnni() && (row_begin % 16) == 0) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::matmulQ3N16K16RangeAvx512(
+        x_q_m4, x_scales, x_sums2, M, K, w_n16k16, w_scales_t, bias,
+        row_begin, row_end, out, out_stride, accum_weight, accum);
+    return;
+#endif
+  }
+  const std::size_t nb = K / 64;
+  for (std::size_t r = row_begin; r < row_end; ++r) {
+    const std::size_t pn = r / 16;
+    const std::size_t r_off = r % 16;
+    const float bval = bias ? bias[r] : 0.0f;
+    for (std::size_t m = 0; m < M; ++m) {
+      const std::int8_t* xq = x_q_m4 + m * K;
+      const float* xs = x_scales + m * nb;
+      const std::int32_t* xsum2 = x_sums2 + m * nb;
+      float acc = 0.0f;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = w_n16k16 + (pn * nb + b) * 384;
+        const std::uint8_t* hi = blk + 256;
+        const std::int8_t* xb = xq + b * 64;
+        std::int32_t dot = 0;
+        for (std::size_t g = 0; g < 4; ++g) {
+          const std::uint8_t* gp = blk + g * 64 + r_off * 4;
+          std::uint32_t h[4];
+          for (std::size_t lane = 0; lane < 4; ++lane) {
+            std::uint64_t m_hi = 0;
+            std::memcpy(&m_hi, hi + g * 32 + lane * 8, 8);
+            h[lane] = static_cast<std::uint32_t>((m_hi >> (r_off * 4)) & 0x0Fu);
+          }
+          for (std::size_t t = 0; t < 4; ++t) {
+            const std::uint8_t p = gp[t];
+            const std::size_t j = g * 4 + t;
+            const std::int32_t w0 = static_cast<std::int32_t>((p & 0x03u) | (((h[0] >> t) & 1u) << 2));
+            const std::int32_t w1 = static_cast<std::int32_t>(((p >> 2) & 0x03u) | (((h[1] >> t) & 1u) << 2));
+            const std::int32_t w2 = static_cast<std::int32_t>(((p >> 4) & 0x03u) | (((h[2] >> t) & 1u) << 2));
+            const std::int32_t w3 = static_cast<std::int32_t>(((p >> 6) & 0x03u) | (((h[3] >> t) & 1u) << 2));
+            dot += w0 * xb[j] + w1 * xb[16 + j] + w2 * xb[32 + j] + w3 * xb[48 + j];
+          }
+        }
+        dot -= xsum2[b] * 2;
+        const float ws = fp16ToFp32Ops(w_scales_t[(pn * nb + b) * 16 + r_off]);
+        acc += static_cast<float>(dot) * (xs[b] * ws);
+      }
+      const float val = acc + bval;
+      float& dst = out[m * out_stride + r];
+      if (accum) dst += accum_weight * val;
+      else dst = val;
+    }
+  }
+}
+
+namespace {
+
+inline std::uint16_t quantizeVecToI8Scalar(const float* src, std::int8_t* dst, std::size_t n) noexcept {
+  float mx = 0.0f;
+  for (std::size_t i = 0; i < n; ++i) mx = std::max(mx, std::abs(src[i]));
+  const float scale = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+  const std::uint16_t s16 = fp32ToFp16Ops(scale);
+  const float eff_scale = fp16ToFp32Ops(s16);
+  const float inv = eff_scale > 0.0f ? (1.0f / eff_scale) : 0.0f;
+  for (std::size_t i = 0; i < n; ++i) {
+    dst[i] = static_cast<std::int8_t>(std::clamp(std::nearbyint(src[i] * inv), -127.0f, 127.0f));
+  }
+  return s16;
+}
+
+}  // namespace
+
+void ropeQkNormWriteKvI8(
+    const float* qkv,
+    const std::int64_t* pos_ids,
+    const float* cos_cache,
+    const float* sin_cache,
+    std::size_t max_pos,
+    const float* q_norm_weight,
+    const float* k_norm_weight,
+    std::size_t M,
+    std::size_t num_q_heads,
+    std::size_t num_kv_heads,
+    std::size_t head_dim,
+    float eps,
+    float* q_out,
+    std::int8_t* const* k_cache_ptrs,
+    std::uint16_t* const* k_scale_ptrs,
+    std::int8_t* const* v_cache_ptrs,
+    std::uint16_t* const* v_scale_ptrs,
+    std::size_t kv_head_stride,
+    const std::size_t* kv_write_pos,
+    const ParallelInvoker& par,
+    bool qk_norm_before_rope) {
+  if (M == 0) return;
+  const std::size_t q_dim = num_q_heads * head_dim;
+  const std::size_t kv_dim = num_kv_heads * head_dim;
+  const std::size_t qkv_stride = q_dim + 2 * kv_dim;
+  const std::size_t half_dim = head_dim / 2;
+  const bool avx512 = useAvx512Vnni() && head_dim == 128;
+  const bool avx2 = useAvx2() && head_dim == 128;
+
+  for (std::size_t t = 0; t < M; ++t) {
+    const std::int64_t p = pos_ids[t];
+    if (p < 0 || static_cast<std::size_t>(p) >= max_pos) {
+      throw std::runtime_error("ropeQkNormWriteKvI8 pos_id out of cache bounds");
+    }
+  }
+
+  auto run_token = [&](std::size_t t) {
+    const std::size_t pos = static_cast<std::size_t>(pos_ids[t]);
+    const float* cos_row = cos_cache + pos * half_dim;
+    const float* sin_row = sin_cache + pos * half_dim;
+    const float* qkv_t = qkv + t * qkv_stride;
+    float* qo = q_out + t * q_dim;
+    std::int8_t* kc = k_cache_ptrs[t];
+    std::uint16_t* ks = k_scale_ptrs[t];
+    std::int8_t* vc = v_cache_ptrs[t];
+    std::uint16_t* vs = v_scale_ptrs[t];
+    const std::size_t wpos = kv_write_pos[t];
+    if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+      detail::ropeQkNormWriteKvI8Token128Avx512(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, eps, qo, kc, ks, vc, vs, kv_head_stride, wpos, qk_norm_before_rope);
+      return;
+#endif
+    }
+    if (avx2) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+      detail::ropeQkNormWriteKvI8Token128Avx2(
+          qkv_t, cos_row, sin_row, q_norm_weight, k_norm_weight,
+          num_q_heads, num_kv_heads, eps, qo, kc, ks, vc, vs, kv_head_stride, wpos, qk_norm_before_rope);
+      return;
+#endif
+    }
+    for (std::size_t h = 0; h < num_q_heads; ++h) {
+      ropeNormHeadScalar(qkv_t + h * head_dim, cos_row, sin_row, q_norm_weight, head_dim, eps, qo + h * head_dim, qk_norm_before_rope);
+    }
+    const float* k_in = qkv_t + q_dim;
+    const float* v_in = qkv_t + q_dim + kv_dim;
+    std::vector<float> k_tmp_vec;
+    float k_stack[256];
+    float* k_tmp = head_dim <= 256 ? k_stack : (k_tmp_vec.resize(head_dim), k_tmp_vec.data());
+    for (std::size_t h = 0; h < num_kv_heads; ++h) {
+      ropeNormHeadScalar(k_in + h * head_dim, cos_row, sin_row, k_norm_weight, head_dim, eps, k_tmp, qk_norm_before_rope);
+      const std::size_t scale_off = h * kv_head_stride + wpos;
+      const std::size_t off = scale_off * head_dim;
+      ks[scale_off] = quantizeVecToI8Scalar(k_tmp, kc + off, head_dim);
+      vs[scale_off] = quantizeVecToI8Scalar(v_in + h * head_dim, vc + off, head_dim);
+    }
+  };
+
+  if (M >= 2 && par.run) {
+    par.parallelFor(M, run_token);
+  } else {
+    for (std::size_t t = 0; t < M; ++t) run_token(t);
+  }
+}
+
+void gqaAttentionGroupI8Prefix(
+    const float* q_token,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::gqaAttentionGroupI8PrefixAvx512(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::gqaAttentionGroupI8PrefixVnni(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::gqaAttentionGroupI8PrefixAvx2(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_token);
+    return;
+#endif
+  }
+  std::vector<float> o_buf(num_q_in_group * head_dim, 0.0f);
+  std::vector<float> m_arr(num_q_in_group, -1e30f);
+  std::vector<float> l_arr(num_q_in_group, 0.0f);
+  std::vector<float> kf(head_dim), vf(head_dim);
+  auto scan = [&](const std::int8_t* kb, const std::uint16_t* ks_p,
+                  const std::int8_t* vb, const std::uint16_t* vs_p, std::size_t len) {
+    for (std::size_t t = 0; t < len; ++t) {
+      const std::int8_t* kt = kb + t * head_dim;
+      const std::int8_t* vt = vb + t * head_dim;
+      const float ks = fp16ToFp32Ops(ks_p[t]);
+      const float vs = fp16ToFp32Ops(vs_p[t]);
+      for (std::size_t d = 0; d < head_dim; ++d) {
+        kf[d] = static_cast<float>(kt[d]) * ks;
+        vf[d] = static_cast<float>(vt[d]) * vs;
+      }
+      for (std::size_t g = 0; g < num_q_in_group; ++g) {
+        const float* qg = q_token + (qh_start + g) * head_dim;
+        const float score = dotF32Scalar(qg, kf.data(), head_dim) * scale;
+        const float m_new = std::max(m_arr[g], score);
+        const float alpha = std::exp(m_arr[g] - m_new);
+        const float beta = std::exp(score - m_new);
+        l_arr[g] = l_arr[g] * alpha + beta;
+        m_arr[g] = m_new;
+        float* og = o_buf.data() + g * head_dim;
+        for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+      }
+    }
+  };
+  if (prefix_len > 0 && prefix_k_head && prefix_v_head && prefix_k_scales && prefix_v_scales) {
+    scan(prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len);
+  }
+  if (suffix_len > 0 && suffix_k_head && suffix_v_head && suffix_k_scales && suffix_v_scales) {
+    scan(suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len);
+  }
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    const float inv_l = l_arr[g] > 0.0f ? (1.0f / l_arr[g]) : 0.0f;
+    float* dst = attn_token + (qh_start + g) * head_dim;
+    const float* og = o_buf.data() + g * head_dim;
+    for (std::size_t d = 0; d < head_dim; ++d) dst[d] = og[d] * inv_l;
+  }
+}
+
+void gqaAttentionBatchGroupI8Prefix(
+    const float* const* q_tokens,
+    const std::size_t* q_valid_suffix_lens,
+    std::size_t num_q_tokens,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t max_suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* const* attn_tokens) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::gqaAttentionBatchGroupI8PrefixAvx512(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::gqaAttentionBatchGroupI8PrefixVnni(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::gqaAttentionBatchGroupI8PrefixAvx2(
+        q_tokens, q_valid_suffix_lens, num_q_tokens,
+        prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, max_suffix_len,
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens);
+    return;
+#endif
+  }
+  (void)max_suffix_len;
+  for (std::size_t qt = 0; qt < num_q_tokens; ++qt) {
+    gqaAttentionGroupI8Prefix(
+        q_tokens[qt], prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, q_valid_suffix_lens[qt],
+        num_q_in_group, qh_start, head_dim, scale, attn_tokens[qt]);
+  }
+}
+
+void gqaAttentionSplitKI8Prefix(
+    const float* q_token,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t suffix_len,
+    std::size_t pos_begin,
+    std::size_t pos_end,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l) noexcept {
+  if (useAvx512Vnni()) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+    detail::gqaAttentionSplitKI8PrefixAvx512(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        pos_begin, pos_end, num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  if (useAvxVnni()) {
+#ifdef MTRAN_LLM_HAVE_VNNI
+    detail::gqaAttentionSplitKI8PrefixVnni(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        pos_begin, pos_end, num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  if (useAvx2()) {
+#ifdef MTRAN_LLM_HAVE_AVX2
+    detail::gqaAttentionSplitKI8PrefixAvx2(
+        q_token, prefix_k_head, prefix_k_scales, prefix_v_head, prefix_v_scales, prefix_len,
+        suffix_k_head, suffix_k_scales, suffix_v_head, suffix_v_scales, suffix_len,
+        pos_begin, pos_end, num_q_in_group, qh_start, head_dim, scale, partial_o, partial_m, partial_l);
+    return;
+#endif
+  }
+  for (std::size_t g = 0; g < num_q_in_group; ++g) {
+    partial_m[g] = -1e30f;
+    partial_l[g] = 0.0f;
+    std::memset(partial_o + g * head_dim, 0, head_dim * sizeof(float));
+  }
+  std::vector<float> kf(head_dim), vf(head_dim);
+  for (std::size_t pos = pos_begin; pos < pos_end; ++pos) {
+    const bool is_pre = pos < prefix_len;
+    const std::size_t t = is_pre ? pos : (pos - prefix_len);
+    if (!is_pre && t >= suffix_len) break;
+    const std::int8_t* kt = (is_pre ? prefix_k_head : suffix_k_head) + t * head_dim;
+    const std::int8_t* vt = (is_pre ? prefix_v_head : suffix_v_head) + t * head_dim;
+    const float ks = fp16ToFp32Ops((is_pre ? prefix_k_scales : suffix_k_scales)[t]);
+    const float vs = fp16ToFp32Ops((is_pre ? prefix_v_scales : suffix_v_scales)[t]);
+    for (std::size_t d = 0; d < head_dim; ++d) {
+      kf[d] = static_cast<float>(kt[d]) * ks;
+      vf[d] = static_cast<float>(vt[d]) * vs;
+    }
+    for (std::size_t g = 0; g < num_q_in_group; ++g) {
+      const float* qg = q_token + (qh_start + g) * head_dim;
+      const float score = dotF32Scalar(qg, kf.data(), head_dim) * scale;
+      const float m_new = std::max(partial_m[g], score);
+      const float alpha = std::exp(partial_m[g] - m_new);
+      const float beta = std::exp(score - m_new);
+      partial_l[g] = partial_l[g] * alpha + beta;
+      partial_m[g] = m_new;
+      float* og = partial_o + g * head_dim;
+      for (std::size_t d = 0; d < head_dim; ++d) og[d] = og[d] * alpha + beta * vf[d];
+    }
+  }
 }
 
 void mmapMoeForward(
@@ -2465,6 +3784,7 @@ void mmapMoeForward(
 
   std::memset(out, 0, total_tokens * H * sizeof(float));
 
+  const bool avx512 = useAvx512Vnni();
   const bool avx2 = useAvx2();
   const std::uint8_t* layer_base = archive.base() + hdr.layerOffsets[layer_idx];
   const std::size_t expert_stride = archive.expertStride();
@@ -2473,7 +3793,7 @@ void mmapMoeForward(
   const std::size_t up_q_bytes = archive.upQBytes();
   const std::size_t up_bytes = archive.upBytes();
   const std::size_t down_q_bytes = archive.downQBytes();
-  const bool is_q4 = (hdr.bits == 4);
+  const std::uint32_t bits = hdr.bits;
   const bool fp16_scales = archive.isFp16Scales();
   const bool fused_gu = archive.isFusedGateUp();
 
@@ -2489,7 +3809,11 @@ void mmapMoeForward(
     const float* x = hidden + t * H;
     for (std::size_t e = 0; e < E; ++e) {
       float logit = 0.0f;
-      if (avx2) {
+      if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+        logit = detail::dotF32Avx512(router_weight + e * H, x, H);
+#endif
+      } else if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
         logit = detail::dotF32Avx2(router_weight + e * H, x, H);
 #endif
@@ -2533,7 +3857,22 @@ void mmapMoeForward(
                                   float* act_buf, float* down_buf) {
     auto runMatvec = [&](const float* vec, const std::uint8_t* qd, const void* sc_raw,
                          std::size_t rows, std::size_t cols, float* dst, std::vector<float>& sc_tmp) {
-      if (avx2) {
+      if (avx512 && bits != 3) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+        const float* sc_f32 = static_cast<const float*>(sc_raw);
+        if (fp16_scales) {
+          const std::size_t n_sc = rows * (cols / 64);
+          sc_tmp.resize(n_sc);
+          const auto* s16 = static_cast<const std::uint16_t*>(sc_raw);
+          for (std::size_t k = 0; k < n_sc; ++k) sc_tmp[k] = fp16ToFp32Ops(s16[k]);
+          sc_f32 = sc_tmp.data();
+        }
+        if (bits == 4) detail::moeExpertMatvecQ4Avx512(vec, qd, sc_f32, rows, cols, dst);
+        else detail::moeExpertMatvecQ2Avx512(vec, qd, sc_f32, rows, cols, dst);
+        return;
+#endif
+      }
+      if (avx2 && bits != 3) {
 #ifdef MTRAN_LLM_HAVE_AVX2
         const float* sc_f32 = static_cast<const float*>(sc_raw);
         if (fp16_scales) {
@@ -2543,13 +3882,14 @@ void mmapMoeForward(
           for (std::size_t k = 0; k < n_sc; ++k) sc_tmp[k] = fp16ToFp32Ops(s16[k]);
           sc_f32 = sc_tmp.data();
         }
-        if (is_q4) detail::moeExpertMatvecQ4Avx2(vec, qd, sc_f32, rows, cols, dst);
+        if (bits == 4) detail::moeExpertMatvecQ4Avx2(vec, qd, sc_f32, rows, cols, dst);
         else detail::moeExpertMatvecQ2Avx2(vec, qd, sc_f32, rows, cols, dst);
         return;
 #endif
       }
       (void)sc_tmp;
-      if (is_q4) moeExpertMatvecQ4Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+      if (bits == 4) moeExpertMatvecQ4Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
+      else if (bits == 3) moeExpertMatvecQ3Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
       else moeExpertMatvecQ2Fp32OrFp16Scalar(vec, qd, sc_raw, fp16_scales, rows, cols, dst);
     };
 
@@ -2567,7 +3907,11 @@ void mmapMoeForward(
       runMatvec(x, up_q, up_s, I, H, gate_up_buf + I, sc_tmp);
     }
 
-    if (avx2) {
+    if (avx512) {
+#ifdef MTRAN_LLM_HAVE_AVX512
+      detail::swigluRowAvx512(gate_up_buf, gate_up_buf + I, I, act_buf);
+#endif
+    } else if (avx2) {
 #ifdef MTRAN_LLM_HAVE_AVX2
       detail::swigluRowAvx2(gate_up_buf, gate_up_buf + I, I, act_buf);
 #endif
@@ -3199,6 +4543,7 @@ const OrtCustomOp& mmapMoeOp() {
 }  // namespace mtran::hy_mt3::ops
 
 const char* llmBackend() noexcept {
+  if (mtran::hy_mt3::ops::useAvx512Vnni()) return "avx512vnni";
   if (mtran::hy_mt3::ops::useAvxVnni()) return "avxvnni";
   if (mtran::hy_mt3::ops::useAvx2()) return "avx2";
 #if defined(__aarch64__) || defined(_M_ARM64)

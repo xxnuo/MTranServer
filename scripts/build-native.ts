@@ -116,6 +116,7 @@ export function buildNative(): string | null {
     {
       const llmAvx2: string[] = [];
       const llmVnni: string[] = [];
+      const llmAvx512: string[] = [];
       const hyMt3Dir = path.join(root, 'native/hy-mt3');
       if (arch === 'x64') {
         {
@@ -148,11 +149,32 @@ export function buildNative(): string | null {
           if (result.status === 0) llmVnni.push(object);
           else console.warn(`[native] LLM VNNI compilation unavailable; retaining AVX2/scalar: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
         }
+        if (!windows || /clang-cl(?:\.exe)?$/i.test(compiler)) {
+          const object = path.join(buildDirectory, windows ? 'llm-ops-avx512.obj' : 'llm-ops-avx512.o');
+          const source = path.join(hyMt3Dir, 'llm_ops_avx512.cc');
+          // Keep AVX-512F/BW/DQ/VL/VNNI/VBMI strictly isolated in its own TU with runtime CPUID gating.
+          const result = spawnSync(compiler, windows ? [
+            '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/fp:precise', '/DNOMINMAX',
+            '/DMTRAN_LLM_HAVE_AVX512',
+            ...target,
+            '/clang:-mavx512f', '/clang:-mavx512bw', '/clang:-mavx512dq', '/clang:-mavx512vl',
+            '/clang:-mavx512vnni', '/clang:-mavx512vbmi', '/clang:-mfma', '/clang:-mf16c',
+            '/c', source, `/Fo${object}`,
+          ] : [
+            '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
+            '-DMTRAN_LLM_HAVE_AVX512', ...target,
+            '-mavx512f', '-mavx512bw', '-mavx512dq', '-mavx512vl', '-mavx512vnni', '-mavx512vbmi', '-mfma', '-mf16c',
+            '-c', source, '-o', object,
+          ], { encoding: 'utf8', env });
+          if (result.status === 0) llmAvx512.push(object);
+          else console.warn(`[native] LLM AVX-512 compilation unavailable; retaining VNNI/AVX2/scalar: ${result.error?.message || result.stderr.trim() || result.stdout.trim()}`);
+        }
       }
       const llmDefines = [
         windows ? '/DMTRAN_NATIVE_LLM' : '-DMTRAN_NATIVE_LLM',
         ...(llmAvx2.length ? [windows ? '/DMTRAN_LLM_HAVE_AVX2' : '-DMTRAN_LLM_HAVE_AVX2'] : []),
         ...(llmVnni.length ? [windows ? '/DMTRAN_LLM_HAVE_VNNI' : '-DMTRAN_LLM_HAVE_VNNI'] : []),
+        ...(llmAvx512.length ? [windows ? '/DMTRAN_LLM_HAVE_AVX512' : '-DMTRAN_LLM_HAVE_AVX512'] : []),
       ];
       llm.push(
         ...llmDefines,
@@ -161,6 +183,7 @@ export function buildNative(): string | null {
         path.join(hyMt3Dir, 'llm_session.cc'),
         ...llmAvx2,
         ...llmVnni,
+        ...llmAvx512,
       );
     }
     const sources = [

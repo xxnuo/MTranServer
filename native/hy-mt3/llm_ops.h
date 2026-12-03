@@ -22,13 +22,24 @@ OrtCustomOpDomain* createLlmDomain(const OrtApi* api);
 OrtStatus* addLlmOpsToDomain(const OrtApi* api, OrtCustomOpDomain* domain);
 
 // Returns the active SIMD backend for Hy-MT3 LLM ops:
-// "avxvnni", "avx2", "neon", or "scalar".
+// "avx512vnni", "avxvnni", "avx2", "neon", or "scalar".
 // Safe to call from baseline code before any ISA-specific TU is entered.
 const char* llmBackend() noexcept;
+
+#define MTRAN_LLM_HAS_Q3_OPS 1
+#define MTRAN_LLM_HAS_N16_OPS 1
+#define MTRAN_LLM_HAS_INT8_KV_OPS 1
+#define MTRAN_LLM_HAS_HW_HELPERS 1
 
 namespace mtran::hy_mt3::ops {
 
 bool hasAvxVnni() noexcept;
+bool hasAvx512Vnni() noexcept;
+bool hasAvx512Vbmi() noexcept;
+bool hasFastInt8Matmul() noexcept;
+bool hasFastN16Matmul() noexcept;
+int detectPcoreCount() noexcept;
+void applyPcoreQos() noexcept;
 
 struct ParallelInvoker {
   void* ctx = nullptr;
@@ -516,5 +527,252 @@ void gqaAttentionMergeSplitsF16(
     float* attn_token) noexcept;
 
 void vecAccumScaled(float* dst, const float* src, float w, std::size_t n) noexcept;
+
+// Q3_Block64 + N8K16 + N16K8 / N16K16 kernels.
+void skipRmsNormQuantizeBlock64Mod4(
+    float* residual,
+    const float* branch_out,
+    const float* w,
+    std::size_t H,
+    float eps,
+    float* normed_out,
+    std::int8_t* x_q_m4,
+    float* x_scales,
+    std::int32_t* x_sums2) noexcept;
+
+void matmulQ3Block64Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void packQ3Block64ToN8K16(
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q3,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void matmulQ3N8K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n8k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void packQ4Block64ToN16K8Eo(
+    const std::uint8_t* w_q4,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q4,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void packQ4ShortlistToN16K8Eo(
+    const std::uint8_t* w_q4,
+    const float* w_scales,
+    const std::int32_t* shortlist_ids,
+    std::size_t count,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q4,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void matmulQ4N16K8Range(
+    const std::int8_t* x_q_eo,
+    const float* x_scales,
+    const std::int32_t* x_sums8,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n16k8,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void shortlistLmHeadN16K8Quantized(
+    const float* const* row_fp32,
+    const std::int8_t* const* row_q_eo,
+    const float* const* row_scales,
+    const std::int32_t* const* row_sums8,
+    const std::uint64_t* const* row_pen_bits,
+    const std::int32_t* const* row_extra_pen,
+    const std::size_t* row_extra_pen_count,
+    std::size_t num_rows,
+    const std::uint8_t* lm_q4,
+    const float* lm_scales,
+    const std::uint8_t* w_n16k8,
+    const std::uint16_t* w_scales_t,
+    std::size_t H,
+    std::size_t V,
+    const std::int32_t* shortlist_ids,
+    std::size_t N_short,
+    float repetition_penalty,
+    std::int32_t* out_next_tokens,
+    const ParallelInvoker& par = {},
+    const std::int32_t* target_draft_ids = nullptr,
+    float* out_max_logits = nullptr,
+    float* out_target_logits = nullptr,
+    float* out_max_probs = nullptr);
+
+void packQ2Block64ToN16K16(
+    const std::uint8_t* w_q2,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q2,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void matmulQ2N16K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n16k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+void packQ3Block64ToN16K16(
+    const std::uint8_t* w_q3,
+    const void* w_scales,
+    bool fp16_scales,
+    std::size_t N,
+    std::size_t K,
+    std::vector<std::uint8_t>& out_q3,
+    std::vector<std::uint16_t>& out_scales_f16);
+
+void matmulQ3N16K16Range(
+    const std::int8_t* x_q_m4,
+    const float* x_scales,
+    const std::int32_t* x_sums2,
+    std::size_t M,
+    std::size_t K,
+    const std::uint8_t* w_n16k16,
+    const std::uint16_t* w_scales_t,
+    const float* bias,
+    std::size_t row_begin,
+    std::size_t row_end,
+    float* out,
+    std::size_t out_stride,
+    float accum_weight = 1.0f,
+    bool accum = false) noexcept;
+
+// INT8 symmetric per-(kv_head, pos) KV cache kernels.
+void ropeQkNormWriteKvI8(
+    const float* qkv,
+    const std::int64_t* pos_ids,
+    const float* cos_cache,
+    const float* sin_cache,
+    std::size_t max_pos,
+    const float* q_norm_weight,
+    const float* k_norm_weight,
+    std::size_t M,
+    std::size_t num_q_heads,
+    std::size_t num_kv_heads,
+    std::size_t head_dim,
+    float eps,
+    float* q_out,
+    std::int8_t* const* k_cache_ptrs,
+    std::uint16_t* const* k_scale_ptrs,
+    std::int8_t* const* v_cache_ptrs,
+    std::uint16_t* const* v_scale_ptrs,
+    std::size_t kv_head_stride,
+    const std::size_t* kv_write_pos,
+    const ParallelInvoker& par = {},
+    bool qk_norm_before_rope = false);
+
+void gqaAttentionGroupI8Prefix(
+    const float* q_token,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* attn_token) noexcept;
+
+void gqaAttentionBatchGroupI8Prefix(
+    const float* const* q_tokens,
+    const std::size_t* q_valid_suffix_lens,
+    std::size_t num_q_tokens,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t max_suffix_len,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* const* attn_tokens) noexcept;
+
+void gqaAttentionSplitKI8Prefix(
+    const float* q_token,
+    const std::int8_t* prefix_k_head,
+    const std::uint16_t* prefix_k_scales,
+    const std::int8_t* prefix_v_head,
+    const std::uint16_t* prefix_v_scales,
+    std::size_t prefix_len,
+    const std::int8_t* suffix_k_head,
+    const std::uint16_t* suffix_k_scales,
+    const std::int8_t* suffix_v_head,
+    const std::uint16_t* suffix_v_scales,
+    std::size_t suffix_len,
+    std::size_t pos_begin,
+    std::size_t pos_end,
+    std::size_t num_q_in_group,
+    std::size_t qh_start,
+    std::size_t head_dim,
+    float scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l) noexcept;
 
 }  // namespace mtran::hy_mt3::ops
