@@ -2070,6 +2070,68 @@ void testHwHelpersAndQ3AndInt8Kv() {
       num_q, 0, hd, gqa_scale, gqa_neon.data());
   for (std::size_t i = 0; i < num_q * hd; ++i) assert(std::fabs(o_got[2][i] - gqa_neon[i]) < 1e-4f);
 #endif
+  {
+    // Verify multi-K_blk (nb=33 > 32) and multi-MChunk (M=67 = 64 + 2 + 1) + partial N=21 + accum/bias + LmHead K_tile=16+3.
+    constexpr std::size_t MK = 2112, MN = 21, MM = 67, mnb = MK / 64;
+    std::vector<std::uint8_t> mw4(MN * mnb * 32), mw3(MN * mnb * 24), mw2(MN * mnb * 16);
+    for (auto& v : mw4) v = static_cast<std::uint8_t>(rng() & 0xFF);
+    for (auto& v : mw3) v = static_cast<std::uint8_t>(rng() & 0xFF);
+    for (auto& v : mw2) v = static_cast<std::uint8_t>(rng() & 0xFF);
+    std::vector<std::uint16_t> ms16(MN * mnb);
+    std::vector<float> ms32(MN * mnb);
+    for (std::size_t i = 0; i < ms16.size(); ++i) {
+      ms16[i] = mtran::hy_mt3::gpu::fp32ToFp16(0.02f + 0.001f * static_cast<float>(i % 7));
+      ms32[i] = mtran::hy_mt3::gpu::fp16ToFp32(ms16[i]);
+    }
+    std::vector<std::uint8_t> m4n8, m3n8, m2n8;
+    std::vector<std::uint16_t> s4n8, s3n8, s2n8;
+    packQ4Block64ToN8K8Eo(mw4.data(), ms16.data(), true, MN, MK, m4n8, s4n8);
+    packQ3Block64ToN8K16(mw3.data(), ms16.data(), true, MN, MK, m3n8, s3n8);
+    packQ2Block64ToN8K16(mw2.data(), ms16.data(), true, MN, MK, m2n8, s2n8);
+    std::vector<float> mbias(MN), mx(MM * MK);
+    for (float& v : mbias) v = fdist(rng);
+    for (float& v : mx) v = fdist(rng);
+    std::vector<std::int8_t> mxeo(MM * MK), mxm4(MM * MK);
+    std::vector<float> mxs(MM * mnb), mxs2(MM * mnb);
+    std::vector<std::int32_t> mxsum8(MM * mnb), mxsum2(MM * mnb);
+    for (std::size_t m = 0; m < MM; ++m) {
+      quantizeRowBlock64EvenOdd(mx.data() + m * MK, MK, mxeo.data() + m * MK, mxs.data() + m * mnb, mxsum8.data() + m * mnb);
+      quantizeRowBlock64Mod4(mx.data() + m * MK, MK, mxm4.data() + m * MK, mxs2.data() + m * mnb, mxsum2.data() + m * mnb);
+    }
+    std::vector<float> o4_ref(MM * MN, 0.25f), o4_got(MM * MN, 0.25f);
+    std::vector<float> o3_ref(MM * MN, 0.25f), o3_got(MM * MN, 0.25f);
+    std::vector<float> o2_ref(MM * MN, 0.25f), o2_got(MM * MN, 0.25f);
+    matmulQ4Block64Range(mxeo.data(), mxs.data(), mxsum8.data(), MM, MK, mw4.data(), ms16.data(), true, mbias.data(), 0, MN, o4_ref.data(), MN, 0.5f, true);
+    matmulQ4N8K8Range(mxeo.data(), mxs.data(), mxsum8.data(), MM, MK, m4n8.data(), s4n8.data(), mbias.data(), 0, MN, o4_got.data(), MN, 0.5f, true);
+    matmulQ3Block64Range(mxm4.data(), mxs2.data(), mxsum2.data(), MM, MK, mw3.data(), ms16.data(), true, mbias.data(), 0, MN, o3_ref.data(), MN, 0.5f, true);
+    matmulQ3N8K16Range(mxm4.data(), mxs2.data(), mxsum2.data(), MM, MK, m3n8.data(), s3n8.data(), mbias.data(), 0, MN, o3_got.data(), MN, 0.5f, true);
+    matmulQ2Block64Range(mxm4.data(), mxs2.data(), mxsum2.data(), MM, MK, mw2.data(), ms16.data(), true, mbias.data(), 0, MN, o2_ref.data(), MN, 0.5f, true);
+    matmulQ2N8K16Range(mxm4.data(), mxs2.data(), mxsum2.data(), MM, MK, m2n8.data(), s2n8.data(), mbias.data(), 0, MN, o2_got.data(), MN, 0.5f, true);
+    for (std::size_t i = 0; i < MM * MN; ++i) {
+      assert(std::fabs(o4_ref[i] - o4_got[i]) < 1e-2f);
+      assert(std::fabs(o3_ref[i] - o3_got[i]) < 1e-2f);
+      assert(std::fabs(o2_ref[i] - o2_got[i]) < 1e-2f);
+    }
+
+    constexpr std::size_t LM_ROWS = 19;
+    std::vector<const float*> rfp(LM_ROWS);
+    std::vector<const std::int8_t*> rq(LM_ROWS);
+    std::vector<const float*> rs(LM_ROWS);
+    std::vector<const std::int32_t*> rsum(LM_ROWS);
+    std::vector<const std::uint64_t*> rpen(LM_ROWS, nullptr);
+    std::vector<const std::int32_t*> rextra(LM_ROWS, nullptr);
+    std::vector<std::size_t> rextra_cnt(LM_ROWS, 0);
+    for (std::size_t m = 0; m < LM_ROWS; ++m) {
+      rfp[m] = mx.data() + m * MK;
+      rq[m] = mxeo.data() + m * MK;
+      rs[m] = mxs.data() + m * mnb;
+      rsum[m] = mxsum8.data() + m * mnb;
+    }
+    std::vector<std::int32_t> tok_ref(LM_ROWS), tok_n8(LM_ROWS);
+    shortlistLmHeadQ4Quantized(rfp.data(), rq.data(), rs.data(), rsum.data(), rpen.data(), rextra.data(), rextra_cnt.data(), LM_ROWS, mw4.data(), ms32.data(), MK, MN, nullptr, 0, 1.0f, tok_ref.data());
+    shortlistLmHeadN8K8Quantized(rfp.data(), rq.data(), rs.data(), rsum.data(), rpen.data(), rextra.data(), rextra_cnt.data(), LM_ROWS, mw4.data(), ms32.data(), m4n8.data(), s4n8.data(), MK, MN, nullptr, 0, 1.0f, tok_n8.data());
+    for (std::size_t m = 0; m < LM_ROWS; ++m) assert(tok_ref[m] == tok_n8[m]);
+  }
   std::cout << "[PASS] testHwHelpersAndQ3AndInt8Kv\n";
 }
 
@@ -2150,6 +2212,39 @@ void runArm64Benchmarks() {
   });
   bench("GQA I8 Dispatch", 200, [&] {
     gqaAttentionGroupI8Prefix(q.data(), ki8.data(), ksc.data(), vi8.data(), vsc.data(), kv_len, nullptr, nullptr, nullptr, nullptr, 0, num_q, 0, hd, 0.088f, attn.data());
+  });
+
+  constexpr std::size_t LM_V = 4096, LM_ROWS = 16;
+  std::vector<std::uint8_t> lm_q4(LM_V * nb * 32);
+  for (auto& b : lm_q4) b = static_cast<std::uint8_t>(bdist(rng));
+  std::vector<std::uint16_t> lm_s16(LM_V * nb, mtran::hy_mt3::gpu::fp32ToFp16(0.05f));
+  std::vector<float> lm_s32(LM_V * nb, 0.05f);
+  std::vector<std::uint8_t> lm_n8;
+  std::vector<std::uint16_t> lms_n8;
+  packQ4Block64ToN8K8Eo(lm_q4.data(), lm_s16.data(), true, LM_V, K, lm_n8, lms_n8);
+  std::vector<float> lm_x(LM_ROWS * K);
+  for (float& v : lm_x) v = fdist(rng);
+  std::vector<std::int8_t> lm_eo(LM_ROWS * K);
+  std::vector<float> lm_xs(LM_ROWS * nb);
+  std::vector<std::int32_t> lm_xsum8(LM_ROWS * nb);
+  std::vector<const float*> lm_rfp(LM_ROWS);
+  std::vector<const std::int8_t*> lm_rq(LM_ROWS);
+  std::vector<const float*> lm_rs(LM_ROWS);
+  std::vector<const std::int32_t*> lm_rsum(LM_ROWS);
+  std::vector<const std::uint64_t*> lm_pen(LM_ROWS, nullptr);
+  std::vector<const std::int32_t*> lm_extra(LM_ROWS, nullptr);
+  std::vector<std::size_t> lm_extra_cnt(LM_ROWS, 0);
+  for (std::size_t m = 0; m < LM_ROWS; ++m) {
+    quantizeRowBlock64EvenOdd(lm_x.data() + m * K, K, lm_eo.data() + m * K, lm_xs.data() + m * nb, lm_xsum8.data() + m * nb);
+    lm_rfp[m] = lm_x.data() + m * K;
+    lm_rq[m] = lm_eo.data() + m * K;
+    lm_rs[m] = lm_xs.data() + m * nb;
+    lm_rsum[m] = lm_xsum8.data() + m * nb;
+  }
+  std::vector<std::int32_t> lm_tok(LM_ROWS);
+  std::cout << "\n--- Benchmark ShortlistLmHead N8K8 V=4096 K=2048 M=16 ---\n";
+  bench("LmHead N8K8 Dispatch (16 rows)", 10, [&] {
+    shortlistLmHeadN8K8Quantized(lm_rfp.data(), lm_rq.data(), lm_rs.data(), lm_rsum.data(), lm_pen.data(), lm_extra.data(), lm_extra_cnt.data(), LM_ROWS, lm_q4.data(), lm_s32.data(), lm_n8.data(), lms_n8.data(), K, LM_V, nullptr, 0, 1.0f, lm_tok.data());
   });
 #endif
 }
