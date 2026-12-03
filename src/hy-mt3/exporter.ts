@@ -84,6 +84,22 @@ const EXPORT_VARIANTS: Record<string, ExportSourceSpec> = {
     defaultExpertBits: 4,
     defaultQuantMode: 'q4',
   },
+  '30b-q2': {
+    variant: '30b-q2',
+    repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
+    filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+    defaultQuantMode: 'q4',
+  },
+  '30b-a3b-q2': {
+    variant: '30b-q2',
+    repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',
+    filename: 'Hy-MT3-30B-A3B-IQ2.gguf',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+    defaultQuantMode: 'q4',
+  },
   '30b-q4': {
     variant: '30b-q4',
     repoId: 'tencent/Hy-MT3-30B-A3B-GGUF',

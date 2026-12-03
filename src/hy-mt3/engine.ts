@@ -125,11 +125,11 @@ export function resolveEngineLlmTuning(
   const defaultCalib = hasDraftBatchProvider && !forcedZeroMargin;
   return {
     prefixCacheCapacity: overrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
-    specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (hasDraftBatchProvider ? 0.5 : 0.0)),
+    specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (hasDraftBatchProvider ? 2.2 : 0.0)),
     moeTopKThreshold: overrides?.moeTopKThreshold ?? (hasEnvThreshold ? env.moeTopKThreshold : 0.9),
     moeMinTopK: overrides?.moeMinTopK ?? env.moeMinTopK,
-    specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? (hasEnvStrict ? env.specJudgeStrictMargin : (defaultCalib ? 0.05 : 0.0)),
-    specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? (hasEnvUncertain ? env.specJudgeUncertainMargin : (defaultCalib ? 0.8 : 0.0)),
+    specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? (hasEnvStrict ? env.specJudgeStrictMargin : (defaultCalib ? 1.2 : 0.0)),
+    specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? (hasEnvUncertain ? env.specJudgeUncertainMargin : (defaultCalib ? 3.0 : 0.0)),
     specFullPassAccept: overrides?.specFullPassAccept ?? (hasEnvFullPass ? env.specFullPassAccept : defaultCalib),
   };
 }
@@ -686,6 +686,37 @@ function splitOuterWhitespace(text: string): { before: string; content: string; 
   return { before: match[1], content: match[2], after: match[3] };
 }
 
+export function shouldUseBergamotFastPath(
+  item: {
+    fromLang: string;
+    toLang: string;
+    content: string;
+    glossary?: HyMt3GlossaryInput;
+    context?: string;
+    chatPrefixIds?: Int32Array;
+  },
+  draftText: string
+): boolean {
+  if (item.chatPrefixIds || item.context?.trim()) return false;
+  if (item.glossary) {
+    if (Array.isArray(item.glossary) ? item.glossary.length > 0 : Object.keys(item.glossary).length > 0) {
+      return false;
+    }
+  }
+  const normFrom = resolveHyMt3Language(item.fromLang)?.code ?? item.fromLang;
+  const normTo = resolveHyMt3Language(item.toLang)?.code ?? item.toLang;
+  if (normFrom !== 'zh-Hans' || normTo !== 'en') return false;
+
+  const src = item.content.trim();
+  const out = draftText.trim();
+  if (!src || !out || src.length > 90) return false;
+  if (/[0-9A-Za-z`{}[\]()<>\\/|+=@#^*~"“”'‘’「」『』【】《》]/.test(src)) return false;
+  if ((src.match(/[，。；！？,.;!?、：:]/g) ?? []).length > 2) return false;
+  if (/[\u4e00-\u9fff]/.test(out)) return false;
+  if (out.length < 2 || out.length > Math.max(24, src.length * 4.5)) return false;
+  return true;
+}
+
 const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
 interface SegmentInput {
@@ -1069,10 +1100,15 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     if (missingIndices.length > 0 && (this.draftBatchProvider || this.draftProvider)) {
       const subset = missingIndices.map(i => items[i]);
       const texts = await this.resolveWaveDraftTexts(subset);
+      const enableFastPath =
+        this.resolveLlmTuning().specJudgeMargin > 0 && process.env.MTRAN_LLM_BERGAMOT_FASTPATH?.trim() === '1';
       for (let k = 0; k < missingIndices.length; k++) {
         const idx = missingIndices[k];
         const t = texts[k];
         if (t && t.trim()) {
+          if (enableFastPath && shouldUseBergamotFastPath(items[idx], t)) {
+            fastAcceptTexts[idx] = t;
+          }
           draftTexts[idx] = t;
           draftIds[idx] = this.tokenizer.encodePlain(t);
         }
@@ -1892,6 +1928,7 @@ async function tryCpuSession(
       memLimitMb,
       moeTopKThreshold: tuning.moeTopKThreshold,
       moeMinTopK: tuning.moeMinTopK,
+      prepackFullVocab: true,
       ...(kvQuant ? { kvQuant } : {}),
     });
     if (native) {

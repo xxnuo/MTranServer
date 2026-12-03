@@ -15,6 +15,7 @@ export type LlmInitOptions = {
   moeTopKThreshold?: number;
   moeMinTopK?: number;
   kvQuant?: 'f16' | 'i8';
+  prepackFullVocab?: boolean;
 };
 
 export type LlmTranslateRequest = {

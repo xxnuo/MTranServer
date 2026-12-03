@@ -833,6 +833,7 @@ export interface ConvertGgufToOnnxOptions {
   qkNormBeforeRope?: boolean;
   quantMode?: HyMt3QuantMode;
   fp16Scales?: boolean;
+  noEqualization?: boolean;
 }
 
 export interface ConvertGgufResult {
@@ -959,9 +960,10 @@ async function buildLayerQuantPlan(
     return Array.from({ length: L }, () => ({ qkv: 4, o: 4, gu: 4, d: 4 }));
   }
   if (quantMode === 'q3') {
+    // Keep attention Q4 across all layers (small footprint, sensitive to Q3), compress middle FFN to Q3.
     return Array.from({ length: L }, (_v, l) => {
       const isEdge = l === 0 || l === L - 1;
-      return { qkv: isEdge ? 4 : 3, o: isEdge ? 4 : 3, gu: isEdge ? 4 : 3, d: isEdge ? 4 : 3 };
+      return { qkv: 4, o: 4, gu: isEdge ? 4 : 3, d: isEdge ? 4 : 3 };
     });
   }
 
@@ -981,30 +983,40 @@ async function buildLayerQuantPlan(
 
   const byFfn = [...middle].sort((a, b) => b.ffnScore - a.ffnScore);
   const byAttn = [...middle].sort((a, b) => b.attnScore - a.attnScore);
-  const ffnQ3Count = quantMode === 'compact'
-    ? Math.max(2, Math.round(middle.length * 0.22))
-    : Math.max(2, Math.round(middle.length * 0.4));
-  const attnQ4Count = quantMode === 'compact'
-    ? Math.min(2, middle.length)
-    : Math.max(2, Math.round(middle.length * 0.25));
 
-  const ffnQ3Set = new Set(byFfn.slice(0, ffnQ3Count).map(x => x.l));
+  if (quantMode === 'mixed') {
+    // Mixed: all attention stays Q4; top 40% most-sensitive middle FFN stay Q4, remaining middle FFN use Q3.
+    const ffnQ4Count = Math.max(1, Math.round(middle.length * 0.4));
+    const ffnQ4Set = new Set(byFfn.slice(0, ffnQ4Count).map(x => x.l));
+    const plan: LayerQuantBits[] = new Array(L);
+    for (let l = 0; l < L; l++) {
+      if (l === 0 || l === L - 1) {
+        plan[l] = { qkv: 4, o: 4, gu: 4, d: 4 };
+      } else {
+        const ffnB: 3 | 4 = ffnQ4Set.has(l) ? 4 : 3;
+        plan[l] = { qkv: 4, o: 4, gu: ffnB, d: ffnB };
+      }
+    }
+    return plan;
+  }
+
+  // Compact: top 50% middle attention stays Q4 (rest Q3); FFN uses Q3 (and bottom 20% gate_up at Q2 on MoE; dense keeps FFN >= Q3).
+  const useQ2GateUp = config.arch === 'hunyuan-moe';
+  const attnQ4Count = Math.max(2, Math.round(middle.length * 0.5));
+  const guQ2Count = useQ2GateUp ? Math.max(1, Math.floor(middle.length * 0.2)) : 0;
   const attnQ4Set = new Set(byAttn.slice(0, attnQ4Count).map(x => x.l));
+  const guQ2Set = guQ2Count > 0 ? new Set(byFfn.slice(-guQ2Count).map(x => x.l)) : new Set<number>();
 
   const plan: LayerQuantBits[] = new Array(L);
   for (let l = 0; l < L; l++) {
     if (l === 0 || l === L - 1) {
-      plan[l] = quantMode === 'compact'
-        ? { qkv: 4, o: 4, gu: 3, d: 3 }
-        : { qkv: 4, o: 4, gu: 4, d: 4 };
+      plan[l] = { qkv: 4, o: 4, gu: 4, d: 4 };
     } else if (l === 1 || l === L - 2) {
-      plan[l] = quantMode === 'compact'
-        ? { qkv: 3, o: 3, gu: 3, d: 3 }
-        : { qkv: 4, o: 4, gu: 3, d: 3 };
+      plan[l] = { qkv: 4, o: 4, gu: 3, d: 3 };
     } else {
-      const ffnB: 2 | 3 = ffnQ3Set.has(l) ? 3 : 2;
       const attnB: 3 | 4 = attnQ4Set.has(l) ? 4 : 3;
-      plan[l] = { qkv: attnB, o: attnB, gu: ffnB, d: ffnB };
+      const guB: 2 | 3 = guQ2Set.has(l) ? 2 : 3;
+      plan[l] = { qkv: attnB, o: attnB, gu: guB, d: 3 };
     }
   }
   return plan;
@@ -1123,7 +1135,9 @@ export async function convertGgufToOnnx(
   const customOps = options.customOps ?? true;
   const quantMode: HyMt3QuantMode = options.quantMode ?? 'q4';
   const fp16Scales = options.fp16Scales ?? quantMode !== 'q4';
+  const eqEnv = (process.env.MTRAN_EXPORT_EQ ?? '').trim() === '1';
   const useMixedQuant = quantMode !== 'q4';
+  const useEqualization = useMixedQuant && !options.noEqualization && eqEnv;
   const emitGpuOnnx =
     (options.emitGpuOnnx ?? (customOps && config.arch === 'hunyuan-dense')) && !useMixedQuant && !fp16Scales;
   const maxRopePos = Math.min(config.maxPositionEmbeddings, options.maxRopePositions ?? 8192);
@@ -1332,7 +1346,7 @@ export async function convertGgufToOnnx(
     const scaleDtype = fp16Scales ? 'float16' : 'float32';
 
     const l0Meta = resolveLayerFfnTensors(0);
-    let currentEq = useMixedQuant
+    let currentEq = useEqualization
       ? await computeLayerEqualization(gguf, 0, config, l0Meta.isMoeLayer, l0Meta.gateTensor, l0Meta.upTensor, l0Meta.downTensor)
       : undefined;
     const l0AttnNormData = await gguf.readTensorFloat32('blk.0.attn_norm.weight');
@@ -1712,7 +1726,7 @@ export async function convertGgufToOnnx(
 
       if (l < L - 1) {
         const nextMeta = resolveLayerFfnTensors(l + 1);
-        currentEq = useMixedQuant
+        currentEq = useEqualization
           ? await computeLayerEqualization(
               gguf,
               l + 1,

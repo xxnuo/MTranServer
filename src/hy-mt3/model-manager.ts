@@ -67,6 +67,18 @@ const VARIANT_MAP: Record<string, HyMt3ModelSpec> = {
     recommendedRepetitionPenalty: 1.0,
     defaultExpertBits: 4,
   },
+  '30b-q2': {
+    variant: '30b-q2',
+    packageDirName: 'hy-mt3-30b-a3b-q2',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+  },
+  '30b-a3b-q2': {
+    variant: '30b-q2',
+    packageDirName: 'hy-mt3-30b-a3b-q2',
+    recommendedRepetitionPenalty: 1.0,
+    defaultExpertBits: 2,
+  },
   '30b-q4': {
     variant: '30b-q4',
     packageDirName: 'hy-mt3-30b-q4',

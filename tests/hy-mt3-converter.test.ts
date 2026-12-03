@@ -33,7 +33,7 @@ import {
   resolveHyMt3Variant,
   shouldUseChinesePrompt,
 } from '../src/hy-mt3/index.js';
-import { defaultIntraOpThreads, resolveEngineLlmTuning } from '../src/hy-mt3/engine.js';
+import { defaultIntraOpThreads, resolveEngineLlmTuning, shouldUseBergamotFastPath } from '../src/hy-mt3/engine.js';
 import { buildTargetShortlist, unionSourceTokensIntoShortlist } from '../src/hy-mt3/languages.js';
 import { GgmlType, GgufValueType } from '../src/hy-mt3/types.js';
 
@@ -1829,9 +1829,9 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(frames[1].oneShotDraftPrefill).toBe(true);
     expect(frames[1].hasTrailer).toBe(true);
     expect(frames[1].hasSpecTrailer).toBe(true);
-    expect(frames[1].specJudgeMargin).toBeCloseTo(0.5, 4);
-    expect(frames[1].specJudgeStrictMargin).toBeCloseTo(0.05, 4);
-    expect(frames[1].specJudgeUncertainMargin).toBeCloseTo(0.8, 4);
+    expect(frames[1].specJudgeMargin).toBeCloseTo(2.2, 4);
+    expect(frames[1].specJudgeStrictMargin).toBeCloseTo(1.2, 4);
+    expect(frames[1].specJudgeUncertainMargin).toBeCloseTo(3.0, 4);
     expect(frames[1].specFullPassAccept).toBe(true);
     expect(frames[1].moeTopKThreshold).toBeCloseTo(0.9, 4);
     // Frame 4: cross-language co-batch -> flags & 8u per-item prefixIds & shortlistIds
@@ -2092,9 +2092,9 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
 
       const withDraft = resolveEngineLlmTuning(undefined, true);
       expect(withDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
-      expect(withDraft.specJudgeMargin).toBeCloseTo(0.5, 6);
-      expect(withDraft.specJudgeStrictMargin).toBeCloseTo(0.05, 6);
-      expect(withDraft.specJudgeUncertainMargin).toBeCloseTo(0.8, 6);
+      expect(withDraft.specJudgeMargin).toBeCloseTo(2.2, 6);
+      expect(withDraft.specJudgeStrictMargin).toBeCloseTo(1.2, 6);
+      expect(withDraft.specJudgeUncertainMargin).toBeCloseTo(3.0, 6);
       expect(withDraft.specFullPassAccept).toBe(true);
 
       const withoutDraft = resolveEngineLlmTuning(undefined, false);
@@ -2668,12 +2668,14 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
         customOps: true,
       });
       expect(res.gpuOnnxBytes).toBeUndefined();
-      // Layer 0 stays Q4; middle layers use Q2/Q3 with float16 scales while emb/lm_head keep float32
+      // Layer 0 stays Q4; middle layers use Q3/Q4 (all attn=Q4) with float16 scales while emb/lm_head keep float32
       expect(res.tensors.l0_qkv_q4.bits).toBe(4);
       expect(res.tensors.l0_qkv_q4.qformat).toBe('q4_b64');
       expect(res.tensors.l0_qkv_scales.dtype).toBe('float16');
-      expect(res.tensors.l3_gu_q4.bits === 2 || res.tensors.l3_gu_q4.bits === 3).toBe(true);
-      expect(res.tensors.l3_gu_q4.qformat).toBe(res.tensors.l3_gu_q4.bits === 2 ? 'q2_b64' : 'q3_b64');
+      expect(res.tensors.l3_qkv_q4.bits).toBe(4);
+      expect(res.tensors.l3_gu_q4.bits === 3 || res.tensors.l3_gu_q4.bits === 4).toBe(true);
+      expect(res.tensors.l3_gu_q4.qformat).toBe(res.tensors.l3_gu_q4.bits === 4 ? 'q4_b64' : 'q3_b64');
+      expect([1, 2, 3, 4].some(l => res.tensors[`l${l}_gu_q4`].bits === 3)).toBe(true);
       expect(res.tensors.l3_gu_scales.dtype).toBe('float16');
       expect(res.tensors.emb_scales.dtype).toBe('float32');
       expect(res.tensors.lm_head_scales.dtype).toBe('float32');
@@ -2822,5 +2824,13 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     } finally {
       await cascadeEng.destroy();
     }
+
+    // Selective Bergamot fast-path structural guard & 30b-q2 variant resolution
+    expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '今天的天气真好。' }, 'The weather is great today.')).toBe(true);
+    expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '2026年发布了新版本。' }, 'A new version was released in 2026.')).toBe(false);
+    expect(shouldUseBergamotFastPath({ fromLang: 'zh-Hans', toLang: 'en', content: '今天的天气真好。', glossary: { 天气: 'climate' } }, 'The weather is great today.')).toBe(false);
+    expect(shouldUseBergamotFastPath({ fromLang: 'en', toLang: 'zh-Hans', content: 'The weather is great.' }, '天气很好。')).toBe(false);
+    expect(resolveHyMt3Variant('30b-q2')).toMatchObject({ variant: '30b-q2', packageDirName: 'hy-mt3-30b-a3b-q2', defaultExpertBits: 2 });
+    expect(resolveExportSource('30b-a3b-q2')).toMatchObject({ variant: '30b-q2', filename: 'Hy-MT3-30B-A3B-IQ2.gguf', defaultExpertBits: 2 });
   });
 });
