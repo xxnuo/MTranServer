@@ -2466,16 +2466,30 @@ void matmulQ3N8K16RangeVnni(
         __m256i ai0 = _mm256_setzero_si256();
         __m256i ai1 = _mm256_setzero_si256();
         for (std::size_t g = 0; g < 4; ++g) {
-          const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32));
-          const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + g * 32));
-          for (std::size_t lane = 0; lane < 4; ++lane) {
-            std::int32_t vx = 0;
-            std::memcpy(&vx, xq + lane * 16 + g * 4, 4);
-            const __m256i xv = _mm256_set1_epi32(vx);
-            const __m256i lo0 = (lane == 0) ? _mm256_and_si256(q0, mask2) : _mm256_and_si256(_mm256_srli_epi16(q0, static_cast<int>(lane * 2)), mask2);
-            const __m256i lo1 = (lane == 0) ? _mm256_and_si256(q1, mask2) : _mm256_and_si256(_mm256_srli_epi16(q1, static_cast<int>(lane * 2)), mask2);
-            ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(lo0, expandHi(h0 + g * 16 + lane * 4)), xv);
-            ai1 = _mm256_dpbusd_avx_epi32(ai1, _mm256_or_si256(lo1, expandHi(h1 + g * 16 + lane * 4)), xv);
+          std::int32_t vx0 = 0, vx1 = 0, vx2 = 0, vx3 = 0;
+          std::memcpy(&vx0, xq + 0 * 16 + g * 4, 4);
+          std::memcpy(&vx1, xq + 1 * 16 + g * 4, 4);
+          std::memcpy(&vx2, xq + 2 * 16 + g * 4, 4);
+          std::memcpy(&vx3, xq + 3 * 16 + g * 4, 4);
+          const __m256i xv0 = _mm256_set1_epi32(vx0);
+          const __m256i xv1 = _mm256_set1_epi32(vx1);
+          const __m256i xv2 = _mm256_set1_epi32(vx2);
+          const __m256i xv3 = _mm256_set1_epi32(vx3);
+          {
+            const std::uint8_t* hg = h0 + g * 16;
+            const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32));
+            ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(q, mask2), expandHi(hg + 0)), xv0);
+            ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 2), mask2), expandHi(hg + 4)), xv1);
+            ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), mask2), expandHi(hg + 8)), xv2);
+            ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 6), mask2), expandHi(hg + 12)), xv3);
+          }
+          {
+            const std::uint8_t* hg = h1 + g * 16;
+            const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + g * 32));
+            ai1 = _mm256_dpbusd_avx_epi32(ai1, _mm256_or_si256(_mm256_and_si256(q, mask2), expandHi(hg + 0)), xv0);
+            ai1 = _mm256_dpbusd_avx_epi32(ai1, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 2), mask2), expandHi(hg + 4)), xv1);
+            ai1 = _mm256_dpbusd_avx_epi32(ai1, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), mask2), expandHi(hg + 8)), xv2);
+            ai1 = _mm256_dpbusd_avx_epi32(ai1, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 6), mask2), expandHi(hg + 12)), xv3);
           }
         }
         const __m256i vxsum = _mm256_set1_epi32(x_sums2[b] * 2);
@@ -2499,15 +2513,17 @@ void matmulQ3N8K16RangeVnni(
         const std::int8_t* xq = x_q_m4 + b * 64;
         __m256i ai0 = _mm256_setzero_si256();
         for (std::size_t g = 0; g < 4; ++g) {
+          std::int32_t vx0 = 0, vx1 = 0, vx2 = 0, vx3 = 0;
+          std::memcpy(&vx0, xq + 0 * 16 + g * 4, 4);
+          std::memcpy(&vx1, xq + 1 * 16 + g * 4, 4);
+          std::memcpy(&vx2, xq + 2 * 16 + g * 4, 4);
+          std::memcpy(&vx3, xq + 3 * 16 + g * 4, 4);
           const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + g * 32));
-          for (std::size_t lane = 0; lane < 4; ++lane) {
-            std::int32_t vx = 0;
-            std::memcpy(&vx, xq + lane * 16 + g * 4, 4);
-            std::uint32_t m0 = 0;
-            std::memcpy(&m0, h0 + g * 16 + lane * 4, 4);
-            const __m256i lo0 = (lane == 0) ? _mm256_and_si256(q0, mask2) : _mm256_and_si256(_mm256_srli_epi16(q0, static_cast<int>(lane * 2)), mask2);
-            ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(lo0, expandHi32Vnni(m0)), _mm256_set1_epi32(vx));
-          }
+          const std::uint8_t* hg0 = h0 + g * 16;
+          ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(q0, mask2), expandHi(hg0 + 0)), _mm256_set1_epi32(vx0));
+          ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q0, 2), mask2), expandHi(hg0 + 4)), _mm256_set1_epi32(vx1));
+          ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q0, 4), mask2), expandHi(hg0 + 8)), _mm256_set1_epi32(vx2));
+          ai0 = _mm256_dpbusd_avx_epi32(ai0, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q0, 6), mask2), expandHi(hg0 + 12)), _mm256_set1_epi32(vx3));
         }
         const __m256i vxsum = _mm256_set1_epi32(x_sums2[b] * 2);
         const __m256 vxs = _mm256_set1_ps(x_scales[b]);
@@ -2536,17 +2552,21 @@ void matmulQ3N8K16RangeVnni(
       for (std::size_t k = 0; k < Tm; ++k) acc_i[k] = _mm256_setzero_si256();
       for (std::size_t g = 0; g < 4; ++g) {
         const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + g * 32));
-        for (std::size_t lane = 0; lane < 4; ++lane) {
-          std::uint32_t m_hi = 0;
-          std::memcpy(&m_hi, hi + g * 16 + lane * 4, 4);
-          const __m256i lo = (lane == 0) ? _mm256_and_si256(q, mask2) : _mm256_and_si256(_mm256_srli_epi16(q, static_cast<int>(lane * 2)), mask2);
-          const __m256i w = _mm256_or_si256(lo, expandHi32Vnni(m_hi));
+        const std::uint8_t* hg = hi + g * 16;
+        auto do_lane = [&]<int Lane>() noexcept {
+          const __m256i lo = (Lane == 0) ? _mm256_and_si256(q, mask2)
+                                         : _mm256_and_si256(_mm256_srli_epi16(q, Lane * 2), mask2);
+          const __m256i w = _mm256_or_si256(lo, expandHi(hg + Lane * 4));
           for (std::size_t k = 0; k < Tm; ++k) {
             std::int32_t vx = 0;
-            std::memcpy(&vx, x_q_m4 + (m0 + k) * K + b * 64 + lane * 16 + g * 4, 4);
+            std::memcpy(&vx, x_q_m4 + (m0 + k) * K + b * 64 + Lane * 16 + g * 4, 4);
             acc_i[k] = _mm256_dpbusd_avx_epi32(acc_i[k], w, _mm256_set1_epi32(vx));
           }
-        }
+        };
+        do_lane.template operator()<0>();
+        do_lane.template operator()<1>();
+        do_lane.template operator()<2>();
+        do_lane.template operator()<3>();
       }
       const __m256 vws = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ws_base + b * 8)));
       for (std::size_t k = 0; k < Tm; ++k) {
