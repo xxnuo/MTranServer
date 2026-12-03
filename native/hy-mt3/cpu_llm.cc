@@ -584,6 +584,7 @@ class CpuDraftMatcher {
     cursor_ = 0;
     consec_zero_skip_ = 0;
     last_was_skip1_ = false;
+    last_was_hold_ = false;
     backoff_one_step_ = false;
     if (draft_ids.empty()) return;
     draft_.reserve(draft_ids.size());
@@ -602,16 +603,26 @@ class CpuDraftMatcher {
 
   bool empty() const noexcept { return draft_.empty(); }
 
+  template <typename StopFn>
+  bool atEnd(StopFn&& is_stop) const noexcept {
+    return cursor_ >= draft_.size() || is_stop(draft_[cursor_]);
+  }
+
   void advance(std::size_t accepted) noexcept {
     if (accepted > 0) {
+      for (std::size_t k = 0; k < accepted && (cursor_ + k) < visited_.size(); ++k) {
+        visited_[cursor_ + k] = 1;
+      }
       cursor_ = std::min(draft_.size(), cursor_ + accepted);
       consec_zero_skip_ = 0;
       last_was_skip1_ = false;
+      last_was_hold_ = false;
       backoff_one_step_ = false;
-    } else if (last_was_skip1_) {
+    } else if (last_was_skip1_ || last_was_hold_) {
       last_was_skip1_ = false;
+      last_was_hold_ = false;
       ++consec_zero_skip_;
-      if (consec_zero_skip_ >= 2) {
+      if (consec_zero_skip_ >= 3) {
         backoff_one_step_ = true;
       }
     }
@@ -628,6 +639,7 @@ class CpuDraftMatcher {
       bool allow_skip1 = false) {
     out_draft.clear();
     last_was_skip1_ = false;
+    last_was_hold_ = false;
     if (k_budget == 0 || draft_.size() < 2) return false;
 
     auto pickNearest = [&](const std::vector<std::size_t>& positions,
@@ -659,8 +671,8 @@ class CpuDraftMatcher {
           static_cast<std::uint64_t>(static_cast<std::uint32_t>(cur_tok));
       auto bit = bigram_.find(key);
       if (bit != bigram_.end()) {
-        match_pos = pickNearest(bit->second, 32, false, false);
-        if (match_pos >= draft_.size()) {
+        match_pos = pickNearest(bit->second, allow_skip1 ? 16 : 32, false, false);
+        if (match_pos >= draft_.size() && !allow_skip1) {
           match_pos = pickNearest(bit->second, 0, true, true);
         }
       }
@@ -668,12 +680,14 @@ class CpuDraftMatcher {
     if (match_pos >= draft_.size()) {
       auto uit = unigram_.find(cur_tok);
       if (uit != unigram_.end()) {
-        match_pos = pickNearest(uit->second, 24, false, false);
-        if (match_pos >= draft_.size()) {
+        // Under high-margin skip realignment, keep unigram resync local (<=4 tokens)
+        // so common tokens do not jump past realignable suffixes; fall back wider otherwise.
+        match_pos = pickNearest(uit->second, allow_skip1 ? 4 : 24, false, allow_skip1);
+        if (match_pos >= draft_.size() && !allow_skip1) {
           match_pos = pickNearest(uit->second, 0, false, true);
-        }
-        if (match_pos >= draft_.size()) {
-          match_pos = pickNearest(uit->second, 0, true, true);
+          if (match_pos >= draft_.size()) {
+            match_pos = pickNearest(uit->second, 0, true, true);
+          }
         }
       }
     }
@@ -690,9 +704,16 @@ class CpuDraftMatcher {
         if (cursor_ < draft_.size()) ++cursor_;
         return false;
       }
-      if (cursor_ + 1 >= draft_.size()) return false;
-      cursor_ = cursor_ + 1;
-      last_was_skip1_ = true;
+      if (consec_zero_skip_ == 1) {
+        // 1-to-2 BPE split test: hold cursor_ after previous skip-1 so draft_[cursor_..] aligns.
+        if (cursor_ >= draft_.size()) return false;
+        last_was_hold_ = true;
+      } else {
+        // skip-1 (consec_zero_skip_==0) or skip-2 (consec_zero_skip_==2).
+        if (cursor_ + 1 >= draft_.size()) return false;
+        cursor_ = cursor_ + 1;
+        last_was_skip1_ = true;
+      }
     } else {
       return false;
     }
@@ -705,6 +726,7 @@ class CpuDraftMatcher {
     }
     if (out_draft.empty()) {
       last_was_skip1_ = false;
+      last_was_hold_ = false;
       return false;
     }
     return true;
@@ -718,6 +740,7 @@ class CpuDraftMatcher {
   std::size_t cursor_ = 0;
   std::size_t consec_zero_skip_ = 0;
   bool last_was_skip1_ = false;
+  bool last_was_hold_ = false;
   bool backoff_one_step_ = false;
 };
 
@@ -3435,12 +3458,15 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
 
       const std::size_t rem = item.maxNewTokens - res.tokens[s].size();
       const std::size_t k_budget = std::min(eff_k_max, rem);
+      const std::size_t bergamot_budget = (eff_k_max > 0)
+          ? std::min<std::size_t>(std::max<std::size_t>(eff_k_max, 32), rem)
+          : 0;
       slot_drafts[s].clear();
       slot_from_bergamot[s] = false;
-      if (k_budget > 0 && !matchers[s].empty()) {
-        const bool allow_skip1 = (eff_judge_margin >= 2.0f || uncertain_m >= 2.0f) && !moe_archive_;
+      if (bergamot_budget > 0 && !matchers[s].empty()) {
+        const bool allow_skip1 = (eff_judge_margin >= 2.0f || uncertain_m >= 2.0f);
         slot_from_bergamot[s] = matchers[s].propose(
-            prev_tok, has_prev, cur_toks[s], k_budget, is_stop, slot_drafts[s], allow_skip1);
+            prev_tok, has_prev, cur_toks[s], bergamot_budget, is_stop, slot_drafts[s], allow_skip1);
       }
       if (slot_drafts[s].empty() && k_budget > 0 && req.ngramSpeculative) {
         gpu::findNgramDraft32(eff_suffixes[s], res.tokens[s], k_budget, eos_id, stop_set, slot_drafts[s]);
@@ -3536,9 +3562,15 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
       for (std::size_t i = 0; i < accepted; ++i) res.tokens[s].push_back(slot_drafts[s][i]);
       res.stats.acceptedDraftTokens += accepted;
       if (slot_from_bergamot[s]) matchers[s].advance(accepted);
-      cur_toks[s] = bonus_tok;
-      if (!is_stop(bonus_tok) && res.tokens[s].size() < item.maxNewTokens) {
-        active_slots.push_back(s);
+      const bool decode_full_pass =
+          eff_full_pass && slot_from_bergamot[s] && K >= 3 && accepted == K &&
+          matchers[s].atEnd(is_stop) &&
+          (res.tokens[s].size() * 4 >= item.draftIds.size() * 3);
+      if (!decode_full_pass) {
+        cur_toks[s] = bonus_tok;
+        if (!is_stop(bonus_tok) && res.tokens[s].size() < item.maxNewTokens) {
+          active_slots.push_back(s);
+        }
       }
     }
   }
@@ -3567,8 +3599,10 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   for (std::size_t i = 0; i < B; ++i) {
     const auto& src_pre = !req.items[i].prefixIds.empty() ? req.items[i].prefixIds : req.sharedPrefixIds;
     max_prefix_len = std::max(max_prefix_len, src_pre.size());
+    const std::size_t item_draft_headroom =
+        (!req.items[i].draftIds.empty() && spec_k_max > 0) ? std::max<std::size_t>(spec_k_max, 32) : spec_k_max;
     max_suffix_decode = std::max(max_suffix_decode,
-        req.items[i].suffixIds.size() + std::max<std::size_t>(1, req.items[i].maxNewTokens) + spec_k_max + 4);
+        req.items[i].suffixIds.size() + std::max<std::size_t>(1, req.items[i].maxNewTokens) + item_draft_headroom + 4);
   }
   ensureKvSlotsAndSeq(B, std::max(max_prefix_len, max_suffix_decode));
 
