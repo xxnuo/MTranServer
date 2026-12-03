@@ -3391,55 +3391,66 @@ void DirectCpuLlmEngine::runShortlistLmHead(
     const auto p_lm0 = prof ? ProfClk::now() : ProfClk::time_point{};
     const int lm_aw = has_moe ? pcore_w : pool->activeWorkersForTokens(gn);
     const auto lm_par = pool->invoker(lm_aw);
+    auto dispatchLmHead = [&](const std::shared_ptr<const LmShortlistEntry>& pkg,
+                              const std::int32_t* ids_ptr, std::size_t ids_len,
+                              const std::int32_t* drafts_ptr, std::int32_t* out_tok,
+                              float* out_max, float* out_tgt, float* out_prob) {
+      if (pkg) {
+#ifdef MTRAN_LLM_HAS_N16_OPS
+        if (pkg->is_n16) {
+          ops::shortlistLmHeadN16K8Quantized(
+              sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
+              sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
+              lm_q4_, lm_s_, pkg->w_packed_buf.data(), pkg->w_scales_f16.data(),
+              H, V, ids_ptr, ids_len, rep_penalty, out_tok, lm_par,
+              drafts_ptr, out_max, out_tgt, out_prob);
+        } else
+#endif
+        {
+          ops::shortlistLmHeadN8K8Quantized(
+              sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
+              sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
+              lm_q4_, lm_s_, pkg->w_packed_buf.data(), pkg->w_scales_f16.data(),
+              H, V, ids_ptr, ids_len, rep_penalty, out_tok, lm_par,
+              drafts_ptr, out_max, out_tgt, out_prob);
+        }
+      } else {
+        ops::shortlistLmHeadQ4Quantized(
+            sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
+            sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
+            lm_q4_, lm_s_, H, V, ids_ptr, ids_len, rep_penalty, out_tok, lm_par,
+            drafts_ptr, out_max, out_tgt, out_prob);
+      }
+    };
+
     float* grp_max_ptr = (out_max_logits || use_prefix_split) ? sc.lm_grp_max.data() : nullptr;
     const std::size_t head_len = use_prefix_split ? base_len : sl_len;
-    if (packed_sl) {
-#ifdef MTRAN_LLM_HAS_N16_OPS
-      if (packed_sl->is_n16) {
-        ops::shortlistLmHeadN16K8Quantized(
-            sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
-            sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
-            lm_q4_, lm_s_, packed_sl->w_packed_buf.data(), packed_sl->w_scales_f16.data(),
-            H, V, sl_ptr, head_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
-            lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
-            grp_max_ptr,
-            out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
-            out_max_probs ? sc.lm_grp_prob.data() : nullptr);
-      } else
-#endif
-      {
-        ops::shortlistLmHeadN8K8Quantized(
-            sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
-            sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
-            lm_q4_, lm_s_, packed_sl->w_packed_buf.data(), packed_sl->w_scales_f16.data(),
-            H, V, sl_ptr, head_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
-            lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
-            grp_max_ptr,
-            out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
-            out_max_probs ? sc.lm_grp_prob.data() : nullptr);
-      }
-    } else {
-      ops::shortlistLmHeadQ4Quantized(
-          sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
-          sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
-          lm_q4_, lm_s_, H, V, sl_ptr, head_len, rep_penalty, sc.lm_grp_out.data(), lm_par,
-          lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
-          grp_max_ptr,
-          out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
-          out_max_probs ? sc.lm_grp_prob.data() : nullptr);
-    }
+    dispatchLmHead(
+        packed_sl, sl_ptr, head_len,
+        lm_target_drafts ? sc.lm_row_drafts.data() : nullptr,
+        sc.lm_grp_out.data(), grp_max_ptr,
+        out_target_logits ? sc.lm_grp_tgt.data() : nullptr,
+        out_max_probs ? sc.lm_grp_prob.data() : nullptr);
 
     if (use_prefix_split) {
       const std::int32_t* tail_ptr = sl_ptr + base_len;
       const std::size_t tail_len = sl_len - base_len;
+      const auto p_tp0 = prof ? ProfClk::now() : ProfClk::time_point{};
+      const std::uint64_t tail_hash = gpu::hashPrefix32(tail_ptr, tail_len);
+      auto packed_tail = findCachedShortlist(tail_ptr, tail_len, tail_hash);
+      if (!packed_tail && gn >= 4 && tail_len <= 4096) {
+        packed_tail = getOrPackShortlist(pool, tail_ptr, tail_len, tail_hash);
+      }
+      if (prof) {
+        prof_.lm_pack_ms += std::chrono::duration<double, std::milli>(ProfClk::now() - p_tp0).count();
+      }
       std::vector<std::int32_t> tail_out(gn, 0);
       std::vector<float> tail_max(gn, -std::numeric_limits<float>::infinity());
       std::vector<float> tail_prob(out_max_probs ? gn : 0, 1.0f);
-      ops::shortlistLmHeadQ4Quantized(
-          sc.lm_row_fp32.data(), sc.lm_row_q.data(), sc.lm_row_s.data(), sc.lm_row_sum.data(),
-          sc.lm_row_pen.data(), sc.lm_row_extra.data(), sc.lm_row_extra_cnt.data(), gn,
-          lm_q4_, lm_s_, H, V, tail_ptr, tail_len, rep_penalty, tail_out.data(), lm_par,
-          nullptr, tail_max.data(), nullptr, out_max_probs ? tail_prob.data() : nullptr);
+      dispatchLmHead(
+          packed_tail, tail_ptr, tail_len, nullptr,
+          tail_out.data(), tail_max.data(), nullptr,
+          out_max_probs ? tail_prob.data() : nullptr);
       for (std::size_t i = 0; i < gn; ++i) {
         const float m1 = sc.lm_grp_max[i];
         const float m2 = tail_max[i];
@@ -3644,8 +3655,8 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
   const float eff_moe_thresh = req.moeTopKThreshold < 1.0f ? req.moeTopKThreshold : moe_topk_threshold_;
   const int eff_moe_min_k = req.moeMinTopK > 0 ? req.moeMinTopK : moe_min_topk_;
   const int eff_exit_layer = req.exitLayer > 0 ? req.exitLayer : default_exit_layer_;
-  const float eff_max_mean_gap = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MAX_MEAN_GAP", 1.65f));
-  const float eff_min_tgt_prob = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MIN_TGT_PROB", 0.025f));
+  const float eff_max_mean_gap = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MAX_MEAN_GAP", 1.85f));
+  const float eff_min_tgt_prob = std::max(0.0f, readEnvFloat("MTRAN_LLM_SPEC_MIN_TGT_PROB", 0.004f));
   const std::size_t cfg_screen_len = static_cast<std::size_t>(std::max(0, readEnvInt("MTRAN_LLM_LM_SCREEN_LEN", 0)));
 
   std::vector<std::vector<std::int32_t>> eff_prefixes(B);
@@ -3868,7 +3879,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
     const float gap = std::max(0.0f, raw_diff);
     const float implied_prob = max_p * std::exp(-gap);
     const double next_mean_gap =
-        (slot_cum_gap[item_idx] + static_cast<double>(gap)) / static_cast<double>(slot_spec_accepted[item_idx] + 1);
+        (slot_cum_gap[item_idx] + static_cast<double>(gap)) / static_cast<double>(slot_spec_accepted[item_idx] + 4);
     if (implied_prob < eff_min_tgt_prob || next_mean_gap > static_cast<double>(eff_max_mean_gap)) {
       slot_consec_nonexact[item_idx] = 0;
       return false;
