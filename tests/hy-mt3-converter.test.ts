@@ -2975,5 +2975,110 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(resolveHyMt3Variant('1.8b-q2g16')).toMatchObject({ variant: '1.8b-q2g16', packageDirName: 'hy-mt3-1.8b-q2g16', defaultExpertBits: 4 });
     expect(resolveHyMt3Variant('30b-q2g16')).toMatchObject({ variant: '30b-q2g16', packageDirName: 'hy-mt3-30b-a3b-q2g16', defaultExpertBits: 2 });
     expect(resolveExportSource('30b-a3b-q2g16')).toMatchObject({ variant: '30b-q2g16', filename: 'Hy-MT3-30B-A3B-IQ2.gguf', defaultExpertBits: 2, defaultQ2Group16: true });
+
+    // Wave 6: safe mode skips preloadLexBridge/buildDynamicShortlist; B>=12 mixed-draft <50% caps specDraftLen to 8
+    const origPreload = tok.preloadLexBridge.bind(tok);
+    const origDyn = tok.buildDynamicShortlist.bind(tok);
+    let preloadCalls = 0;
+    let dynCalls = 0;
+    (tok as any).preloadLexBridge = async (...args: [string, string]) => {
+      preloadCalls++;
+      return origPreload(...args);
+    };
+    (tok as any).buildDynamicShortlist = (params: any) => {
+      dynCalls++;
+      return origDyn(params);
+    };
+    const w6Reqs: any[] = [];
+    const w6Session: any = {
+      provider: 'cpu',
+      runtime: 'native-llm',
+      async translate(req: any) {
+        w6Reqs.push(req);
+        return Int32Array.of(tok.encodePlain('你')[0]);
+      },
+      async translateBatch(req: any) {
+        w6Reqs.push(req);
+        return req.items.map(() => Int32Array.of(tok.encodePlain('你')[0]));
+      },
+      async close() {},
+    };
+    const w6Eng = new HyMt3EngineImpl(
+      {
+        directory: TEST_TMP_ROOT,
+        identity: 'w6-test',
+        variant: '1.8b',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        onnxPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        externalDataPath: path.join(TEST_TMP_ROOT, 'model.onnx.data'),
+        tokenizerPath: path.join(TEST_TMP_ROOT, 'tokenizer.json'),
+        manifestPath: path.join(TEST_TMP_ROOT, 'manifest.json'),
+        customOps: true,
+        config: {
+          arch: 'hunyuan-dense',
+          modelType: 'hunyuan_v1_dense',
+          vocabSize: tokens.length,
+          hiddenSize: 256,
+          intermediateSize: 256,
+          numHiddenLayers: 2,
+          numAttentionHeads: 2,
+          numKeyValueHeads: 2,
+          headDim: 128,
+          rmsNormEps: 1e-5,
+          ropeTheta: 11158840,
+          maxPositionEmbeddings: 2048,
+          tieWordEmbeddings: true,
+          bosTokenId: vocab.bosId,
+          eosTokenId: vocab.eosId,
+          stopTokenIds: [vocab.eosId],
+          numExperts: 0,
+          numExpertsPerTok: 0,
+          moeIntermediateSize: 0,
+          sharedExpertIntermediateSize: 0,
+          firstMoeLayer: 2,
+          routerScalingFactor: 1,
+          numSharedExperts: 0,
+        },
+        manifest: {
+          schema: 1,
+          identity: 'w6-test',
+          variant: '1.8b',
+          arch: 'hunyuan-dense',
+          config: {} as any,
+          customOps: true,
+          hasGpuOnnx: false,
+          files: [],
+          tensors: {},
+        },
+      },
+      tok,
+      w6Session,
+      {
+        provider: 'cpu',
+        runtime: 'native-llm',
+        cpuThreads: 0,
+        variant: '1.8b',
+        modelType: 'hunyuan_v1_dense',
+        modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+        memLimitMb: 0,
+        customOps: true,
+        numLayers: 2,
+        vocabSize: tokens.length,
+      },
+      undefined,
+      async (_from, _to, texts) => texts.map(t => (t.startsWith('withDraft') ? '好' : undefined))
+    );
+    try {
+      await w6Eng.translateBatchAsync('en', 'zh-Hans', Array.from({ length: 12 }, (_, i) => (i < 4 ? `withDraft-${i}` : `noDraft-${i}`)));
+      expect(preloadCalls).toBe(0);
+      expect(dynCalls).toBe(0);
+      expect(w6Reqs[0].specDraftLen).toBe(8);
+      await w6Eng.translateBatchAsync('en', 'zh-Hans', Array.from({ length: 12 }, (_, i) => (i < 6 ? `withDraft-${i}` : `noDraft-${i}`)));
+      expect(preloadCalls).toBe(0);
+      expect(dynCalls).toBe(0);
+      expect(w6Reqs[1].specDraftLen).toBe(32);
+    } finally {
+      await w6Eng.destroy();
+    }
   });
 });
