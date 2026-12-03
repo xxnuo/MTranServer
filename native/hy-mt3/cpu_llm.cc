@@ -903,6 +903,10 @@ class SpinBarrierPool {
         }
         return;
       }
+      if (use_dyn && total >= static_cast<std::size_t>(aw)) {
+        dynamicTasks(total, std::forward<Fn>(fn));
+        return;
+      }
       const std::size_t chunk = (total + static_cast<std::size_t>(aw) - 1) / static_cast<std::size_t>(aw);
       const std::size_t b = static_cast<std::size_t>(tid) * chunk;
       const std::size_t e = std::min(total, b + chunk);
@@ -2201,10 +2205,7 @@ void DirectCpuLlmEngine::forwardTokens(
           }
         }
       } else {
-        const std::size_t chunk = (M + static_cast<std::size_t>(aw) - 1) / static_cast<std::size_t>(aw);
-        const std::size_t tb = static_cast<std::size_t>(tid) * chunk;
-        const std::size_t te = std::min(M, tb + chunk);
-        if (tb < te) {
+        auto runRopeRange = [&](std::size_t tb, std::size_t te) {
           if (use_int8_kv_) {
             for (std::size_t t = tb; t < te; ++t) {
               const std::size_t s = slot_ids[t];
@@ -2240,6 +2241,14 @@ void DirectCpuLlmEngine::forwardTokens(
                 sc.k_ptrs_f16.data() + tb, sc.v_ptrs_f16.data() + tb,
                 kv_seq_cap_, sc.local_wpos.data() + tb, {}, cfg_.qkNormBeforeRope);
           }
+        };
+        if (use_hybrid_dyn && M >= static_cast<std::size_t>(aw)) {
+          team.dynamicTasks(M, [&](std::size_t t) { runRopeRange(t, t + 1); });
+        } else {
+          const std::size_t chunk = (M + static_cast<std::size_t>(aw) - 1) / static_cast<std::size_t>(aw);
+          const std::size_t tb = static_cast<std::size_t>(tid) * chunk;
+          const std::size_t te = std::min(M, tb + chunk);
+          if (tb < te) runRopeRange(tb, te);
         }
       }
       team.barrier();
@@ -2978,7 +2987,8 @@ void DirectCpuLlmEngine::forwardTokens(
       profAdd(prof_.lm_pack_ms, p_pack0);
 
       const auto p_lm0 = prof ? ProfClk::now() : ProfClk::time_point{};
-      const auto lm_par = pool->invoker(has_moe ? pcore_w : pool->activeWorkersForTokens(gn));
+      const int lm_aw = has_moe ? pcore_w : pool->activeWorkersForTokens(gn);
+      const auto lm_par = pool->invoker(lm_aw);
       if (packed_sl) {
 #ifdef MTRAN_LLM_HAS_N16_OPS
         if (packed_sl->is_n16) {
