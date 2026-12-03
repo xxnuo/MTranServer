@@ -257,7 +257,10 @@ Arm64Features detectArm64Features() noexcept {
 #if !defined(_WIN32)
   if (const char* forced = std::getenv("MTRAN_LLM_BACKEND")) {
     if (std::strcmp(forced, "scalar") == 0) {
-      f = {};
+      f.neon = false;
+      f.dotprod = false;
+      f.fp16 = false;
+      f.i8mm = false;
     } else if (std::strcmp(forced, "neon") == 0) {
       f.dotprod = false;
       f.fp16 = false;
@@ -5608,6 +5611,8 @@ const char* llmBackend() noexcept {
   if (mtran::hy_mt3::ops::useAvx512Vnni()) return "avx512vnni";
   if (mtran::hy_mt3::ops::useAvxVnni()) return "avxvnni";
   if (mtran::hy_mt3::ops::useAvx2()) return "avx2";
+  if (mtran::hy_mt3::ops::useArm64I8mm()) return "i8mm";
+  if (mtran::hy_mt3::ops::useArm64Dotprod()) return "dotprod";
   if (mtran::hy_mt3::ops::useArm64()) return "neon";
   return "scalar";
 }

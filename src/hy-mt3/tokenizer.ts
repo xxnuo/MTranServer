@@ -913,7 +913,7 @@ export class HyMt3Tokenizer {
       shortlistMode ??
       (envRaw === 'safe' || envRaw === 'tight' || envRaw === 'lexical'
         ? envRaw
-        : targetEntry?.script === 'hang'
+        : targetEntry?.script === 'hang' && lexEntry !== null
           ? 'lexical'
           : 'safe');
 

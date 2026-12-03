@@ -1872,10 +1872,10 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
     expect(frames[1].oneShotDraftPrefill).toBe(true);
     expect(frames[1].hasTrailer).toBe(true);
     expect(frames[1].hasSpecTrailer).toBe(true);
-    expect(frames[1].specJudgeMargin).toBeCloseTo(2.8, 4);
-    expect(frames[1].specJudgeStrictMargin).toBeCloseTo(2.0, 4);
-    expect(frames[1].specJudgeUncertainMargin).toBeCloseTo(3.6, 4);
-    expect(frames[1].specFullPassAccept).toBe(true);
+    expect(frames[1].specJudgeMargin).toBeCloseTo(0.7, 4);
+    expect(frames[1].specJudgeStrictMargin).toBeCloseTo(0.45, 4);
+    expect(frames[1].specJudgeUncertainMargin).toBeCloseTo(0.7, 4);
+    expect(frames[1].specFullPassAccept).toBe(false);
     expect(frames[1].moeTopKThreshold).toBeCloseTo(0.9, 4);
     // Frame 4: cross-language co-batch -> flags & 8u per-item prefixIds & shortlistIds
     const crossFrame = frames.find(f => f.batchSize === 3 && f.hasPerItemMeta);
@@ -2135,10 +2135,10 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
 
       const withDraft = resolveEngineLlmTuning(undefined, true);
       expect(withDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
-      expect(withDraft.specJudgeMargin).toBeCloseTo(2.8, 6);
-      expect(withDraft.specJudgeStrictMargin).toBeCloseTo(2.0, 6);
-      expect(withDraft.specJudgeUncertainMargin).toBeCloseTo(3.6, 6);
-      expect(withDraft.specFullPassAccept).toBe(true);
+      expect(withDraft.specJudgeMargin).toBeCloseTo(0.7, 6);
+      expect(withDraft.specJudgeStrictMargin).toBeCloseTo(0.45, 6);
+      expect(withDraft.specJudgeUncertainMargin).toBeCloseTo(0.7, 6);
+      expect(withDraft.specFullPassAccept).toBe(false);
 
       const withoutDraft = resolveEngineLlmTuning(undefined, false);
       expect(withoutDraft.moeTopKThreshold).toBeCloseTo(0.9, 6);
@@ -2901,7 +2901,7 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       expect(capturedDraftIds).toHaveLength(1);
       expect(Array.from(capturedDraftIds[0])).toEqual([tok.encodePlain('好')[0]]);
       expect(capturedCascadeReqs[0].specDraftLen).toBe(48);
-      expect(capturedCascadeReqs[0].specJudgeMargin).toBeCloseTo(2.2, 6);
+      expect(capturedCascadeReqs[0].specJudgeMargin).toBeCloseTo(1.0, 6);
     } finally {
       await cascadeEng.destroy();
     }
@@ -3079,6 +3079,154 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       expect(w6Reqs[1].specDraftLen).toBe(32);
     } finally {
       await w6Eng.destroy();
+    }
+
+    // Standalone Korean without loaded .lex falls back to 'safe' shortlist (no lexical truncation);
+    // loaded .lex uses 'lexical' on dense 1.8B and 'safe' on 30B MoE; cascade appends missing draftIds to tail.
+    const origPreloadKo = tok.preloadLexBridge.bind(tok);
+    const origDynKo = tok.buildDynamicShortlist.bind(tok);
+    const origHasLex = tok.hasLexBridge.bind(tok);
+    let dynKoCalls = 0;
+    let fakeLexLoaded = false;
+    (tok as any).preloadLexBridge = async () => false;
+    (tok as any).hasLexBridge = () => fakeLexLoaded;
+    (tok as any).buildDynamicShortlist = (params: any) => {
+      dynKoCalls++;
+      return origDynKo(params);
+    };
+    const koReqs: any[] = [];
+    const koSession: any = {
+      provider: 'cpu',
+      runtime: 'native-llm',
+      async translate(req: any) {
+        koReqs.push(req);
+        return Int32Array.of(tok.encodePlain('가')[0] ?? vocab.eosId);
+      },
+      async translateBatch(req: any) {
+        koReqs.push(req);
+        return req.items.map(() => Int32Array.of(tok.encodePlain('가')[0] ?? vocab.eosId));
+      },
+      async close() {},
+    };
+    const makeKoEng = (
+      arch: 'hunyuan-dense' | 'hunyuan-moe',
+      extraDraft?: Int32Array | null,
+      customTok: HyMt3Tokenizer = tok
+    ) =>
+      new HyMt3EngineImpl(
+        {
+          directory: TEST_TMP_ROOT,
+          identity: `ko-${arch}`,
+          variant: arch === 'hunyuan-moe' ? '30b-a3b' : '1.8b',
+          modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+          onnxPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+          externalDataPath: path.join(TEST_TMP_ROOT, 'model.onnx.data'),
+          tokenizerPath: path.join(TEST_TMP_ROOT, 'tokenizer.json'),
+          manifestPath: path.join(TEST_TMP_ROOT, 'manifest.json'),
+          customOps: true,
+          config: {
+            arch,
+            modelType: arch === 'hunyuan-moe' ? 'hy_v3' : 'hunyuan_v1_dense',
+            vocabSize: customTok.vocabSize,
+            hiddenSize: 256,
+            intermediateSize: 256,
+            numHiddenLayers: 2,
+            numAttentionHeads: 2,
+            numKeyValueHeads: 2,
+            headDim: 128,
+            rmsNormEps: 1e-5,
+            ropeTheta: 11158840,
+            maxPositionEmbeddings: 2048,
+            tieWordEmbeddings: true,
+            bosTokenId: customTok.bosTokenId,
+            eosTokenId: customTok.eosTokenId,
+            stopTokenIds: [customTok.eosTokenId],
+            numExperts: arch === 'hunyuan-moe' ? 4 : 0,
+            numExpertsPerTok: arch === 'hunyuan-moe' ? 2 : 0,
+            moeIntermediateSize: arch === 'hunyuan-moe' ? 128 : 0,
+            sharedExpertIntermediateSize: arch === 'hunyuan-moe' ? 256 : 0,
+            firstMoeLayer: arch === 'hunyuan-moe' ? 0 : 2,
+            routerScalingFactor: 1,
+            numSharedExperts: arch === 'hunyuan-moe' ? 1 : 0,
+          },
+          manifest: {
+            schema: 1,
+            identity: `ko-${arch}`,
+            variant: arch === 'hunyuan-moe' ? '30b-a3b' : '1.8b',
+            arch,
+            config: {} as any,
+            customOps: true,
+            hasGpuOnnx: false,
+            files: [],
+            tensors: {},
+          },
+        },
+        customTok,
+        koSession,
+        {
+          provider: 'cpu',
+          runtime: 'native-llm',
+          cpuThreads: 0,
+          variant: arch === 'hunyuan-moe' ? '30b-a3b' : '1.8b',
+          modelType: arch === 'hunyuan-moe' ? 'hy_v3' : 'hunyuan_v1_dense',
+          modelPath: path.join(TEST_TMP_ROOT, 'model.onnx'),
+          memLimitMb: 0,
+          customOps: true,
+          numLayers: 2,
+          vocabSize: customTok.vocabSize,
+        },
+        undefined,
+        undefined,
+        undefined,
+        extraDraft !== undefined
+          ? {
+              draftTokenIdsBatchProvider: async () => [{ tokenIds: extraDraft, text: 'fallback', minMaxProb: 0.2, meanMaxProb: 0.4 }],
+            }
+          : undefined
+      );
+
+    const savedSl = process.env.MTRAN_LLM_CJK_SHORTLIST;
+    delete process.env.MTRAN_LLM_CJK_SHORTLIST;
+    try {
+      // Without .lex bridge -> buildDynamicShortlist returns 'safe' directly, and engine skips dynKoCalls.
+      expect(tok.buildDynamicShortlist({ fromLang: 'en', toLang: 'ko', sourceTexts: ['hello'], sourceIds: tok.encodePlain('hello') })).toEqual(
+        tok.buildShortlist('ko', tok.encodePlain('hello'))
+      );
+
+      dynKoCalls = 0;
+      const denseNoLex = makeKoEng('hunyuan-dense');
+      await denseNoLex.translateAsync('en', 'ko', 'hello');
+      expect(dynKoCalls).toBe(0);
+      await denseNoLex.destroy();
+
+      fakeLexLoaded = true;
+      const denseWithLex = makeKoEng('hunyuan-dense');
+      await denseWithLex.translateAsync('en', 'ko', 'hello');
+      expect(dynKoCalls).toBe(1);
+      await denseWithLex.destroy();
+
+      const moeWithLex = makeKoEng('hunyuan-moe');
+      await moeWithLex.translateAsync('en', 'ko', 'hello');
+      expect(dynKoCalls).toBe(1);
+      await moeWithLex.destroy();
+
+      // Missing cascade draftIds must be appended to shortlist tail while keeping invariant prefix intact.
+      fakeLexLoaded = false;
+      const absentId = bigTokens.indexOf('w2600');
+      const baseSl = bigTok.buildShortlist('zh-Hans', bigTok.encodePlain('hello'))!;
+      expect(Array.from(baseSl)).not.toContain(absentId);
+      const cascShortlistEng = makeKoEng('hunyuan-moe', Int32Array.of(absentId), bigTok);
+      await cascShortlistEng.translateAsync('en', 'zh-Hans', 'hello');
+      const sentSl = koReqs.at(-1).shortlistIds as Int32Array;
+      expect(sentSl.length).toBe(baseSl.length + 1);
+      expect(Array.from(sentSl.slice(0, splitLen))).toEqual(Array.from(baseSl.slice(0, splitLen)));
+      expect(sentSl[sentSl.length - 1]).toBe(absentId);
+      await cascShortlistEng.destroy();
+    } finally {
+      if (savedSl !== undefined) process.env.MTRAN_LLM_CJK_SHORTLIST = savedSl;
+      (tok as any).preloadLexBridge = origPreloadKo;
+      (tok as any).buildDynamicShortlist = origDynKo;
+      (tok as any).hasLexBridge = origHasLex;
     }
   });
 });

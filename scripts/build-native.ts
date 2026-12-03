@@ -58,6 +58,13 @@ export function buildNative(): string | null {
     const target = windows && /clang-cl(?:\.exe)?$/i.test(compiler)
       ? [`--target=${arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`]
       : process.platform === 'darwin' ? ['-arch', arch === 'arm64' ? 'arm64' : 'x86_64'] : [];
+    const baselineArchFlags = windows
+      ? []
+      : arch === 'x64'
+        ? ['-march=x86-64']
+        : arch === 'arm64' && process.platform === 'linux'
+          ? ['-march=armv8-a']
+          : [];
     const packed: string[] = [];
     {
       const vnni: string[] = [];
@@ -106,7 +113,7 @@ export function buildNative(): string | null {
         '/c', path.join(root, 'native/ssru/packed.cc'), `/Fo${object}`,
       ] : [
         '-std=c++20', '-O3', '-Wall', '-Wextra', '-fPIC', '-ffp-contract=off',
-        ...target, ...isaDefines,
+        ...target, ...baselineArchFlags, ...isaDefines,
         '-c', path.join(root, 'native/ssru/packed.cc'), '-o', object,
       ], { encoding: 'utf8', env });
       if (result.status === 0) packed.push(windows ? '/DMTRAN_SSRU_PACKED' : '-DMTRAN_SSRU_PACKED', object, ...vnni, ...avx512);
@@ -259,7 +266,7 @@ export function buildNative(): string | null {
       `/MACHINE:${arch === 'arm64' ? 'ARM64' : 'X64'}`, nodeLibrary!, 'delayimp.lib', '/DELAYLOAD:node.exe',
     ] : [
       '-std=c++20', '-O3', '-Wall', '-Wextra', '-shared', '-fPIC', '-pthread', '-ffp-contract=off',
-      ...target,
+      ...target, ...baselineArchFlags,
       '-I', include, '-I', native, '-DMTRAN_NATIVE_SSRU', ...sources,
       ...packed, ...llm,
       ...(process.platform === 'darwin' ? ['-undefined', 'dynamic_lookup'] : ['-ldl']),

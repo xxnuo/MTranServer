@@ -1111,6 +1111,29 @@ test.skipIf(!supported)('DirectCpuLlmEngine translateBatch + subsequence draft r
     });
     assert.deepEqual(Array.from(noSpecBatch.tokens[0]), [10, 11, 12, 13, 14, 15]);
     assert.equal(noSpecBatch.stats.acceptedDraftTokens, 0);
+
+    // Regression: prompt n-gram self-speculation (no draftIds) must remain strictly greedy even if specJudgeMargin > 0.
+    const repeatedPromptSuffix = Int32Array.of(5, 6, 7, 8, 5, 6, 7, 8, 5);
+    const greedyPrompt = await crossSess.translate({
+      prefixIds: Int32Array.of(3),
+      suffixIds: repeatedPromptSuffix,
+      eosTokenId: 2,
+      maxNewTokens: 16,
+      ngramSpeculative: false,
+      specJudgeMargin: 0,
+    });
+    const ngramWithLargeMargin = await crossSess.translate({
+      prefixIds: Int32Array.of(3),
+      suffixIds: repeatedPromptSuffix,
+      eosTokenId: 2,
+      maxNewTokens: 16,
+      ngramSpeculative: true,
+      specDraftLen: 8,
+      specJudgeMargin: 5.0,
+      specJudgeStrictMargin: 5.0,
+      specJudgeUncertainMargin: 5.0,
+    });
+    assert.deepEqual(Array.from(ngramWithLargeMargin.tokens), Array.from(greedyPrompt.tokens));
   } finally {
     await crossSess.close();
   }

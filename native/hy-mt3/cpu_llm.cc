@@ -4253,7 +4253,7 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
         step_lm_sl.push_back(eff_shortlists[s].empty() ? nullptr : eff_shortlists[s].data());
         step_lm_sl_len.push_back(eff_shortlists[s].size());
         step_lm_sl_hash.push_back(eff_shortlist_hashes[s]);
-        step_lm_target_draft.push_back(i < K ? slot_drafts[s][i] : -1);
+        step_lm_target_draft.push_back((i < K && slot_from_bergamot[s]) ? slot_drafts[s][i] : -1);
       }
     }
 
@@ -4316,7 +4316,10 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchShard(
         const float max_l = use_judge ? step_max_logits[off + i] : 0.0f;
         const float tgt_l = use_judge ? step_tgt_logits[off + i] : 0.0f;
         const float max_p = track_probs ? step_max_probs[off + i] : 1.0f;
-        if (verifyDraftToken(s, exact_ok, max_l, tgt_l, max_p)) {
+        const bool draft_ok = slot_from_bergamot[s]
+            ? verifyDraftToken(s, exact_ok, max_l, tgt_l, max_p)
+            : exact_ok;
+        if (draft_ok) {
           if (track_probs) recordItemProb(s, max_p);
           ++accepted;
           bonus_row = off + i + 1;

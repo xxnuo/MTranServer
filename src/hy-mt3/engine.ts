@@ -125,11 +125,11 @@ export function resolveEngineLlmTuning(
   const hasEnvUncertain = (process.env.MTRAN_LLM_SPEC_UNCERTAIN_MARGIN?.trim() ?? '') !== '';
   const hasEnvFullPass = (process.env.MTRAN_LLM_SPEC_FULL_PASS?.trim() ?? '') !== '';
   const forcedZeroMargin = hasEnvMargin && env.specJudgeMargin === 0;
-  // Dense 1.8B uses calibrated (2.8/2.0/3.6); 30B MoE keeps Wave 4 (2.2/1.2/3.0) defaults.
+  // Lossless-calibrated Judge margins (keep FLORES/Unseen chrF++ >= baseline with specFullPassAccept off).
   const defaultCalib = hasDraftBatchProvider && !forcedZeroMargin;
-  const defMid = isMoe ? 2.2 : 2.8;
-  const defStrict = isMoe ? 1.2 : 2.0;
-  const defUnc = isMoe ? 3.0 : 3.6;
+  const defMid = isMoe ? 1.0 : 0.7;
+  const defStrict = isMoe ? 0.5 : 0.45;
+  const defUnc = isMoe ? 1.3 : 0.7;
   return {
     prefixCacheCapacity: overrides?.prefixCacheCapacity ?? env.prefixCacheCapacity,
     specJudgeMargin: overrides?.specJudgeMargin ?? (hasEnvMargin ? env.specJudgeMargin : (defaultCalib ? defMid : 0.0)),
@@ -137,7 +137,7 @@ export function resolveEngineLlmTuning(
     moeMinTopK: overrides?.moeMinTopK ?? env.moeMinTopK,
     specJudgeStrictMargin: overrides?.specJudgeStrictMargin ?? (hasEnvStrict ? env.specJudgeStrictMargin : (defaultCalib ? defStrict : 0.0)),
     specJudgeUncertainMargin: overrides?.specJudgeUncertainMargin ?? (hasEnvUncertain ? env.specJudgeUncertainMargin : (defaultCalib ? defUnc : 0.0)),
-    specFullPassAccept: overrides?.specFullPassAccept ?? (hasEnvFullPass ? env.specFullPassAccept : defaultCalib),
+    specFullPassAccept: overrides?.specFullPassAccept ?? (hasEnvFullPass ? env.specFullPassAccept : false),
   };
 }
 
@@ -826,6 +826,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
   private hwRunning = false;
   private hwPromise: Promise<void> | null = null;
   private waveSerial = 0;
+  private shortlistScratchWords: Uint32Array | null = null;
 
   get busy(): boolean {
     return this.hwRunning || this.prepRunning || this.preppedWave !== null || this.groupQueue.length > 0;
@@ -863,9 +864,9 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       this.cascadeConfidenceThreshold = envSkip;
       this.cascadeMeanConfidenceThreshold = Number.isFinite(envSkipMean) && envSkipMean > 0 ? envSkipMean : 0;
     } else {
-      // Lossless default calibrated from 1.8B->30B Unseen-30 prob curves (keeps Unseen-30 >= 78.7).
-      this.cascadeConfidenceThreshold = 0.6;
-      this.cascadeMeanConfidenceThreshold = Number.isFinite(envSkipMean) && envSkipMean > 0 ? envSkipMean : 0.94;
+      // Lossless default calibrated from 1.8B->30B Unseen-30 prob curves (keeps all pairs >= baseline).
+      this.cascadeConfidenceThreshold = 0.75;
+      this.cascadeMeanConfidenceThreshold = Number.isFinite(envSkipMean) && envSkipMean > 0 ? envSkipMean : 0.96;
     }
     this.maxBatch =
       runtimeInfo.runtime === 'native-llm' ||
@@ -902,14 +903,81 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     );
   }
 
-  private needsLexicalShortlist(toLang: string): boolean {
+  private resolveShortlistModeOverride(): HyMt3ShortlistMode | undefined {
     const envMode = process.env.MTRAN_LLM_CJK_SHORTLIST?.trim().toLowerCase();
-    const resolved =
+    return (
       this.shortlistMode ??
-      (envMode === 'safe' || envMode === 'tight' || envMode === 'lexical' ? envMode : undefined);
+      (envMode === 'safe' || envMode === 'tight' || envMode === 'lexical' ? envMode : undefined)
+    );
+  }
+
+  private wantsAutoKoreanLex(toLang: string): boolean {
+    if (this.resolveShortlistModeOverride() !== undefined) return false;
+    if (this.prepared.config.arch === 'hunyuan-moe') return false;
+    return resolveHyMt3Language(toLang)?.script === 'hang';
+  }
+
+  private needsLexicalShortlist(toLang: string, fromLang?: string): boolean {
+    const resolved = this.resolveShortlistModeOverride();
     if (resolved === 'lexical' || resolved === 'tight') return true;
     if (resolved === 'safe') return false;
-    return resolveHyMt3Language(toLang)?.script === 'hang';
+    if (this.prepared.config.arch === 'hunyuan-moe') return false;
+    if (resolveHyMt3Language(toLang)?.script !== 'hang') return false;
+    return Boolean(fromLang && fromLang !== 'auto' && this.tokenizer.hasLexBridge(fromLang, toLang));
+  }
+
+  private ensureDraftIdsInShortlist(
+    shortlist: Int32Array | null,
+    draftIdsList: ReadonlyArray<Int32Array | null | undefined>
+  ): Int32Array | null {
+    if (!shortlist || shortlist.length === 0 || draftIdsList.length === 0) return shortlist;
+    const vocabSize = this.tokenizer.vocabSize;
+    if (vocabSize <= 0) return shortlist;
+
+    let anyDraftToken = false;
+    for (let d = 0; d < draftIdsList.length; d++) {
+      const ids = draftIdsList[d];
+      if (ids && ids.length > 0) {
+        anyDraftToken = true;
+        break;
+      }
+    }
+    if (!anyDraftToken) return shortlist;
+
+    const neededWords = (vocabSize + 31) >>> 5;
+    const words =
+      this.shortlistScratchWords && this.shortlistScratchWords.length >= neededWords
+        ? this.shortlistScratchWords
+        : (this.shortlistScratchWords = new Uint32Array(neededWords));
+    words.fill(0, 0, neededWords);
+    for (let i = 0; i < shortlist.length; i++) {
+      const id = shortlist[i];
+      if (id >= 0 && id < vocabSize) words[id >>> 5] |= 1 << (id & 31);
+    }
+
+    const missing: number[] = [];
+    for (let d = 0; d < draftIdsList.length; d++) {
+      const ids = draftIdsList[d];
+      if (!ids) continue;
+      for (let j = 0; j < ids.length; j++) {
+        const id = ids[j];
+        if (id < 0 || id >= vocabSize) continue;
+        const w = id >>> 5;
+        const bit = 1 << (id & 31);
+        if ((words[w] & bit) === 0) {
+          words[w] |= bit;
+          missing.push(id);
+        }
+      }
+    }
+    if (missing.length === 0) return shortlist;
+
+    const merged = new Int32Array(shortlist.length + missing.length);
+    merged.set(shortlist, 0);
+    for (let i = 0; i < missing.length; i++) {
+      merged[shortlist.length + i] = missing[i];
+    }
+    return merged;
   }
 
   private resolveAdaptiveSpecDraftLen(
@@ -951,7 +1019,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (!it.fromLang || it.fromLang === 'auto' || !it.toLang || it.toLang === 'auto') continue;
-      if (!this.needsLexicalShortlist(it.toLang)) continue;
+      if (!this.needsLexicalShortlist(it.toLang, it.fromLang) && !this.wantsAutoKoreanLex(it.toLang)) continue;
       const k = `${it.fromLang}\0${it.toLang}`;
       if (seen.has(k)) continue;
       seen.add(k);
@@ -959,10 +1027,11 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         pairs.push({ from: it.fromLang, to: it.toLang });
       }
     }
+    const searchDirs = [this.prepared.directory, path.dirname(this.prepared.directory)];
     if (pairs.length === 1) {
-      await this.tokenizer.preloadLexBridge(pairs[0].from, pairs[0].to);
+      await this.tokenizer.preloadLexBridge(pairs[0].from, pairs[0].to, searchDirs);
     } else if (pairs.length > 1) {
-      await Promise.all(pairs.map(p => this.tokenizer.preloadLexBridge(p.from, p.to)));
+      await Promise.all(pairs.map(p => this.tokenizer.preloadLexBridge(p.from, p.to, searchDirs)));
     }
   }
 
@@ -988,6 +1057,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       const rawLang = getLang(it);
       if (!rawLang) continue;
       const normLang = resolveHyMt3Language(rawLang)?.code ?? rawLang;
+      const itemUseDynamic = this.needsLexicalShortlist(rawLang, it.fromLang);
       let bucket = byLang.get(normLang);
       if (!bucket) {
         bucket = {
@@ -997,9 +1067,12 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           indices: [],
           sourceTexts: [],
           drafts: [],
-          useDynamic: this.needsLexicalShortlist(rawLang),
+          useDynamic: itemUseDynamic,
         };
         byLang.set(normLang, bucket);
+      } else if (itemUseDynamic && !bucket.useDynamic) {
+        bucket.useDynamic = true;
+        bucket.fromLang = it.fromLang;
       }
       bucket.totalLen += it.sourceIds.length;
       bucket.indices.push(i);
@@ -1406,7 +1479,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     }
 
     const useSingleDynamic = (item: CoalesceItem, draftText?: string): Int32Array | null => {
-      if (!this.needsLexicalShortlist(item.toLang)) {
+      if (!this.needsLexicalShortlist(item.toLang, item.fromLang)) {
         return this.tokenizer.buildShortlist(item.toLang, item.sourceIds);
       }
       return this.tokenizer.buildDynamicShortlist({
@@ -1430,7 +1503,10 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
         promptOpts
       );
       const draftIds = activeDraftIds[0];
-      const shortlistIds = useSingleDynamic(item, activeDraftTexts[0]);
+      const shortlistIds = this.ensureDraftIdsInShortlist(
+        useSingleDynamic(item, activeDraftTexts[0]),
+        [draftIds]
+      );
       const hasDraft = Boolean(draftIds && draftIds.length > 0);
       const specDraftLen = this.resolveAdaptiveSpecDraftLen(1, hasDraft, isGpu);
       const maxNewTokens = Math.min(4096, Math.max(1, item.maxTokens ?? Math.max(64, item.sourceIds.length * 4 + 64)));
@@ -1487,6 +1563,25 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
 
     const useSharedMeta = allSamePrefix && allSameTargetLang;
     const groupShortlists = this.buildGroupedShortlists(activeItems, it => it.toLang, activeDraftTexts);
+    if (!useSharedMeta && groupShortlists.size > 0) {
+      const draftsByLang = new Map<string, Array<Int32Array | null>>();
+      for (let i = 0; i < activeItems.length; i++) {
+        const draftIds = activeDraftIds[i];
+        if (!draftIds || draftIds.length === 0) continue;
+        const normToLang = resolveHyMt3Language(activeItems[i].toLang)?.code ?? activeItems[i].toLang;
+        let list = draftsByLang.get(normToLang);
+        if (!list) {
+          list = [];
+          draftsByLang.set(normToLang, list);
+        }
+        list.push(draftIds);
+      }
+      for (const [normToLang, drafts] of draftsByLang) {
+        const cur = groupShortlists.get(normToLang) ?? null;
+        const merged = this.ensureDraftIdsInShortlist(cur, drafts);
+        if (merged !== cur) groupShortlists.set(normToLang, merged);
+      }
+    }
     let draftItemCount = 0;
     const rawItems: TranslateBatchBackendItem[] = new Array(activeItems.length);
     for (let i = 0; i < activeItems.length; i++) {
@@ -1512,7 +1607,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
     const sortedItems = order.map(idx => rawItems[idx]);
     const firstNormToLang = resolveHyMt3Language(activeItems[0].toLang)?.code ?? activeItems[0].toLang;
     const batchShortlist = useSharedMeta
-      ? (groupShortlists.get(firstNormToLang) ?? null)
+      ? this.ensureDraftIdsInShortlist(groupShortlists.get(firstNormToLang) ?? null, activeDraftIds)
       : null;
 
     const hasAnyDraft = draftItemCount > 0;

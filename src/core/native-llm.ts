@@ -174,7 +174,12 @@ export async function createNativeLlmSession(
   }) | undefined;
   if (!binding || binding.llmVersion !== 1 || !binding.llmInit || !binding.llmTranslate || !binding.llmClose) return;
   try {
-    const library = resolveOrtLibraryPath();
+    let library = '';
+    try {
+      library = resolveOrtLibraryPath();
+    } catch {
+      // DirectCpuLlmEngine runs standalone without libonnxruntime; C++ ORT fallback reports if needed.
+    }
     const envDefaults = resolveNativeLlmEnvDefaults();
     const resolvedOptions: LlmInitOptions = {
       ...options,
