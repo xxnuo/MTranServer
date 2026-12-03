@@ -30,6 +30,8 @@ struct LlmSessionOptions {
   int moeMinTopK = 2;
   std::string kvQuant = "f16";     // "f16" | "i8"
   int exitLayer = 0;               // 0 = all layers; > 0 = early-exit after N layers
+  bool prepackFullVocab = false;   // true = pre-pack full vocab LM-head during init
+  std::vector<std::int32_t> warmupShortlistIds;  // optional shortlist to pre-pack at init
 };
 
 struct LlmTranslateRequest {

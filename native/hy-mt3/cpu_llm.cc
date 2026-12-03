@@ -1557,6 +1557,14 @@ void DirectCpuLlmEngine::init(const std::string& modelPath, const LlmSessionOpti
   scratches_.resize(num_scratches);
   ensureTokenScratch(scratches_[0], 8);
   initialized_ = true;
+
+  if (options.prepackFullVocab || readEnvInt("MTRAN_LLM_PREPACK_FULL_VOCAB", 0) > 0) {
+    getOrPackShortlist(pool_.get(), nullptr, 0, 0);
+  }
+  if (!options.warmupShortlistIds.empty()) {
+    const std::uint64_t wh = gpu::hashPrefix32(options.warmupShortlistIds);
+    getOrPackShortlist(pool_.get(), options.warmupShortlistIds.data(), options.warmupShortlistIds.size(), wh);
+  }
 }
 
 void DirectCpuLlmEngine::ensureKvSlotsAndSeq(std::size_t num_slots, std::size_t needed_seq_len) {
@@ -1572,7 +1580,8 @@ void DirectCpuLlmEngine::ensureKvSlotsAndSeq(std::size_t num_slots, std::size_t 
     const std::size_t layer_kv_bytes = alignUp64(per_layer_kv * elem_sz);
     const std::size_t layer_sc_bytes = use_int8_kv_ ? alignUp64(per_layer_sc * sizeof(std::uint16_t)) : 0;
     const std::size_t total_bytes = L * (2 * layer_kv_bytes + 2 * layer_sc_bytes);
-    skv.arena.allocate(total_bytes, true);
+    // Avoid 2MB THP synchronous compaction stalls on short-context batch slots.
+    skv.arena.allocate(total_bytes, total_bytes >= (64u << 20));
     skv.k_f16.assign(L, nullptr);
     skv.v_f16.assign(L, nullptr);
     skv.k_i8.assign(L, nullptr);
@@ -1686,7 +1695,7 @@ void DirectCpuLlmEngine::ensureTokenScratch(EngineScratch& sc, std::size_t M) {
     const std::size_t E = hdr.numExperts;
     const std::size_t top_k = static_cast<std::size_t>(cfg_.numExpertsPerTok > 0 ? cfg_.numExpertsPerTok : static_cast<int>(hdr.topK));
     const std::size_t moe_i = hdr.moeInterSize;
-    const std::size_t moe_max_k = std::max(H, moe_i);
+    const std::size_t moe_max_k = std::max({H, moe_i, static_cast<std::size_t>(max_inter_)});
     sc.moe_xq.resize(cap * moe_max_k);
     sc.moe_xs.resize(cap * (moe_max_k / 64));
     sc.moe_xsum.resize(cap * (moe_max_k / 64));
@@ -1847,7 +1856,10 @@ std::shared_ptr<const DirectCpuLlmEngine::LmShortlistEntry> DirectCpuLlmEngine::
   const std::size_t blk_bytes = panel_rows * 32;
 
   e->w_packed_buf.allocate(panels * nb * blk_bytes, count >= 8192);
-  e->w_scales_f16.assign(panels * nb * panel_rows, 0);
+  e->w_scales_f16.resize(panels * nb * panel_rows);
+  if ((count % panel_rows) != 0 && panels > 0) {
+    std::memset(e->w_scales_f16.data() + (panels - 1) * nb * panel_rows, 0, nb * panel_rows * sizeof(std::uint16_t));
+  }
 
   std::uint8_t* dst_q_base = e->w_packed_buf.data();
   std::uint16_t* dst_s_base = e->w_scales_f16.data();
@@ -2243,7 +2255,14 @@ void DirectCpuLlmEngine::forwardTokens(
           }
         };
         if (use_hybrid_dyn && M >= static_cast<std::size_t>(aw)) {
-          team.dynamicTasks(M, [&](std::size_t t) { runRopeRange(t, t + 1); });
+          const std::size_t rope_tile = (M >= static_cast<std::size_t>(aw) * 4) ? 4
+              : ((M >= static_cast<std::size_t>(aw) * 2) ? 2 : 1);
+          const std::size_t ntiles = (M + rope_tile - 1) / rope_tile;
+          team.dynamicTasks(ntiles, [&](std::size_t tk) {
+            const std::size_t tb = tk * rope_tile;
+            const std::size_t te = std::min(M, tb + rope_tile);
+            runRopeRange(tb, te);
+          });
         } else {
           const std::size_t chunk = (M + static_cast<std::size_t>(aw) - 1) / static_cast<std::size_t>(aw);
           const std::size_t tb = static_cast<std::size_t>(tid) * chunk;
@@ -2514,10 +2533,16 @@ void DirectCpuLlmEngine::forwardTokens(
                 sc.xq_m4.data() + i * H, sc.xs_m4.data() + i * nb_h, sc.xsum2.data() + i * nb_h);
           }
         } else {
+#ifdef MTRAN_LLM_HAS_Q3_OPS
+          ops::skipRmsNormQuantizeBlock64Mod4(
+              res_i, sc.branch + i * H, ly.ln2, H, eps, nrm_i,
+              sc.xq_m4.data() + i * H, sc.xs_m4.data() + i * nb_h, sc.xsum2.data() + i * nb_h);
+#else
           ops::skipRmsNormRow(res_i, sc.branch + i * H, ly.ln2, H, eps, nrm_i);
           ops::quantizeRowBlock64Mod4(
               nrm_i, H,
               sc.xq_m4.data() + i * H, sc.xs_m4.data() + i * nb_h, sc.xsum2.data() + i * nb_h);
+#endif
         }
       });
       team.barrier();
@@ -2536,6 +2561,17 @@ void DirectCpuLlmEngine::forwardTokens(
       markEnd(prof_.gu_ms);
 
       markStart();
+      // For MoE layers, keep sc.xq_eo/sc.xs_eo/sc.xsum8 intact (holding normed H activations
+      // for the router and Q4 experts) by staging shared-expert activations in sc.moe_xq/xs/xsum.
+      std::int8_t* ffn_q = ly.is_moe
+          ? sc.moe_xq.data()
+          : (ly.d.kind == QuantKind::Q4 ? sc.xq_eo.data() : sc.xq_m4.data());
+      float* ffn_s = ly.is_moe
+          ? sc.moe_xs.data()
+          : (ly.d.kind == QuantKind::Q4 ? sc.xs_eo.data() : sc.xs_m4.data());
+      std::int32_t* ffn_sum = ly.is_moe
+          ? sc.moe_xsum.data()
+          : (ly.d.kind == QuantKind::Q4 ? sc.xsum8.data() : sc.xsum2.data());
       if (M_eff == 1 && nb_i >= static_cast<std::size_t>(aw) && (inter % 64) == 0) {
         std::size_t bb = 0, be = 0;
         team.staticRange(nb_i, 1, bb, be);
@@ -2546,11 +2582,11 @@ void DirectCpuLlmEngine::forwardTokens(
           if (ly.d.kind == QuantKind::Q4) {
             ops::swigluQuantizeBlock64EvenOdd(
                 g, u, len,
-                sc.xq_eo.data() + bb * 64, sc.xs_eo.data() + bb, sc.xsum8.data() + bb);
+                ffn_q + bb * 64, ffn_s + bb, ffn_sum + bb);
           } else {
             ops::swigluQuantizeBlock64Mod4(
                 g, u, len,
-                sc.xq_m4.data() + bb * 64, sc.xs_m4.data() + bb, sc.xsum2.data() + bb);
+                ffn_q + bb * 64, ffn_s + bb, ffn_sum + bb);
           }
         }
       } else {
@@ -2559,11 +2595,11 @@ void DirectCpuLlmEngine::forwardTokens(
           if (ly.d.kind == QuantKind::Q4) {
             ops::swigluQuantizeBlock64EvenOdd(
                 g, g + inter, inter,
-                sc.xq_eo.data() + i * inter, sc.xs_eo.data() + i * nb_i, sc.xsum8.data() + i * nb_i);
+                ffn_q + i * inter, ffn_s + i * nb_i, ffn_sum + i * nb_i);
           } else {
             ops::swigluQuantizeBlock64Mod4(
                 g, g + inter, inter,
-                sc.xq_m4.data() + i * inter, sc.xs_m4.data() + i * nb_i, sc.xsum2.data() + i * nb_i);
+                ffn_q + i * inter, ffn_s + i * nb_i, ffn_sum + i * nb_i);
           }
         });
       }
@@ -2574,8 +2610,8 @@ void DirectCpuLlmEngine::forwardTokens(
       team.rangeAdaptive(H, alignForWeight(ly.d, M_eff), 32, [&](std::size_t rb, std::size_t re) {
         matmulWeightRange(
             ly.d, M_eff,
-            sc.xq_eo.data(), sc.xs_eo.data(), sc.xsum8.data(),
-            sc.xq_m4.data(), sc.xs_m4.data(), sc.xsum2.data(),
+            ffn_q, ffn_s, ffn_sum,
+            ffn_q, ffn_s, ffn_sum,
             nullptr, rb, re, sc.branch, H);
       });
       team.barrier();
@@ -2602,7 +2638,8 @@ void DirectCpuLlmEngine::forwardTokens(
         const std::size_t down_q_bytes = moe_archive_->downQBytes();
         const std::size_t nb_mi = moe_I / 64;
 
-        if (!is_q4) {
+        const bool reuse_m4 = (!is_q4) && need_m4_after_ln2;
+        if (!is_q4 && !reuse_m4) {
           team.forRange(M_eff, [&](std::size_t i) {
             ops::quantizeRowBlock64Mod4(
                 sc.normed + i * H, H,
@@ -2611,9 +2648,9 @@ void DirectCpuLlmEngine::forwardTokens(
           team.barrier();
         }
 
-        const std::int8_t* xq_src = is_q4 ? sc.xq_eo.data() : sc.moe_xq.data();
-        const float* xs_src = is_q4 ? sc.xs_eo.data() : sc.moe_xs.data();
-        const std::int32_t* xsum_src = is_q4 ? sc.xsum8.data() : sc.moe_xsum.data();
+        const std::int8_t* xq_src = is_q4 ? sc.xq_eo.data() : (reuse_m4 ? sc.xq_m4.data() : sc.moe_xq.data());
+        const float* xs_src = is_q4 ? sc.xs_eo.data() : (reuse_m4 ? sc.xs_m4.data() : sc.moe_xs.data());
+        const std::int32_t* xsum_src = is_q4 ? sc.xsum8.data() : (reuse_m4 ? sc.xsum2.data() : sc.moe_xsum.data());
 
         team.rangeAdaptive(E, 8, 16, [&](std::size_t rb, std::size_t re) {
           ops::matmulQ8N8K8RouterRange(
@@ -2742,7 +2779,7 @@ void DirectCpuLlmEngine::forwardTokens(
 
         const std::size_t nt = static_cast<std::size_t>(aw);
         if (kActive > 0 && kActive < nt * 2 && M_eff <= 2 && (moe_I % 64) == 0) {
-          const std::size_t gu_chunk = 256;
+          const std::size_t gu_chunk = (nt >= 8 && moe_I >= 256 && (moe_I % 128) == 0) ? 128 : 256;
           const std::size_t gu_chunks_per_exp = (moe_I + gu_chunk - 1) / gu_chunk;
           team.dynamicTasks(kActive * gu_chunks_per_exp, [&](std::size_t task) {
             const std::size_t idx = task / gu_chunks_per_exp;
@@ -2814,7 +2851,7 @@ void DirectCpuLlmEngine::forwardTokens(
           });
           team.barrier();
 
-          const std::size_t down_chunk = 512;
+          const std::size_t down_chunk = (nt >= 8 && H >= 1024 && (H % 256) == 0) ? 256 : 512;
           const std::size_t down_chunks_per_exp = (H + down_chunk - 1) / down_chunk;
           team.dynamicTasks(kActive * down_chunks_per_exp, [&](std::size_t task) {
             const std::size_t idx = task / down_chunks_per_exp;
@@ -2919,9 +2956,15 @@ void DirectCpuLlmEngine::forwardTokens(
                 sc.hidden + t * H, sc.branch + t * H, next_ly.ln1, H, eps, nrm,
                 sc.xq_eo.data() + t * H, sc.xs_eo.data() + t * nb_h, sc.xsum8.data() + t * nb_h);
           } else {
+#ifdef MTRAN_LLM_HAS_Q3_OPS
+            ops::skipRmsNormQuantizeBlock64Mod4(
+                sc.hidden + t * H, sc.branch + t * H, next_ly.ln1, H, eps, nrm,
+                sc.xq_m4.data() + t * H, sc.xs_m4.data() + t * nb_h, sc.xsum2.data() + t * nb_h);
+#else
             ops::skipRmsNormRow(sc.hidden + t * H, sc.branch + t * H, next_ly.ln1, H, eps, nrm);
             ops::quantizeRowBlock64Mod4(
                 nrm, H, sc.xq_m4.data() + t * H, sc.xs_m4.data() + t * nb_h, sc.xsum2.data() + t * nb_h);
+#endif
           }
         });
         team.barrier();
@@ -3530,7 +3573,19 @@ LlmBatchTranslateResult DirectCpuLlmEngine::translateBatchImpl(
   ensureKvSlotsAndSeq(B, std::max(max_prefix_len, max_suffix_decode));
 
   const bool have_dual_ccd = (ccd_pools_.size() >= 2);
-  const bool use_ccd_shard = have_dual_ccd && (B >= 2) && (ccd_shard_mode_ != 0);
+  bool use_ccd_shard = false;
+  if (have_dual_ccd && B >= 2) {
+    if (ccd_shard_mode_ > 0) {
+      use_ccd_shard = true;
+    } else if (ccd_shard_mode_ < 0 && moe_archive_ != nullptr && B <= 4) {
+      // Only auto-shard MoE on compute-heavy B=2..4 prefills; dense batches stay unified to avoid 2x DRAM sweeps.
+      std::size_t total_tok = 0;
+      for (std::size_t i = 0; i < B; ++i) {
+        total_tok += req.items[i].suffixIds.size() + req.items[i].draftIds.size();
+      }
+      use_ccd_shard = (total_tok / B) >= 32;
+    }
+  }
 
   if (use_ccd_shard) {
     const std::size_t S = ccd_pools_.size();

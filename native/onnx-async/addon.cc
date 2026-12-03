@@ -1747,6 +1747,14 @@ napi_value invokeLlm(napi_env env, napi_callback_info info, LlmOp op) noexcept {
             if (v < 0) throw std::runtime_error("exitLayer must be >= 0");
             job->options.exitLayer = static_cast<int>(v);
           }
+          if (getOptionalProp(env, args[2], "prepackFullVocab", &prop)) {
+            bool b = false;
+            checkNapi(napi_get_value_bool(env, prop, &b));
+            job->options.prepackFullVocab = b;
+          }
+          if (getOptionalProp(env, args[2], "warmupShortlistIds", &prop)) {
+            job->options.warmupShortlistIds = readTokenVector<int32_t>(env, prop, "warmupShortlistIds");
+          }
         }
       }
       std::erase_if(context->llmStates, [](const auto &p) { return p.expired(); });
