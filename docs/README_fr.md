@@ -2,7 +2,7 @@
 
 [中文](../README.md) | [English](README_en.md) | [日本語](README_ja.md) | [Français](README_fr.md) | [Deutsch](README_de.md)
 
-Serveur de traduction hors ligne ultra-rapide, léger et auto-hébergé. Il prend en charge la traduction automatique neuronale (NMT) et les grands modèles de langage (LLM), avec une prise en charge actuellement dédiée aux modèles NMT de Firefox et aux modèles Hy-MT3. Il repose sur un moteur C++ ultra-rapide et bénéficie de l’accélération native d’ONNX sur plusieurs plateformes et types de matériel.
+Serveur de traduction hors ligne ultra-rapide, léger et auto-hébergé. Il prend en charge la traduction automatique neuronale (NMT) et les grands modèles de langage (LLM), avec une prise en charge actuellement dédiée aux modèles NMT de Firefox et aux modèles Hy-MT3. Il repose sur un moteur C++ ultra-rapide et bénéficie d’une accélération native sur plusieurs plateformes et types de matériel.
 
 <img src="../images/preview.png" width="auto" height="460">
 

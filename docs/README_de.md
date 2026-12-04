@@ -2,7 +2,7 @@
 
 [中文](../README.md) | [English](README_en.md) | [日本語](README_ja.md) | [Français](README_fr.md) | [Deutsch](README_de.md)
 
-Ein ultraschneller, ressourcenschonender Offline-Übersetzungsserver zum Selbsthosten. Er unterstützt neuronale maschinelle Übersetzung (NMT) und große Sprachmodelle (LLM) und ist derzeit auf die NMT-Modelle von Firefox und die Hy-MT3-Modelle zugeschnitten. Eine ultraschnelle C++-Engine treibt ihn an, und ONNX ermöglicht native Beschleunigung auf verschiedenen Plattformen und Hardwaretypen.
+Ein ultraschneller, ressourcenschonender Offline-Übersetzungsserver zum Selbsthosten. Er unterstützt neuronale maschinelle Übersetzung (NMT) und große Sprachmodelle (LLM) und ist derzeit auf die NMT-Modelle von Firefox und die Hy-MT3-Modelle zugeschnitten. Eine ultraschnelle C++-Engine treibt ihn an und unterstützt native Beschleunigung auf verschiedenen Plattformen und Hardwaretypen.
 
 <img src="../images/preview.png" width="auto" height="460">
 
