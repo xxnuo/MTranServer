@@ -3229,4 +3229,134 @@ describe('Hy-MT3 Phase 2 offline export, pre-exported package manager & dual CPU
       (tok as any).hasLexBridge = origHasLex;
     }
   });
+
+  test('GpuWorkerClient.translateBatchWithStats sets flag 32 and parses minMaxProbs/meanMaxProbs', async () => {
+    const mockWorkerPath = path.join(TEST_TMP_ROOT, 'mock-gpu-stats-worker.mjs');
+    const runnerPath = path.join(TEST_TMP_ROOT, 'mock-gpu-stats-worker.sh');
+    await fs.writeFile(
+      mockWorkerPath,
+      `
+const chunks = [];
+let buf = Buffer.alloc(0);
+const readExact = (n) => new Promise((resolve) => {
+  const tryRead = () => {
+    if (buf.length >= n) {
+      const out = buf.subarray(0, n);
+      buf = buf.subarray(n);
+      resolve(out);
+    } else {
+      waiters.push(tryRead);
+    }
+  };
+  tryRead();
+});
+const waiters = [];
+process.stdin.on('data', (d) => {
+  buf = Buffer.concat([buf, d]);
+  while (waiters.length) {
+    const fn = waiters.shift();
+    fn();
+  }
+});
+const writeStartup = (msg) => {
+  const mb = Buffer.from(msg, 'utf8');
+  const h = Buffer.alloc(8);
+  h.writeUInt32LE(0, 0);
+  h.writeUInt32LE(mb.length, 4);
+  process.stdout.write(Buffer.concat([h, mb]));
+};
+const readU32 = async () => (await readExact(4)).readUInt32LE(0);
+const readVec = async () => {
+  const n = await readU32();
+  if (n > 0) await readExact(n * 4);
+};
+writeStartup('MockGPU');
+while (true) {
+  const cmd = await readU32();
+  if (cmd === 2) break;
+  const bs = await readU32();
+  await readVec(); await readVec(); await readVec();
+  await readExact(8); // eos + rep
+  const flags = await readU32();
+  const hasMeta = (flags & 8) !== 0;
+  for (let i = 0; i < bs; i++) {
+    await readVec(); await readVec(); await readExact(4);
+    if (hasMeta) { await readVec(); await readVec(); }
+  }
+  if (flags & 2) await readExact(16);
+  if (flags & 16) await readExact(12);
+  const wantStats = (flags & 32) !== 0;
+  const out = [];
+  const hdr = Buffer.alloc(8);
+  hdr.writeUInt32LE(0, 0);
+  hdr.writeUInt32LE(bs, 4);
+  out.push(hdr);
+  for (let i = 0; i < bs; i++) {
+    const ib = Buffer.alloc(12);
+    ib.writeUInt32LE(2, 0);
+    ib.writeInt32LE(10 + i, 4);
+    ib.writeInt32LE(20 + i, 8);
+    out.push(ib);
+  }
+  const trailer = Buffer.alloc(20);
+  trailer.writeUInt32LE(0, 0);
+  trailer.writeUInt32LE(3, 4);
+  trailer.writeUInt32LE(1, 8);
+  trailer.writeFloatLE(1.5, 12);
+  trailer.writeFloatLE(2.5, 16);
+  out.push(trailer);
+  if (wantStats) {
+    const sb = Buffer.alloc(bs * 8);
+    for (let i = 0; i < bs; i++) {
+      sb.writeFloatLE(0.25 + i * 0.5, i * 8);
+      sb.writeFloatLE(0.5 + i * 0.25, i * 8 + 4);
+    }
+    out.push(sb);
+  }
+  process.stdout.write(Buffer.concat(out));
+}
+`,
+      'utf8'
+    );
+    await fs.writeFile(runnerPath, `#!/bin/sh\nexec "${process.execPath}" "${mockWorkerPath}" "$@"\n`, 'utf8');
+    await fs.chmod(runnerPath, 0o755);
+
+    const client = await GpuWorkerClient.spawn(runnerPath, 'cuda', TEST_TMP_ROOT);
+    try {
+      expect(client.deviceName).toBe('MockGPU');
+      const withStats = await client.translateBatchWithStats({
+        eosTokenId: 2,
+        items: [
+          { suffixIds: Int32Array.of(1, 2), maxNewTokens: 4 },
+          { suffixIds: Int32Array.of(3, 4), maxNewTokens: 4 },
+        ],
+      });
+      expect(withStats.tokens.map(t => Array.from(t))).toEqual([
+        [10, 20],
+        [11, 21],
+      ]);
+      expect(withStats.itemMinMaxProbs).toBeDefined();
+      expect(withStats.itemMeanMaxProbs).toBeDefined();
+      expect(Math.abs(withStats.itemMinMaxProbs![0] - 0.25)).toBeLessThan(1e-6);
+      expect(Math.abs(withStats.itemMinMaxProbs![1] - 0.75)).toBeLessThan(1e-6);
+      expect(Math.abs(withStats.itemMeanMaxProbs![0] - 0.5)).toBeLessThan(1e-6);
+      expect(Math.abs(withStats.itemMeanMaxProbs![1] - 0.75)).toBeLessThan(1e-6);
+      expect(Math.abs(withStats.minMaxProb! - 0.25)).toBeLessThan(1e-6);
+      expect(Math.abs(withStats.meanMaxProb! - 0.625)).toBeLessThan(1e-6);
+
+      const plain = await client.translateBatch({
+        eosTokenId: 2,
+        items: [
+          { suffixIds: Int32Array.of(5), maxNewTokens: 4 },
+          { suffixIds: Int32Array.of(6), maxNewTokens: 4 },
+        ],
+      });
+      expect(plain.map(t => Array.from(t))).toEqual([
+        [10, 20],
+        [11, 21],
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
 });

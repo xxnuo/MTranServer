@@ -3213,10 +3213,12 @@ int main(int argc, char** argv) {
       float prefill_ms = 0.0f, decode_ms = 0.0f;
       if (cmd == 1) {
         engine->translate(single_req, tokens, prefix_hit, forward_calls, accepted_drafts, prefill_ms, decode_ms);
-        sendFrameOk(tokens, prefix_hit, forward_calls, accepted_drafts, prefill_ms, decode_ms);
+        sendFrameOk(tokens, prefix_hit, forward_calls, accepted_drafts, prefill_ms, decode_ms,
+                    single_req.returnProbStats, 1.0f, 0.0f);
       } else if (cmd == 3) {
         engine->translateBatch(batch_req, batch_tokens, prefix_hit, forward_calls, accepted_drafts, prefill_ms, decode_ms);
-        sendBatchFrameOk(batch_tokens, prefix_hit, forward_calls, accepted_drafts, prefill_ms, decode_ms);
+        sendBatchFrameOk(batch_tokens, prefix_hit, forward_calls, accepted_drafts, prefill_ms, decode_ms,
+                         batch_req.returnProbStats, nullptr, nullptr);
       }
     } catch (const std::exception& e) {
       sendFrameErr(e.what());

@@ -517,6 +517,7 @@ struct FrameRequest {
   float specJudgeStrictMargin = 0.0f;
   float specJudgeUncertainMargin = 0.0f;
   bool specFullPassAccept = false;
+  bool returnProbStats = false;
 };
 
 struct BatchFrameItem {
@@ -542,6 +543,7 @@ struct BatchFrameRequest {
   float specJudgeStrictMargin = 0.0f;
   float specJudgeUncertainMargin = 0.0f;
   bool specFullPassAccept = false;
+  bool returnProbStats = false;
   std::vector<BatchFrameItem> items;
 };
 
@@ -631,6 +633,7 @@ inline void readSingleFrameBody(FrameRequest& req) {
   req.specJudgeStrictMargin = 0.0f;
   req.specJudgeUncertainMargin = 0.0f;
   req.specFullPassAccept = false;
+  req.returnProbStats = (flags & 32u) != 0;
   if ((flags & 2u) != 0) {
     readExtendedScalarTrailer(req.specJudgeMargin, req.moeTopKThreshold, req.moeMinTopK, req.oneShotDraftPrefill);
   }
@@ -669,6 +672,7 @@ inline void readBatchFrameBody(BatchFrameRequest& req) {
   req.specJudgeStrictMargin = 0.0f;
   req.specJudgeUncertainMargin = 0.0f;
   req.specFullPassAccept = false;
+  req.returnProbStats = (flags & 32u) != 0;
 
   req.items.resize(batchSize);
   const bool hasPerItemMeta = (flags & 8u) != 0;
@@ -723,7 +727,10 @@ inline void sendFrameOk(
     std::uint32_t forwardCalls,
     std::uint32_t acceptedDraftTokens,
     float prefillMs,
-    float decodeMs) {
+    float decodeMs,
+    bool sendProbStats = false,
+    float minMaxProb = 1.0f,
+    float meanMaxProb = 0.0f) {
   std::uint32_t status = 0;
   std::uint32_t outLen = static_cast<std::uint32_t>(tokens.size());
   writeExactFd(1, &status, sizeof(status));
@@ -735,6 +742,10 @@ inline void sendFrameOk(
   writeExactFd(1, &acceptedDraftTokens, sizeof(acceptedDraftTokens));
   writeExactFd(1, &prefillMs, sizeof(prefillMs));
   writeExactFd(1, &decodeMs, sizeof(decodeMs));
+  if (sendProbStats) {
+    writeExactFd(1, &minMaxProb, sizeof(minMaxProb));
+    writeExactFd(1, &meanMaxProb, sizeof(meanMaxProb));
+  }
 }
 
 inline void sendBatchFrameOk(
@@ -743,7 +754,10 @@ inline void sendBatchFrameOk(
     std::uint32_t forwardCalls,
     std::uint32_t acceptedDraftTokens,
     float prefillMs,
-    float decodeMs) {
+    float decodeMs,
+    bool sendProbStats = false,
+    const float* itemMinMaxProbs = nullptr,
+    const float* itemMeanMaxProbs = nullptr) {
   std::uint32_t status = 0;
   std::uint32_t batchSize = static_cast<std::uint32_t>(batchTokens.size());
   writeExactFd(1, &status, sizeof(status));
@@ -759,6 +773,14 @@ inline void sendBatchFrameOk(
   writeExactFd(1, &acceptedDraftTokens, sizeof(acceptedDraftTokens));
   writeExactFd(1, &prefillMs, sizeof(prefillMs));
   writeExactFd(1, &decodeMs, sizeof(decodeMs));
+  if (sendProbStats) {
+    for (std::size_t i = 0; i < batchTokens.size(); ++i) {
+      const float mn = itemMinMaxProbs ? itemMinMaxProbs[i] : 1.0f;
+      const float av = itemMeanMaxProbs ? itemMeanMaxProbs[i] : 0.0f;
+      writeExactFd(1, &mn, sizeof(mn));
+      writeExactFd(1, &av, sizeof(av));
+    }
+  }
 }
 
 inline void sendFrameErr(const std::string& msg) {
@@ -833,6 +855,10 @@ class DraftSubsequenceMatcher {
     bigram_.clear();
     visited_.clear();
     cursor_ = 0;
+    consec_zero_skip_ = 0;
+    last_was_skip1_ = false;
+    last_was_hold_ = false;
+    backoff_one_step_ = false;
     if (draft_ids.empty()) return;
     draft_.reserve(draft_ids.size());
     for (const T& v : draft_ids) draft_.push_back(static_cast<std::int32_t>(v));
@@ -849,11 +875,64 @@ class DraftSubsequenceMatcher {
   }
 
   bool empty() const noexcept { return draft_.empty(); }
+  std::size_t remaining() const noexcept { return cursor_ < draft_.size() ? (draft_.size() - cursor_) : 0; }
+
+  template <typename StopFn>
+  bool atEnd(StopFn&& is_stop) const noexcept {
+    return cursor_ >= draft_.size() || is_stop(draft_[cursor_]);
+  }
 
   void advance(std::size_t accepted) noexcept {
     if (accepted > 0) {
+      for (std::size_t k = 0; k < accepted && (cursor_ + k) < visited_.size(); ++k) {
+        visited_[cursor_ + k] = 1;
+      }
       cursor_ = std::min(draft_.size(), cursor_ + accepted);
+      consec_zero_skip_ = 0;
+      last_was_skip1_ = false;
+      last_was_hold_ = false;
+      backoff_one_step_ = false;
+    } else if (last_was_skip1_ || last_was_hold_) {
+      last_was_skip1_ = false;
+      last_was_hold_ = false;
+      ++consec_zero_skip_;
+      if (consec_zero_skip_ >= 3) {
+        backoff_one_step_ = true;
+      }
     }
+  }
+
+  void observeNoDraft(std::int32_t prev_tok, bool has_prev, std::int32_t cur_tok) noexcept {
+    if (draft_.size() < 2 || cursor_ >= draft_.size()) return;
+    const std::size_t i = cursor_;
+    const std::size_t win_end = std::min(draft_.size(), i + 6);
+    std::size_t match_pos = draft_.size();
+    if (has_prev) {
+      for (std::size_t p = i; p < win_end; ++p) {
+        if (p > 0 && draft_[p - 1] == prev_tok && draft_[p] == cur_tok && p + 1 < draft_.size()) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+    if (match_pos >= draft_.size()) {
+      for (std::size_t p = i; p < win_end; ++p) {
+        if (draft_[p] == cur_tok && p + 1 < draft_.size()) {
+          match_pos = p;
+          break;
+        }
+      }
+    }
+    if (match_pos < draft_.size()) {
+      visited_[match_pos] = 1;
+      cursor_ = match_pos + 1;
+    } else {
+      cursor_ = std::min(draft_.size(), i + 1);
+    }
+    consec_zero_skip_ = 0;
+    last_was_skip1_ = false;
+    last_was_hold_ = false;
+    backoff_one_step_ = false;
   }
 
   template <typename StopFn, typename OutVec>
@@ -863,66 +942,100 @@ class DraftSubsequenceMatcher {
       std::int32_t cur_tok,
       std::size_t k_budget,
       StopFn&& is_stop,
-      OutVec& out_draft) {
+      OutVec& out_draft,
+      bool allow_skip1 = false) {
     out_draft.clear();
+    last_was_skip1_ = false;
+    last_was_hold_ = false;
     if (k_budget == 0 || draft_.size() < 2) return false;
 
-    auto pickNearest = [&](const std::vector<std::size_t>& positions, bool allow_backward, bool check_visited) -> std::size_t {
+    auto pickNearest = [&](const std::vector<std::size_t>& positions,
+                           std::size_t max_fwd_dist,
+                           bool allow_backward,
+                           bool check_visited) -> std::size_t {
       auto it = std::lower_bound(positions.begin(), positions.end(), cursor_);
-      // Prefer forward positions with at least 1 following token.
       for (auto fwd = it; fwd != positions.end(); ++fwd) {
-        if (*fwd + 1 < draft_.size()) return *fwd;
+        if (*fwd + 1 >= draft_.size()) break;
+        if (max_fwd_dist > 0 && (*fwd - cursor_) > max_fwd_dist) break;
+        if (check_visited && visited_[*fwd]) continue;
+        return *fwd;
       }
       if (!allow_backward) return draft_.size();
-      std::size_t best = draft_.size();
-      std::size_t best_dist = draft_.size() + 1;
       for (auto rev = it; rev != positions.begin();) {
         --rev;
         const std::size_t p = *rev;
         if (p + 1 >= draft_.size()) continue;
         if (check_visited && visited_[p]) continue;
-        const std::size_t dist = cursor_ - p;
-        if (dist < best_dist) {
-          best_dist = dist;
-          best = p;
-        }
-        break;  // sorted ascending, so first backward valid entry is closest
+        return p;
       }
-      return best;
+      return draft_.size();
     };
 
     std::size_t match_pos = draft_.size();
-    // 1. Prefer 2-gram (prev_tok, cur_tok) forward, then backward anywhere.
     if (has_prev) {
       const std::uint64_t key =
           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(prev_tok)) << 32) |
           static_cast<std::uint64_t>(static_cast<std::uint32_t>(cur_tok));
       auto bit = bigram_.find(key);
       if (bit != bigram_.end()) {
-        match_pos = pickNearest(bit->second, true, true);
+        match_pos = pickNearest(bit->second, allow_skip1 ? 16 : 32, false, false);
+        if (match_pos >= draft_.size() && !allow_skip1) {
+          match_pos = pickNearest(bit->second, 0, true, true);
+        }
       }
     }
-    // 2. Fallback to 1-gram cur_tok: nearest forward anywhere, then unvisited backward.
     if (match_pos >= draft_.size()) {
       auto uit = unigram_.find(cur_tok);
       if (uit != unigram_.end()) {
-        match_pos = pickNearest(uit->second, false, false);
-        if (match_pos >= draft_.size()) {
-          match_pos = pickNearest(uit->second, true, true);
+        match_pos = pickNearest(uit->second, allow_skip1 ? 4 : 24, false, allow_skip1);
+        if (match_pos >= draft_.size() && !allow_skip1) {
+          match_pos = pickNearest(uit->second, 0, false, true);
+          if (match_pos >= draft_.size()) {
+            match_pos = pickNearest(uit->second, 0, true, true);
+          }
         }
       }
     }
 
-    if (match_pos + 1 >= draft_.size()) return false;
-    visited_[match_pos] = 1;
-    cursor_ = match_pos + 1;
-    const std::size_t avail = std::min(k_budget, draft_.size() - cursor_);
+    if (match_pos + 1 < draft_.size()) {
+      visited_[match_pos] = 1;
+      cursor_ = match_pos + 1;
+      consec_zero_skip_ = 0;
+      backoff_one_step_ = false;
+    } else if (allow_skip1) {
+      if (backoff_one_step_) {
+        backoff_one_step_ = false;
+        consec_zero_skip_ = 0;
+        if (cursor_ < draft_.size()) ++cursor_;
+        return false;
+      }
+      if (consec_zero_skip_ == 1) {
+        // 1-to-2 BPE split test: hold cursor_ after previous skip-1 so draft_[cursor_..] aligns.
+        if (cursor_ >= draft_.size()) return false;
+        last_was_hold_ = true;
+      } else {
+        // skip-1 (consec_zero_skip_==0) or skip-2 (consec_zero_skip_==2).
+        if (cursor_ + 1 >= draft_.size()) return false;
+        cursor_ = cursor_ + 1;
+        last_was_skip1_ = true;
+      }
+    } else {
+      return false;
+    }
+
+    const std::size_t eff_budget = (last_was_skip1_ || last_was_hold_) ? std::min<std::size_t>(k_budget, 8) : k_budget;
+    const std::size_t avail = std::min(eff_budget, draft_.size() - cursor_);
     for (std::size_t d = 0; d < avail; ++d) {
       const auto dt = draft_[cursor_ + d];
       if (is_stop(dt)) break;
       out_draft.push_back(static_cast<typename OutVec::value_type>(dt));
     }
-    return !out_draft.empty();
+    if (out_draft.empty()) {
+      last_was_skip1_ = false;
+      last_was_hold_ = false;
+      return false;
+    }
+    return true;
   }
 
  private:
@@ -931,6 +1044,102 @@ class DraftSubsequenceMatcher {
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> bigram_;
   std::vector<std::uint8_t> visited_;
   std::size_t cursor_ = 0;
+  std::size_t consec_zero_skip_ = 0;
+  bool last_was_skip1_ = false;
+  bool last_was_hold_ = false;
+  bool backoff_one_step_ = false;
+};
+
+class SpecJudgeVerifier {
+ public:
+  void init(
+      std::size_t batch_size,
+      float spec_judge_margin,
+      float spec_judge_strict_margin,
+      float spec_judge_uncertain_margin,
+      bool spec_full_pass_accept) {
+    auto readEnvF = [](const char* name, float def_v) noexcept -> float {
+      const char* raw = std::getenv(name);
+      if (!raw || !raw[0]) return def_v;
+      char* end = nullptr;
+      const float v = std::strtof(raw, &end);
+      return (end != raw && std::isfinite(v)) ? v : def_v;
+    };
+    base_margin_ = std::max(0.0f, spec_judge_margin);
+    if (base_margin_ == 0.0f) {
+      base_margin_ = std::max(0.0f, readEnvF("MTRAN_LLM_SPEC_JUDGE_MARGIN", 0.0f));
+    }
+    strict_margin_ = std::max(0.0f, spec_judge_strict_margin);
+    uncertain_margin_ = std::max(0.0f, spec_judge_uncertain_margin);
+    full_pass_ = spec_full_pass_accept;
+    resolveSpecAdaptiveEnv(strict_margin_, uncertain_margin_, full_pass_);
+    min_tgt_prob_ = std::max(0.0f, readEnvF("MTRAN_LLM_SPEC_MIN_PROB", 0.020f));
+    max_mean_gap_ = std::max(0.0f, readEnvF("MTRAN_LLM_SPEC_MAX_MEAN_GAP", 1.65f));
+    use_adaptive_ = (strict_margin_ > 0.0f) || (uncertain_margin_ > 0.0f);
+    use_judge_ = (base_margin_ > 0.0f) || use_adaptive_;
+    cum_gap_.assign(batch_size, 0.0);
+    spec_accepted_.assign(batch_size, 0);
+    consec_nonexact_.assign(batch_size, 0);
+  }
+
+  bool enabled() const noexcept { return use_judge_; }
+  bool needsProbs() const noexcept { return use_adaptive_; }
+  bool fullPassAccept() const noexcept { return full_pass_; }
+
+  bool verify(
+      std::size_t slot,
+      bool from_external_draft,
+      std::int32_t best_tok,
+      std::int32_t draft_tok,
+      float best_logit,
+      float draft_logit,
+      float max_prob) noexcept {
+    const bool exact_ok = (best_tok == draft_tok);
+    if (!from_external_draft) {
+      return exact_ok;
+    }
+    if (exact_ok) {
+      ++spec_accepted_[slot];
+      consec_nonexact_[slot] = 0;
+      return true;
+    }
+    if (!use_judge_) return false;
+    const float eff_m = use_adaptive_
+        ? ((max_prob >= 0.85f) ? strict_margin_ : (max_prob < 0.65f ? uncertain_margin_ : base_margin_))
+        : base_margin_;
+    const float raw_diff = best_logit - draft_logit;
+    const bool margin_ok = (eff_m > 0.0f) && std::isfinite(draft_logit) && (raw_diff <= eff_m);
+    if (!use_adaptive_) return margin_ok;
+    if (!margin_ok || consec_nonexact_[slot] >= 3) {
+      consec_nonexact_[slot] = 0;
+      return false;
+    }
+    const float gap = std::max(0.0f, raw_diff);
+    const float implied_prob = max_prob * std::exp(-gap);
+    const double next_mean_gap =
+        (cum_gap_[slot] + static_cast<double>(gap)) / static_cast<double>(spec_accepted_[slot] + 2);
+    if (implied_prob < min_tgt_prob_ || next_mean_gap > static_cast<double>(max_mean_gap_)) {
+      consec_nonexact_[slot] = 0;
+      return false;
+    }
+    ++consec_nonexact_[slot];
+    ++spec_accepted_[slot];
+    cum_gap_[slot] += static_cast<double>(gap);
+    return true;
+  }
+
+ private:
+  float base_margin_ = 0.0f;
+  float strict_margin_ = 0.0f;
+  float uncertain_margin_ = 0.0f;
+  float min_tgt_prob_ = 0.020f;
+  float max_mean_gap_ = 1.65f;
+  bool use_adaptive_ = false;
+  bool use_judge_ = false;
+  bool full_pass_ = false;
+  std::vector<double> cum_gap_;
+  std::vector<std::size_t> spec_accepted_;
+  std::vector<std::size_t> consec_nonexact_;
 };
 
 }  // namespace mtran::hy_mt3::gpu

@@ -393,7 +393,32 @@ export class GpuWorkerClient implements LlmBackendSession {
   }
 
   translateBatch(req: TranslateBatchBackendRequest): Promise<Int32Array[]> {
-    if (req.items.length === 0) return Promise.resolve([]);
+    return this.translateBatchInternal(req, false).then(r => r.tokens);
+  }
+
+  translateBatchWithStats(req: TranslateBatchBackendRequest): Promise<{
+    tokens: Int32Array[];
+    meanMaxProb?: number;
+    minMaxProb?: number;
+    itemMeanMaxProbs?: Float32Array;
+    itemMinMaxProbs?: Float32Array;
+  }> {
+    return this.translateBatchInternal(req, true);
+  }
+
+  private translateBatchInternal(
+    req: TranslateBatchBackendRequest,
+    returnProbStats: boolean
+  ): Promise<{
+    tokens: Int32Array[];
+    meanMaxProb?: number;
+    minMaxProb?: number;
+    itemMeanMaxProbs?: Float32Array;
+    itemMinMaxProbs?: Float32Array;
+  }> {
+    if (req.items.length === 0) {
+      return Promise.resolve({ tokens: [] });
+    }
     return this.runSerialized(async () => {
       const prefix = req.sharedPrefixIds ?? new Int32Array(0);
       const shortlist = req.shortlistIds ?? new Int32Array(0);
@@ -461,6 +486,7 @@ export class GpuWorkerClient implements LlmBackendSession {
         (specDraftLen === 0 ? 4 : 0) |
         (hasPerItemMeta ? 8 : 0) |
         (hasExtSpecTrailer ? 16 : 0) |
+        (returnProbStats ? 32 : 0) |
         ((specDraftLen & 0xff) << 8);
       writeU32(flags);
 
@@ -507,7 +533,34 @@ export class GpuWorkerClient implements LlmBackendSession {
       }
       // Read trailing stats: prefixHit, forwardCalls, acceptedDrafts, prefillMs, decodeMs (5 * 4 = 20B)
       await this.readExact(20);
-      return results;
+      if (!returnProbStats) {
+        return { tokens: results };
+      }
+
+      const probBuf = await this.readExact(respBatchSize * 8);
+      const itemMinMaxProbs = new Float32Array(respBatchSize);
+      const itemMeanMaxProbs = new Float32Array(respBatchSize);
+      let globalMin = 1.0;
+      let weightedSum = 0.0;
+      let totalTokens = 0;
+      for (let b = 0; b < respBatchSize; b++) {
+        const mn = probBuf.readFloatLE(b * 8);
+        const av = probBuf.readFloatLE(b * 8 + 4);
+        itemMinMaxProbs[b] = mn;
+        itemMeanMaxProbs[b] = av;
+        if (results[b].length > 0 && av > 0) {
+          globalMin = Math.min(globalMin, mn);
+          weightedSum += av * results[b].length;
+          totalTokens += results[b].length;
+        }
+      }
+      return {
+        tokens: results,
+        minMaxProb: totalTokens > 0 ? globalMin : 1.0,
+        meanMaxProb: totalTokens > 0 ? weightedSum / totalTokens : 0.0,
+        itemMinMaxProbs,
+        itemMeanMaxProbs,
+      };
     });
   }
 
@@ -1492,7 +1545,7 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
       });
     };
 
-    if (activeItems.length === 1) {
+    if (activeItems.length === 1 && !(activeItems[0].onTokensComplete && this.session.translateBatchWithStats)) {
       const item = activeItems[0];
       const promptOpts = (item.glossary || item.context) ? { glossary: item.glossary, context: item.context } : undefined;
       const prompt = this.tokenizer.encodeTranslationPrompt(
@@ -1670,7 +1723,8 @@ export class HyMt3EngineImpl implements HyMt3ServiceEngine {
           let minMaxProb: number | undefined;
           let itemMeanMaxProbs: Float32Array | undefined;
           let itemMinMaxProbs: Float32Array | undefined;
-          if (this.session.translateBatchWithStats) {
+          const needProbStats = wave.items.some(it => it.onTokensComplete !== undefined);
+          if (needProbStats && this.session.translateBatchWithStats) {
             const batchOut = await this.session.translateBatchWithStats(wave.batchRequest!);
             tokenOutputs = batchOut.tokens;
             meanMaxProb = batchOut.meanMaxProb;
