@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](docs/README_en.md) | [日本語](docs/README_ja.md) | [Français](docs/README_fr.md) | [Deutsch](docs/README_de.md)
 
-极速、低资源占用、私有部署离线翻译服务器，兼容机器翻译与大语言模型双架构（当前专属适配 Firefox 机器翻译与 Hy-MT3 模型），由超高速 C++ 引擎驱动，支持多种平台上的原生硬件加速。
+极速、低资源占用、私有部署离线翻译服务器，兼容机器翻译与大语言模型双架构（当前专属适配 Firefox 机器翻译与 Hy-MT3 模型），由超高速 C++ 引擎驱动，具备原生跨平台多硬件加速能力。
 
 <img src="./images/preview.png" width="auto" height="460">
 
@@ -41,30 +41,16 @@ npm i -g mtranserver@latest
 mtranserver
 ```
 
-`npm` 可换成 `bun`、`pnpm` 等。首次翻译某个语言方向时会联网下载并准备文件，之后会复用。建议先翻译一小段确认可用。
+`npm` 可换成 `bun`、`pnpm` 等。起来之后打开 <http://localhost:8989/ui/>，先翻一小段就行。Firefox 模型按语言方向下载，第一次会联网准备，之后复用。
 
-### 试译与选模
-
-启动服务后，在本机打开 [翻译页面](http://localhost:8989/ui/) 或 [接口文档](http://localhost:8989/docs/)。也可以直接发起一次英译中请求。
-
-```bash
-curl -fsS http://localhost:8989/translate \
-  -H 'Content-Type: application/json' \
-  -d '{"from":"en","to":"zh-Hans","text":"Hello, world!","model":"fast"}'
-```
-
-默认的 `fast` 使用 Firefox 翻译模型，按语言方向下载。要在单次请求中使用多语言大模型，把 JSON 中的 `model` 改为 `balanced`（Hy-MT3 1.8B）或 `accurate`（30B-A3B）。首次使用需联网准备所选模型。启用了 API 令牌时，给请求加上 `Authorization: Bearer <令牌>` 请求头。
-
-要让省略 `model` 的请求默认使用 1.8B，可先下载模型，再离线启动服务。两条命令使用同一个模型目录。
+Hy-MT3 不按方向拆，要单独下载，再指定变体：
 
 ```bash
 mtranserver --download hy-mt3-1.8b
-mtranserver --hy-mt3 1.8b --offline
+mtranserver --hy-mt3 1.8b
 ```
 
-需要 30B-A3B 时，将两条命令中的 `1.8b` 换成 `30b-a3b`。30B 可以使用本地已有且空闲的 1.8B 模型生成草稿，再由 30B 校验。
-
-设备默认自动选择。可用 `--hy-mt3-device cpu` 指定 CPU；`MT_CPU_ONLY=true` 会强制使用 CPU。
+要 30B 就把 `1.8b` 换成 `30b-a3b`。设备自己选；只想用 CPU 就加 `--hy-mt3-device cpu`，或者设 `MT_CPU_ONLY=true`。单次请求换模型见下面的「切换翻译模型」。
 
 ### Docker
 
@@ -132,8 +118,8 @@ services:
 ### 升级与离线
 
 1. 升级前保留原来的配置目录和模型目录。
-2. 联网试译需要的 Firefox 翻译方向，或下载要用的 Hy-MT3 模型。
-3. 准备好后，在设置中开启离线模式，或使用 `--offline` / `MT_OFFLINE=true`。
+2. 升级后保持联网。Firefox 把要用的方向各试一次；Hy-MT3 用上面的 `--download` 下好。
+3. 准备好后可在设置中开启离线模式，或加上 `--offline` / `MT_OFFLINE=true`。离线时只能用已经准备好的方向和模型。
 4. 换机器或迁移 Docker 时，配置和模型两个目录都要带走。
 
 上面的 Docker 示例把它们放在当前目录的 `config` 和 `models`。离线部署前先联网准备，再把 `MT_OFFLINE` 改为 `true` 后重启。
@@ -194,11 +180,12 @@ mtranserver --offline
 | `--host` / `--port` | 监听地址和端口，默认 `0.0.0.0:8989` |
 | `--ui` / `--no-ui` | 开关网页界面，默认开 |
 | `--offline` | 只用已经准备好的翻译文件 |
-| `--download <方向...>` | 下载并准备，例如 `en_zh zh_en` |
+| `--download <方向...>` | 下载并准备。语言方向如 `en_zh zh_en`，Hy-MT3 如 `hy-mt3-1.8b` |
 | `--languages [过滤]` | 列出可下载的方向 |
 | `--worker-idle-timeout <秒>` | 空闲后释放引擎，默认 60 |
 | `--cache-size <条数>` | 缓存最近译文，默认 1000，`0` 为关闭 |
 | `--hy-mt3 [变体]` | 将默认后端设为 Hy-MT（如 `1.8b`、`30b-a3b`） |
+| `--hy-mt3-device <设备>` | Hy-MT3 用哪块设备，默认自动。例如 `cpu`、`cuda`、`metal` |
 | `--api-token <令牌>` | API 访问令牌 |
 
 环境变量和其余参数见 [API.md](API.md)，或运行 `mtranserver --help`。
@@ -233,7 +220,6 @@ AMD Ryzen 9 9950X（4 CPU 配额、3 GiB 内存、纯 CPU、关闭缓存），HT
 | [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) | 很高 | 中等 | [社区数据](https://community.libretranslate.com/t/performance-benchmark-data/486)：中端 CPU 约 3 句/秒，高端约 15–20 句/秒 |
 | [OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) | 高 | 快 | [CTranslate2 基准](https://github.com/OpenNMT/CTranslate2#benchmarks) |
 | 其他大模型 | 超高 | 很慢 | 效果好，硬件要求高；高并发常用 vLLM |
-| [LinguaSpark](https://github.com/LinguaSpark/server) | 较低 | 快 | [CPU 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md) |
 | 本项目 | 随模型和并发变化 | 超快 | CPU 翻译，无缓存状态 |
 
 ## 更多

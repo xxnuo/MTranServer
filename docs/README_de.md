@@ -2,7 +2,7 @@
 
 [中文](../README.md) | [English](README_en.md) | [日本語](README_ja.md) | [Français](README_fr.md) | [Deutsch](README_de.md)
 
-Ein ultraschneller, ressourcenschonender Offline-Übersetzungsserver zum Selbsthosten. Er unterstützt neuronale maschinelle Übersetzung (NMT) und große Sprachmodelle (LLM) und ist derzeit auf die NMT-Modelle von Firefox und die Hy-MT3-Modelle zugeschnitten. Eine ultraschnelle C++-Engine treibt ihn an und unterstützt native Beschleunigung auf verschiedenen Plattformen und Hardwaretypen.
+Ein ultraschneller, ressourcenschonender Offline-Übersetzungsserver zum Selbsthosten. Er unterstützt neuronale maschinelle Übersetzung (NMT) und große Sprachmodelle (LLM) und ist derzeit auf die NMT-Modelle von Firefox und die Hy-MT3-Modelle zugeschnitten. Eine ultraschnelle C++-Engine treibt ihn an und ermöglicht native Beschleunigung auf verschiedenen Plattformen und Hardwaretypen.
 
 <img src="../images/preview.png" width="auto" height="460">
 
@@ -42,29 +42,6 @@ mtranserver
 ```
 
 `npm` lässt sich durch `bun`, `pnpm` und Ähnliches ersetzen. Die erste Übersetzung einer Sprachrichtung lädt die Dateien online herunter und bereitet sie vor; danach werden sie wiederverwendet. Zuerst einen kurzen Text prüfen.
-
-### Übersetzung testen und Modell auswählen
-
-Öffnen Sie nach dem Start auf demselben Rechner die [Übersetzungsoberfläche](http://localhost:8989/ui/) oder die [API-Dokumentation](http://localhost:8989/docs/). Dieser Aufruf übersetzt einen englischen Satz ins Chinesische.
-
-```bash
-curl -fsS http://localhost:8989/translate \
-  -H 'Content-Type: application/json' \
-  -d '{"from":"en","to":"zh-Hans","text":"Hello, world!","model":"fast"}'
-```
-
-Im Standardmodus `fast` wird für jede Übersetzungsrichtung ein Firefox-Modell heruntergeladen. Für ein mehrsprachiges Modell setzen Sie `model` in der Anfrage auf `balanced` (Hy-MT3 1.8B) oder `accurate` (30B-A3B). Der erste Download benötigt eine Internetverbindung. Bei eingerichtetem API-Token ergänzen Sie den Header `Authorization: Bearer <Token>`.
-
-Soll 1.8B für Anfragen ohne `model` gelten, laden Sie das Modell herunter und starten Sie den Server mit demselben Modellverzeichnis offline.
-
-```bash
-mtranserver --download hy-mt3-1.8b
-mtranserver --hy-mt3 1.8b --offline
-```
-
-Für 30B-A3B ersetzen Sie in beiden Befehlen `1.8b` durch `30b-a3b`. Ist ein lokales 1.8B-Modell verfügbar und frei, kann es Tokens vorschlagen, die das 30B-Modell prüft.
-
-Die Gerätewahl erfolgt automatisch. Mit `--hy-mt3-device cpu` wählen Sie die CPU. `MT_CPU_ONLY=true` erzwingt den CPU-Betrieb.
 
 ### Docker
 
@@ -109,8 +86,8 @@ GPU-Konfigurationen wählen das Backend nach Messwerten und behalten einen CPU-R
 ### Upgrade und Offline-Betrieb
 
 1. Vor dem Upgrade die vorhandenen Konfigurations- und Modellverzeichnisse behalten.
-2. Testen Sie online jede benötigte Firefox-Übersetzungsrichtung oder laden Sie das gewünschte Hy-MT3-Modell herunter.
-3. Aktivieren Sie anschließend den Offline-Modus in den Einstellungen oder mit `--offline` / `MT_OFFLINE=true`.
+2. Nach dem Upgrade online bleiben. Jede benötigte Richtung einmal probieren und warten, bis die Dateien fertig sind.
+3. Danach den Offline-Modus in den Einstellungen einschalten oder `--offline` / `MT_OFFLINE=true` setzen. Offline sind nur vorbereitete Richtungen nutzbar.
 4. Beim Wechsel des Rechners oder bei einer Docker-Migration beide Verzeichnisse mitnehmen.
 
 Das Docker-Beispiel legt sie als `config` und `models` im aktuellen Verzeichnis ab. Für eine Offline-Bereitstellung zuerst online vorbereiten, dann `MT_OFFLINE` auf `true` setzen und neu starten.
@@ -204,7 +181,6 @@ Mit beiden Übersetzungsrichtungen geladen beträgt der Warm-RSS etwa 506 MiB (S
 | [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) | Sehr hoch | Mittel | [Community-Daten](https://community.libretranslate.com/t/performance-benchmark-data/486): etwa 3 Sätze/s auf einer Mittelklasse-CPU, etwa 15–20 auf einer High-End-CPU |
 | [OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) | Hoch | Schnell | [CTranslate2-Benchmarks](https://github.com/OpenNMT/CTranslate2#benchmarks) |
 | Andere große Modelle | Extrem hoch | Sehr langsam | Gute Qualität, hohe Hardware-Anforderungen; für hohe Parallelität wird oft vLLM verwendet |
-| [LinguaSpark](https://github.com/LinguaSpark/server) | Niedriger | Schnell | [CPU-Vergleich](benchmarks/cpu-comparison-2026-11-23.md) |
 | Dieses Projekt | Abhängig von Modellen und Parallelität | Extrem schnell | CPU-Übersetzung, Cache aus |
 
 ## Weiteres

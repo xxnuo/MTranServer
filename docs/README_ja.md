@@ -43,29 +43,6 @@ mtranserver
 
 `npm` は `bun` や `pnpm` などに置き換えられます。ある翻訳方向を初めて使うときは、必要なファイルをネット経由でダウンロードして準備し、その後は再利用します。最初は短い文章で動作を確認してください。
 
-### 翻訳を試す・モデルを選ぶ
-
-起動後、同じ端末で[翻訳画面](http://localhost:8989/ui/)または [API ドキュメント](http://localhost:8989/docs/)を開けます。次のコマンドは英語を中国語に翻訳します。
-
-```bash
-curl -fsS http://localhost:8989/translate \
-  -H 'Content-Type: application/json' \
-  -d '{"from":"en","to":"zh-Hans","text":"Hello, world!","model":"fast"}'
-```
-
-既定の `fast` は翻訳方向ごとに Firefox モデルをダウンロードします。多言語モデルを使うには、リクエストの `model` に `balanced`（Hy-MT3 1.8B）または `accurate`（30B-A3B）を指定します。初回のダウンロードにはネット接続が必要です。API トークンを設定した場合は `Authorization: Bearer <トークン>` ヘッダーを追加してください。
-
-`model` を省略したときに 1.8B を使うには、モデルをダウンロードしてから、同じモデルディレクトリを使ってオフラインで起動します。
-
-```bash
-mtranserver --download hy-mt3-1.8b
-mtranserver --hy-mt3 1.8b --offline
-```
-
-30B-A3B を使う場合は、両方のコマンドで `1.8b` を `30b-a3b` に置き換えます。ローカルの 1.8B モデルが空いている場合は、1.8B が候補を生成し、30B が検証できます。
-
-デバイスは自動で選択されます。CPU を指定するには `--hy-mt3-device cpu` を使います。`MT_CPU_ONLY=true` を設定すると CPU で実行します。
-
 ### Docker
 
 既定のイメージは CPU のみを使います。空のディレクトリに `compose.yml` を作成します。
@@ -109,8 +86,8 @@ GPU 設定は実測に基づいてバックエンドを選び、CPU へのフォ
 ### アップグレードとオフライン
 
 1. アップグレード前に、既存の設定ディレクトリとモデルディレクトリを残します。
-2. オンラインで必要な Firefox の翻訳方向を一度ずつ試すか、使いたい Hy-MT3 モデルをダウンロードします。
-3. 準備ができたら設定、または `--offline` / `MT_OFFLINE=true` でオフラインモードを有効にします。
+2. アップグレード後はネットに接続したまま、使う翻訳方向をそれぞれ一度試し、ファイルの準備が終わるまで待ちます。
+3. 準備ができたら、設定でオフラインモードを有効にするか、`--offline` / `MT_OFFLINE=true` を指定します。オフラインでは、準備済みの方向しか使えません。
 4. 別のマシンへ移すときや Docker を移行するときは、設定とモデルの両方を持ち運びます。
 
 上の Docker 例では、これらをカレントディレクトリの `config` と `models` に保存します。オフラインで配備する前に、まずオンラインで準備し、`MT_OFFLINE` を `true` にして再起動します。
@@ -204,7 +181,6 @@ AMD Ryzen 9 9950X（4 CPU クォータ、3 GiB メモリ、CPU のみ、キャ�
 | [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) | 非常に高い | 中程度 | [コミュニティのデータ](https://community.libretranslate.com/t/performance-benchmark-data/486): 中位 CPU で約 3 文/秒、上位 CPU で約 15–20 文/秒 |
 | [OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) | 高い | 速い | [CTranslate2 のベンチマーク](https://github.com/OpenNMT/CTranslate2#benchmarks) |
 | その他の大規模モデル | 極めて高い | 非常に遅い | 品質は良いがハードウェア要件が高い。高同時実行には vLLM がよく使われます |
-| [LinguaSpark](https://github.com/LinguaSpark/server) | 低め | 速い | [CPU 比較テスト](benchmarks/cpu-comparison-2026-11-23.md) |
 | 本プロジェクト | モデルと同時実行数による | 非常に速い | CPU 翻訳、キャッシュ無効 |
 
 ## その他
