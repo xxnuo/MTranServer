@@ -1,3 +1,13 @@
+## v5.6.3
+
+- Docker Hub 和 GHCR 发布 Hy-MT3 CUDA 镜像，提供 `5.6.3-cuda` 和 `cuda` 标签，支持 Linux AMD64 和 ARM64。
+- Windows 和 Linux 的默认桌面安装包内置 Hy-MT3 CUDA worker，支持 x64 和 ARM64，可在 Hy-MT3 设置中选择 `cuda`。
+
+### English
+
+- Publishes Hy-MT3 CUDA images on Docker Hub and GHCR under `5.6.3-cuda` and `cuda` for Linux AMD64 and ARM64.
+- Bundles the Hy-MT3 CUDA worker in the standard Windows and Linux x64 and ARM64 desktop installers. Select `cuda` in Hy-MT3 settings to use it.
+
 ## v5.6.2
 
 - 新增 Hy-MT3（`1.8B` Dense 与 `30B-A3B` MoE）全硬件加速推理后端，完整覆盖 x86 CPU（AVX-VNNI）、NVIDIA CUDA（`sm_75/87/89/110/120`）、Apple Silicon（Metal 4 GPU + `IOSurface` 零拷贝 16 核 ANE NPU）与 Vulkan 1.4 核显（Intel UHD / AMD Radeon）。
