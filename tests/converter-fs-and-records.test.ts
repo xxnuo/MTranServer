@@ -92,7 +92,7 @@ test('models registry handles offline loading, version selection, filename valid
           attachment: { filename: 'model.ende.v2.bin', location: 'loc/model', hash: sha(modelBytes), size: modelBytes.length, mimetype: 'application/octet-stream' },
         },
         {
-          id: 'r-vocab', name: 'vocab', schema: 1, version: '2.0', fileType: 'vocab',
+          id: 'r-vocab', name: 'vocab', schema: 1, version: '1.0', fileType: 'vocab',
           sourceLanguage: 'en', targetLanguage: 'de', last_modified: 2,
           decompressedHash: sha(vocabBytes),
           attachment: { filename: 'vocab.ende.spm', location: 'loc/vocab', hash: sha(vocabBytes), size: vocabBytes.length, mimetype: 'application/octet-stream' },
@@ -104,6 +104,12 @@ test('models registry handles offline loading, version selection, filename valid
         },
       ],
     };
+
+    // Like en_ko, the newer model replaces the shared vocabulary with two separate files.
+    for (const fileType of ['srcvocab', 'trgvocab']) {
+      recordsPayload.data.push({ ...recordsPayload.data[2], version: '2.0', fileType,
+        attachment: { ...recordsPayload.data[2].attachment, filename: fileType + '.spm' } });
+    }
 
     // 1. Offline mode fails on missing/corrupt cache, then succeeds on valid records.json.
     setConfig({ configDir: root, modelDir: root, enableOfflineMode: true });
@@ -148,12 +154,13 @@ test('models registry handles offline loading, version selection, filename valid
 
     const prepared = await models.prepareModel('de', 'en');
     assert.equal(path.basename(prepared.sourceModel), 'model.ende.v2.bin');
-    assert.equal(path.basename(prepared.sourceVocab), 'vocab.ende.spm');
-    assert.equal(fetches, 3);
+    assert.equal(path.basename(prepared.sourceVocab), 'srcvocab.spm');
+    assert.equal(path.basename(prepared.targetVocab), 'trgvocab.spm');
+    assert.equal(fetches, 4);
 
     // Subsequent prepareModel sees up-to-date hashes and skips re-downloading.
     await models.prepareModel('de', 'en');
-    assert.equal(fetches, 3);
+    assert.equal(fetches, 4);
   `;
   await runIsolated(script);
 });

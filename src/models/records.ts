@@ -182,35 +182,17 @@ async function loadRecords(): Promise<void> {
 
 function selectRecords(fromLang: string, toLang: string, version?: string): RecordItem[] {
   const matchedRecords = globalRecords!.data.filter(
-    r =>
-      r.targetLanguage === toLang &&
-      r.sourceLanguage === fromLang &&
-      (!version || r.version === version)
+    r => r.targetLanguage === toLang && r.sourceLanguage === fromLang
   );
 
-  if (matchedRecords.length === 0) {
+  const models = matchedRecords.filter(record => record.fileType === 'model');
+  const targetVersion = version || getLargestVersion(models.map(record => record.version));
+  const model = models.find(record => record.version === targetVersion);
+  if (!model) {
     throw new Error(`No model found for ${fromLang} -> ${toLang}`);
   }
 
-  let targetRecords = matchedRecords;
-  if (!version) {
-    const fileTypeMap = new Map<string, RecordItem[]>();
-    for (const record of matchedRecords) {
-      const arr = fileTypeMap.get(record.fileType) || [];
-      arr.push(record);
-      fileTypeMap.set(record.fileType, arr);
-    }
-
-    targetRecords = [];
-    for (const records of fileTypeMap.values()) {
-      const versions = records.map(r => r.version);
-      const latest = getLargestVersion(versions);
-      const latestRecord = records.find(r => r.version === latest);
-      if (latestRecord) targetRecords.push(latestRecord);
-    }
-  }
-
-  return targetRecords;
+  return matchedRecords.filter(record => record.version === targetVersion && record.architecture === model.architecture);
 }
 
 async function downloadRecordFile(record: RecordItem, langPairDir: string, downloader: Downloader): Promise<void> {
