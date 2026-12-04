@@ -64,14 +64,35 @@ c++ "${common[@]}" "${vnni[@]}" -c native/ssru/packed.cc -o "$build/packed.o"
 llm_defs=(-DMTRAN_NATIVE_LLM)
 llm_objs=()
 if [[ $arch == x64 ]]; then
-  c++ "${common[@]}" -DMTRAN_LLM_HAVE_AVX2 -mavx2 -mfma \
+  c++ "${common[@]}" -DMTRAN_LLM_HAVE_AVX2 -mavx2 -mfma -mf16c \
     -c native/hy-mt3/llm_ops_avx2.cc -o "$build/llm-ops-avx2.o"
   llm_defs+=(-DMTRAN_LLM_HAVE_AVX2)
   llm_objs+=("$build/llm-ops-avx2.o")
-  if c++ "${common[@]}" -DMTRAN_LLM_HAVE_VNNI -mavx2 -mavxvnni -mfma \
+  if c++ "${common[@]}" -DMTRAN_LLM_HAVE_VNNI -mavx2 -mavxvnni -mfma -mf16c \
     -c native/hy-mt3/llm_ops_vnni.cc -o "$build/llm-ops-vnni.o"; then
     llm_defs+=(-DMTRAN_LLM_HAVE_VNNI)
     llm_objs+=("$build/llm-ops-vnni.o")
+  fi
+  if c++ "${common[@]}" -DMTRAN_LLM_HAVE_AVX512 \
+    -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mavx512vbmi -mfma -mf16c \
+    -c native/hy-mt3/llm_ops_avx512.cc -o "$build/llm-ops-avx512.o"; then
+    llm_defs+=(-DMTRAN_LLM_HAVE_AVX512)
+    llm_objs+=("$build/llm-ops-avx512.o")
+  fi
+elif [[ $arch == arm64 ]]; then
+  c++ "${common[@]}" -DMTRAN_LLM_HAVE_ARM64 -march=armv8-a \
+    -c native/hy-mt3/llm_ops_arm64.cc -o "$build/llm-ops-arm64.o"
+  llm_defs+=(-DMTRAN_LLM_HAVE_ARM64)
+  llm_objs+=("$build/llm-ops-arm64.o")
+  if c++ "${common[@]}" -DMTRAN_LLM_HAVE_ARM64_DOTPROD -march=armv8.2-a+dotprod+fp16 \
+    -c native/hy-mt3/llm_ops_arm64_dotprod.cc -o "$build/llm-ops-arm64-dotprod.o"; then
+    llm_defs+=(-DMTRAN_LLM_HAVE_ARM64_DOTPROD)
+    llm_objs+=("$build/llm-ops-arm64-dotprod.o")
+    if c++ "${common[@]}" -DMTRAN_LLM_HAVE_ARM64_I8MM -march=armv8.2-a+dotprod+fp16+i8mm \
+      -c native/hy-mt3/llm_ops_arm64_i8mm.cc -o "$build/llm-ops-arm64-i8mm.o"; then
+      llm_defs+=(-DMTRAN_LLM_HAVE_ARM64_I8MM)
+      llm_objs+=("$build/llm-ops-arm64-i8mm.o")
+    fi
   fi
 fi
 c++ "${common[@]}" "${llm_defs[@]}" -I native/onnx-async -c native/hy-mt3/llm_ops.cc -o "$build/llm-ops.o"

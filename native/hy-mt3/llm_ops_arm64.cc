@@ -22,18 +22,76 @@ namespace mtran::hy_mt3::ops::detail {
 namespace {
 
 inline float fp16ToFp32Arm64(std::uint16_t h) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+  const std::uint32_t sign = (static_cast<std::uint32_t>(h & 0x8000u)) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1Fu;
+  const std::uint32_t mant = h & 0x3FFu;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant != 0) {
+      std::uint32_t m = mant;
+      std::uint32_t e = 127 - 15 + 1;
+      while ((m & 0x400u) == 0) {
+        m <<= 1;
+        --e;
+      }
+      bits = sign | (e << 23) | ((m & 0x3FFu) << 13);
+    } else {
+      bits = sign;
+    }
+  } else if (exp == 0x1Fu) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+#else
   uint16x4_t v = vdup_n_u16(h);
   float32x4_t f = vcvt_f32_f16(vreinterpret_f16_u16(v));
   return vgetq_lane_f32(f, 0);
+#endif
 }
 
 inline std::uint16_t fp32ToFp16Arm64(float f) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const std::uint32_t sign = (bits >> 16) & 0x8000u;
+  const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+  std::uint32_t mant = bits & 0x7FFFFFu;
+  if ((bits & 0x7FFFFFFFu) == 0) return static_cast<std::uint16_t>(sign);
+  if (((bits >> 23) & 0xFFu) == 0xFFu) {
+    return static_cast<std::uint16_t>(sign | 0x7C00u | (mant ? ((mant >> 13) | 1u) : 0u));
+  }
+  if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<std::uint16_t>(sign);
+    mant = (mant | 0x800000u) >> (1 - exp);
+    return static_cast<std::uint16_t>(sign | ((mant + 0x1000u) >> 13));
+  }
+  const std::uint32_t rounded = ((static_cast<std::uint32_t>(exp) << 10) | (mant >> 13)) +
+                                (((mant >> 12) & 1u) & ((mant & 0xFFFu) != 0 || ((mant >> 13) & 1u)));
+  return static_cast<std::uint16_t>(sign | rounded);
+#else
   float16x4_t h = vcvt_f16_f32(vdupq_n_f32(f));
   return vget_lane_u16(vreinterpret_u16_f16(h), 0);
+#endif
 }
 
 inline float32x4_t loadF16x4ToF32(const std::uint16_t* ptr) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+  float tmp[4] = {
+    fp16ToFp32Arm64(ptr[0]),
+    fp16ToFp32Arm64(ptr[1]),
+    fp16ToFp32Arm64(ptr[2]),
+    fp16ToFp32Arm64(ptr[3]),
+  };
+  return vld1q_f32(tmp);
+#else
   return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(ptr)));
+#endif
 }
 
 inline float32x4_t fastExpArm64(float32x4_t x) noexcept {
@@ -799,9 +857,11 @@ void skipRmsNormQuantizeBlock64EvenOddArm64(
 
 void f32ToF16VecArm64(const float* src, std::uint16_t* dst, std::size_t n) noexcept {
   std::size_t i = 0;
+#if !(defined(_MSC_VER) && !defined(__clang__))
   for (; i + 4 <= n; i += 4) {
     vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
   }
+#endif
   for (; i < n; ++i) dst[i] = fp32ToFp16Arm64(src[i]);
 }
 

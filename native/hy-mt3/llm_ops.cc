@@ -250,9 +250,18 @@ Arm64Features detectArm64Features() noexcept {
   f.fp16 = querySysctl("hw.optional.arm.FEAT_FP16") || querySysctl("hw.optional.neon_fp16");
   f.i8mm = querySysctl("hw.optional.arm.FEAT_I8MM");
 #elif defined(_WIN32)
-#ifdef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
-  f.dotprod = ::IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+#ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
 #endif
+#ifndef PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE 66
+#endif
+#ifndef PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE 67
+#endif
+  f.dotprod = ::IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+  f.fp16 = ::IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE) != 0;
+  f.i8mm = ::IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE) != 0;
 #endif
 #if !defined(_WIN32)
   if (const char* forced = std::getenv("MTRAN_LLM_BACKEND")) {
