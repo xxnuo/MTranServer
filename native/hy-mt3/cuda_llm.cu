@@ -4768,7 +4768,7 @@ class CudaLlmEngine {
       if (free_mem >= total_moe_bytes + headroom && moe_mapped_.size() <= free_mem - headroom) {
         if (cudaMalloc(&d_moe_all_, moe_mapped_.size()) == cudaSuccess) {
           moe_in_vram_ = true;
-          CUDA_CHECK(cudaMemcpy(d_moe_all_, moe_mapped_.data(), moe_mapped_.size(), cudaMemcpyHostToDevice));
+          CUDA_CHECK(cudaMemcpyAsync(d_moe_all_, moe_mapped_.data(), moe_mapped_.size(), cudaMemcpyHostToDevice, stream_));
         } else {
           cudaGetLastError();
           d_moe_all_ = nullptr;
@@ -4906,7 +4906,7 @@ class CudaLlmEngine {
 
     for (const auto& job : misc_jobs) {
       std::uint8_t* dst_p = d_dense_weights_ + job.dst_off;
-      CUDA_CHECK(cudaMemcpy(dst_p, job.src, job.bytes, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpyAsync(dst_p, job.src, job.bytes, cudaMemcpyHostToDevice, stream_));
       if (job.convert_f32_to_f16 && job.bytes > 0) {
         const std::size_t cnt = job.bytes / sizeof(float);
         __half* tmp_h = reinterpret_cast<__half*>(d_repack_tmp);
@@ -6022,7 +6022,7 @@ class CudaLlmEngine {
     if (d_pen_bits_) cudaFree(d_pen_bits_);
     const std::size_t total_words = num_slots * static_cast<std::size_t>(pen_words_per_slot_);
     CUDA_CHECK(cudaMalloc(&d_pen_bits_, total_words * sizeof(std::uint32_t)));
-    CUDA_CHECK(cudaMemset(d_pen_bits_, 0, total_words * sizeof(std::uint32_t)));
+    CUDA_CHECK(cudaMemsetAsync(d_pen_bits_, 0, total_words * sizeof(std::uint32_t), stream_));
     pen_bits_slots_ = num_slots;
   }
 
