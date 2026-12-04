@@ -1,6 +1,6 @@
 {
   "name": "mtranserver",
-  "version": "5.7.0",
+  "version": "5.7.1",
   "type": "module",
   "description": "Translation server",
   "repository": {
