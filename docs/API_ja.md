@@ -13,6 +13,10 @@
 | MT_PORT | サーバーポート | 8989 | 1-65535 |
 | MT_ENABLE_UI | Web UI を有効にする | true | true, false |
 | MT_OFFLINE | 準備済みの翻訳ファイルでオフライン利用 | false | true, false |
+| MT_HY_MT3 | 既定の Hy-MT3 バリアントまたはローカルモデルのディレクトリ | false | `1.8b`, `30b-a3b`, `1.8b-compact`, `30b-q2g16`, … (バリアント名またはディレクトリ) |
+| MT_HY_MT3_DEVICE | Hy-MT3 の推論デバイス | auto | auto, cpu, gpu, cuda, metal, vulkan, webgpu, dml |
+| MT_HY_MT3_MEM_LIMIT | メモリにマップする専門家の重みの上限（MB、0 は無制限） | 0 | 0, 1, 2, … |
+| MT_HY_MT3_URL | エクスポート済みモデルのダウンロード元 URL | 自動 | URL |
 | MT_WORKER_IDLE_TIMEOUT | 待機中の翻訳エンジンを解放するまでの秒数 | 60 | 1, 2, 3, ... |
 | MT_API_TOKEN | API アクセストークン | 空 | 任意の文字列 |
 | MT_CACHE_SIZE | 保存する翻訳結果の件数；0 で無効 | 1000 | 0, 1, 2, ... |

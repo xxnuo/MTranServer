@@ -13,6 +13,10 @@
 | MT_PORT | Port du serveur | 8989 | 1-65535 |
 | MT_ENABLE_UI | Activer l'interface Web | true | true, false |
 | MT_OFFLINE | Utiliser hors ligne les fichiers de traduction déjà préparés | false | true, false |
+| MT_HY_MT3 | Variante Hy-MT3 par défaut ou répertoire local du modèle | false | `1.8b`, `30b-a3b`, `1.8b-compact`, `30b-q2g16`, … (Variante ou répertoire) |
+| MT_HY_MT3_DEVICE | Périphérique d’inférence Hy-MT3 | auto | auto, cpu, gpu, cuda, metal, vulkan, webgpu, dml |
+| MT_HY_MT3_MEM_LIMIT | Limite en Mo des poids des experts mappés en mémoire (0 pour illimité) | 0 | 0, 1, 2, … |
+| MT_HY_MT3_URL | URL de base pour télécharger les modèles exportés | Automatique | URL |
 | MT_WORKER_IDLE_TIMEOUT | Secondes avant de libérer un moteur de traduction inactif | 60 | 1, 2, 3, ... |
 | MT_API_TOKEN | Jeton d'accès API | Vide | Toute chaîne de caractères |
 | MT_CACHE_SIZE | Résultats récents à conserver ; 0 désactive le cache | 1000 | 0, 1, 2, ... |

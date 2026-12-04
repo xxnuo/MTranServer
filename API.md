@@ -13,6 +13,10 @@
 | MT_PORT               | 服务器端口                               | 8989   | 1-65535                     |
 | MT_ENABLE_UI          | 启用 Web UI                              | true   | true, false                 |
 | MT_OFFLINE | 离线使用已准备好的翻译文件 | false | true, false |
+| MT_HY_MT3 | 服务默认使用的 Hy-MT3 变体或本地模型包目录 | false | `1.8b`, `30b-a3b`, `1.8b-compact`, `30b-q2g16`, … (变体名或目录) |
+| MT_HY_MT3_DEVICE | Hy-MT3 推理设备 | auto | auto, cpu, gpu, cuda, metal, vulkan, webgpu, dml |
+| MT_HY_MT3_MEM_LIMIT | 限制映射到内存的专家权重（MB），0 表示不限 | 0 | 0, 1, 2, … |
+| MT_HY_MT3_URL | 预导出模型包的下载根地址 | 自动 | URL |
 | MT_NATIVE_SSRU | Fast CPU 原生解码器；需配套原生插件，缺库时回退 ONNX | 开启 | 0 关闭，其他值开启 |
 | MT_WORKER_IDLE_TIMEOUT | 翻译引擎空闲多久后释放内存（秒） | 60 | 1, 2, 3, ... |
 | MT_API_TOKEN          | API 访问令牌                             | 空     | 任意字符串                  |

@@ -43,6 +43,29 @@ mtranserver
 
 `npm` can be replaced with `bun`, `pnpm`, and similar tools. The first translation for a language direction downloads and prepares the files online, then reuses them. Try a short text first.
 
+### Try a translation and choose a model
+
+Once the server starts, open the [translation UI](http://localhost:8989/ui/) or [API docs](http://localhost:8989/docs/) on the same machine. To translate from English to Chinese with curl, run the following command.
+
+```bash
+curl -fsS http://localhost:8989/translate \
+  -H 'Content-Type: application/json' \
+  -d '{"from":"en","to":"zh-Hans","text":"Hello, world!","model":"fast"}'
+```
+
+The default `fast` mode downloads Firefox models per language direction. For a multilingual model, set `model` in the request to `balanced` (Hy-MT3 1.8B) or `accurate` (30B-A3B). The first download requires a connection. If you configured an API token, add the `Authorization: Bearer <token>` header.
+
+To use 1.8B by default when a request omits `model`, download it first, then start the server offline using the same model directory.
+
+```bash
+mtranserver --download hy-mt3-1.8b
+mtranserver --hy-mt3 1.8b --offline
+```
+
+For 30B-A3B, replace `1.8b` with `30b-a3b` in both commands. If a local 1.8B model is available and idle, 30B can use it to draft tokens and verify them itself.
+
+Device selection is automatic. Use `--hy-mt3-device cpu` to select the CPU. Setting `MT_CPU_ONLY=true` forces CPU execution.
+
 ### Docker
 
 The default image uses only the CPU. In an empty directory, create `compose.yml`:
@@ -86,8 +109,8 @@ GPU configs choose a backend from measurements and keep a CPU fallback.
 ### Upgrades and offline use
 
 1. Before upgrading, keep the existing config and model directories.
-2. Stay online after upgrading. Translate once in each direction you need, and wait until the files are ready.
-3. Then enable offline mode in settings, or pass `--offline` / `MT_OFFLINE=true`. Offline mode can only use directions that are already prepared.
+2. While online, try each Firefox translation direction you need or download the Hy-MT3 model you plan to use.
+3. Once prepared, enable offline mode in settings or pass `--offline` / `MT_OFFLINE=true`.
 4. When moving to another machine or migrating Docker, take both the config and model directories.
 
 The Docker example stores them as `config` and `models` in the current directory. For an offline deployment, prepare the files online first, set `MT_OFFLINE` to `true`, and restart.

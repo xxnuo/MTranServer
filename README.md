@@ -43,6 +43,29 @@ mtranserver
 
 `npm` 可换成 `bun`、`pnpm` 等。首次翻译某个语言方向时会联网下载并准备文件，之后会复用。建议先翻译一小段确认可用。
 
+### 试译与选模
+
+启动服务后，在本机打开 [翻译页面](http://localhost:8989/ui/) 或 [接口文档](http://localhost:8989/docs/)。也可以直接发起一次英译中请求。
+
+```bash
+curl -fsS http://localhost:8989/translate \
+  -H 'Content-Type: application/json' \
+  -d '{"from":"en","to":"zh-Hans","text":"Hello, world!","model":"fast"}'
+```
+
+默认的 `fast` 使用 Firefox 翻译模型，按语言方向下载。要在单次请求中使用多语言大模型，把 JSON 中的 `model` 改为 `balanced`（Hy-MT3 1.8B）或 `accurate`（30B-A3B）。首次使用需联网准备所选模型。启用了 API 令牌时，给请求加上 `Authorization: Bearer <令牌>` 请求头。
+
+要让省略 `model` 的请求默认使用 1.8B，可先下载模型，再离线启动服务。两条命令使用同一个模型目录。
+
+```bash
+mtranserver --download hy-mt3-1.8b
+mtranserver --hy-mt3 1.8b --offline
+```
+
+需要 30B-A3B 时，将两条命令中的 `1.8b` 换成 `30b-a3b`。30B 可以使用本地已有且空闲的 1.8B 模型生成草稿，再由 30B 校验。
+
+设备默认自动选择。可用 `--hy-mt3-device cpu` 指定 CPU；`MT_CPU_ONLY=true` 会强制使用 CPU。
+
 ### Docker
 
 默认镜像只使用 CPU。在空目录写入 `compose.yml`：
@@ -109,8 +132,8 @@ services:
 ### 升级与离线
 
 1. 升级前保留原来的配置目录和模型目录。
-2. 升级后保持联网，把要用的每个翻译方向试译一次，等文件准备完成。
-3. 准备好后可在设置中开启离线模式，或加上 `--offline` / `MT_OFFLINE=true`。离线时只能用已经准备好的方向。
+2. 联网试译需要的 Firefox 翻译方向，或下载要用的 Hy-MT3 模型。
+3. 准备好后，在设置中开启离线模式，或使用 `--offline` / `MT_OFFLINE=true`。
 4. 换机器或迁移 Docker 时，配置和模型两个目录都要带走。
 
 上面的 Docker 示例把它们放在当前目录的 `config` 和 `models`。离线部署前先联网准备，再把 `MT_OFFLINE` 改为 `true` 后重启。

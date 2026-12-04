@@ -43,6 +43,29 @@ mtranserver
 
 `npm` peut être remplacé par `bun`, `pnpm`, etc. La première traduction d'un sens de langue télécharge et prépare les fichiers en ligne, puis les réutilise. Essayez d'abord un court texte.
 
+### Tester la traduction et choisir un modèle
+
+Après le démarrage, ouvrez l’[interface de traduction](http://localhost:8989/ui/) ou la [documentation de l’API](http://localhost:8989/docs/) sur la même machine. Cette commande traduit une phrase de l’anglais vers le chinois.
+
+```bash
+curl -fsS http://localhost:8989/translate \
+  -H 'Content-Type: application/json' \
+  -d '{"from":"en","to":"zh-Hans","text":"Hello, world!","model":"fast"}'
+```
+
+Le mode `fast` télécharge un modèle Firefox par sens de traduction. Pour utiliser un modèle multilingue, indiquez `balanced` (Hy-MT3 1.8B) ou `accurate` (30B-A3B) dans le champ `model`. Le premier téléchargement nécessite une connexion. Si un jeton est configuré, ajoutez l’en-tête `Authorization: Bearer <jeton>`.
+
+Pour utiliser 1.8B par défaut quand la requête omet `model`, téléchargez-le puis démarrez le serveur hors ligne avec le même répertoire de modèles.
+
+```bash
+mtranserver --download hy-mt3-1.8b
+mtranserver --hy-mt3 1.8b --offline
+```
+
+Pour 30B-A3B, remplacez `1.8b` par `30b-a3b` dans les deux commandes. Si un modèle 1.8B local est disponible et libre, il peut proposer des jetons que le modèle 30B vérifie.
+
+Le choix du périphérique est automatique. Utilisez `--hy-mt3-device cpu` pour choisir le processeur. `MT_CPU_ONLY=true` impose le processeur.
+
 ### Docker
 
 L'image par défaut n'utilise que le CPU. Dans un répertoire vide, créez `compose.yml` :
@@ -86,8 +109,8 @@ Les configurations GPU choisissent le moteur d'après des mesures et conservent 
 ### Mise à niveau et mode hors ligne
 
 1. Avant la mise à niveau, conservez les répertoires de configuration et de modèles existants.
-2. Restez en ligne après la mise à niveau. Essayez une fois chaque sens dont vous avez besoin et attendez la fin de la préparation.
-3. Activez ensuite le mode hors ligne dans les réglages, ou ajoutez `--offline` / `MT_OFFLINE=true`. Hors ligne, seuls les sens déjà préparés sont utilisables.
+2. En ligne, testez chaque sens de traduction Firefox nécessaire ou téléchargez le modèle Hy-MT3 voulu.
+3. Activez ensuite le mode hors ligne dans les réglages ou avec `--offline` / `MT_OFFLINE=true`.
 4. Pour changer de machine ou migrer Docker, emportez les deux répertoires, configuration et modèles.
 
 L'exemple Docker les place dans `config` et `models` du répertoire courant. Pour un déploiement hors ligne, préparez d'abord les fichiers en ligne, passez `MT_OFFLINE` à `true`, puis redémarrez.
