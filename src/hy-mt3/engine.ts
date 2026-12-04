@@ -2559,9 +2559,19 @@ export function discoverCascadeDraftSpec(
   return undefined;
 }
 
+function buildSharedEngineKey(
+  spec: ReturnType<typeof resolveHyMt3Variant>,
+  opts: { modelDir: string; memLimitMb?: number; device?: HyMt3DeviceMode; url?: string }
+): string {
+  const effectiveDevice = process.env.MT_CPU_ONLY === 'true' ? 'cpu' : (opts.device ?? 'auto');
+  return `${spec.localDir ?? spec.packageDirName}|${path.resolve(opts.modelDir)}|mem=${opts.memLimitMb ?? 0}|dev=${effectiveDevice}|url=${opts.url ?? ''}`;
+}
+
 export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions = {}): Promise<HyMt3ServiceEngine> {
   const resolvedBase = await resolveDefaultOptions(options);
   const spec = resolveHyMt3Variant(resolvedBase.spec, resolvedBase.modelDir);
+  const isExplicitCascade =
+    typeof resolvedBase.cascadeDraftSpec === 'string' && resolvedBase.cascadeDraftSpec.trim().length > 0;
   const cascadeSpec =
     resolvedBase.draftTokenIdsBatchProvider === undefined
       ? discoverCascadeDraftSpec(spec, resolvedBase.modelDir, resolvedBase.cascadeDraftSpec)
@@ -2572,6 +2582,13 @@ export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions 
           ...resolvedBase,
           cascadeDraftSpec: cascadeSpec,
           draftTokenIdsBatchProvider: async (fromLang: string, toLang: string, texts: string[]) => {
+            if (!isExplicitCascade) {
+              const draftKey = buildSharedEngineKey(
+                resolveHyMt3Variant(cascadeSpec, resolvedBase.modelDir),
+                resolvedBase
+              );
+              if (sharedEngines.get(draftKey)?.engine.busy) return [];
+            }
             const draftEng = await getSharedHyMt3Engine({
               spec: cascadeSpec,
               modelDir: resolvedBase.modelDir,
@@ -2587,6 +2604,7 @@ export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions 
               draftBatchProvider: resolvedBase.draftBatchProvider,
               cascadeDraftSpec: false,
             });
+            if (!isExplicitCascade && draftEng.busy) return [];
             if (draftEng.translateTokenBatchForCascade) {
               return draftEng.translateTokenBatchForCascade(fromLang, toLang, texts);
             }
@@ -2595,8 +2613,7 @@ export async function getSharedHyMt3Engine(options: GetSharedHyMt3EngineOptions 
           },
         }
       : resolvedBase;
-  const effectiveDevice = process.env.MT_CPU_ONLY === 'true' ? 'cpu' : (resolved.device ?? 'auto');
-  const key = `${spec.localDir ?? spec.packageDirName}|${path.resolve(resolved.modelDir)}|mem=${resolved.memLimitMb ?? 0}|dev=${effectiveDevice}|url=${resolved.url ?? ''}`;
+  const key = buildSharedEngineKey(spec, resolved);
   const idleTimeoutMs = Math.max(0, Number(resolved.idleTimeoutSec) || 0) * 1000;
 
   const existing = sharedEngines.get(key);

@@ -60,7 +60,10 @@ for (const platform of platforms) for (const arch of architectures) {
       const link = result.calls.find(call => call.args.some(arg => arg.endsWith('addon.cc')))!;
       assert(compile && link);
       for (const call of [compile, link])
-        assert(!call.args.some(arg => /^-m(avx|arch|cpu)|^\/arch:/i.test(arg)), 'global ISA flags would break older CPUs');
+        assert(
+          !call.args.some(arg => !['-march=x86-64', '-march=armv8-a'].includes(arg) && /^-m(avx|arch|cpu)|^\/arch:/i.test(arg)),
+          'global ISA flags would break older CPUs',
+        );
       assert(link.args.includes(platform === 'win32' ? '/DMTRAN_SSRU_PACKED' : '-DMTRAN_SSRU_PACKED'));
       const vnni = result.calls.find(call => call.args.some(arg => arg.endsWith('packed_vnni.cc')));
       const hasVnni = arch === 'x64' && (platform !== 'win32' || compiler === 'clang-cl.exe');

@@ -58,11 +58,11 @@ export function buildNative(): string | null {
     const target = windows && /clang-cl(?:\.exe)?$/i.test(compiler)
       ? [`--target=${arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`]
       : process.platform === 'darwin' ? ['-arch', arch === 'arm64' ? 'arm64' : 'x86_64'] : [];
-    const baselineArchFlags = windows
+    const baselineArchFlags = windows || process.platform !== 'linux'
       ? []
       : arch === 'x64'
         ? ['-march=x86-64']
-        : arch === 'arm64' && process.platform === 'linux'
+        : arch === 'arm64'
           ? ['-march=armv8-a']
           : [];
     const packed: string[] = [];
