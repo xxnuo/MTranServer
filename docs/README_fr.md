@@ -154,25 +154,6 @@ mtranserver --offline
 
 Les variables d'environnement et les autres options sont dans [API_fr.md](API_fr.md), ou exécutez `mtranserver --help`.
 
-## Performances
-
-La traduction automatique traditionnelle (`fast`) utilise désormais par défaut Lexical Shortlist + SSRU natif (avec repli sur K9 si un sens n'a pas de fichier `.lex`). Voir [restore-non-fast-nmt.md](restore-non-fast-nmt.md) pour restaurer le mode K9 standard.
-
-AMD Ryzen 9 9950X (quota 4 CPU, 3 GiB RAM, CPU uniquement, cache désactivé) ; médianes de trois séries HTTP alternées, voir la [comparaison CPU](benchmarks/cpu-comparison-2026-11-23.md) et le [rapport d'optimisation](benchmarks/performance-optimization-2026-11-23.md). Moins de ms et plus de req/s sont préférables.
-
-| Sens | Entrée | Concurrence | K9 (Référence) | Défaut (Fast / SSRU) |
-| --- | --- | --- | --- | --- |
-| Anglais → chinois | Courte | 1 | 1.6 ms | **1.4 ms** |
-| Anglais → chinois | Paragraphe | 1 | 4.5 ms | **3.8 ms** |
-| Chinois → anglais | Courte | 1 | 1.9 ms | **1.4 ms** |
-| Chinois → anglais | Paragraphe | 1 | 5.4 ms | **4.2 ms** |
-| Anglais → chinois | Texte long (32 phrases) | 1 | 30.6 ms | **23.5 ms** |
-| Chinois → anglais | Texte long (32 phrases) | 1 | 50.8 ms | **30.8 ms** |
-| Anglais → chinois | Courte | 8 | 1212 req/s | **1974 req/s** |
-| Chinois → anglais | Courte | 8 | 1125 req/s | **2134 req/s** |
-
-Avec les deux sens chargés, le RSS à chaud est d'environ 506 MiB (démarrage 0.78 s). [Exemples](../tests/fixtures/translation-quality-regressions.json).
-
 ## Projets similaires
 
 | Projet | Mémoire | Vitesse | Remarque |
@@ -181,7 +162,7 @@ Avec les deux sens chargés, le RSS à chaud est d'environ 506 MiB (démarrage 0
 | [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) | Très élevée | Moyenne | [Données de la communauté](https://community.libretranslate.com/t/performance-benchmark-data/486) : environ 3 phrases/s sur un CPU milieu de gamme, 15–20 sur un CPU haut de gamme |
 | [OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) | Élevée | Rapide | [Mesures CTranslate2](https://github.com/OpenNMT/CTranslate2#benchmarks) |
 | Autres grands modèles | Extrêmement élevée | Très lente | Bonne qualité, matériel exigeant ; vLLM est courant pour une forte concurrence |
-| Ce projet | Selon les modèles et la concurrence | Extrêmement rapide | Traduction sur CPU, cache désactivé |
+| Ce projet | Selon les modèles et la concurrence | Extrêmement rapide | Fonctionne en local et hors ligne. La traduction automatique est légère et très rapide ; le grand modèle couvre 102 langues, avec glossaire et contexte |
 
 ## Pour aller plus loin
 

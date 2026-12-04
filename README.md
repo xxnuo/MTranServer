@@ -190,28 +190,6 @@ mtranserver --offline
 
 环境变量和其余参数见 [API.md](API.md)，或运行 `mtranserver --help`。
 
-## 性能
-
-传统机器翻译（`fast` 档位）默认启用基于 Lexical Shortlist 与原生 SSRU 的加速档位（如遇无 lex 文件的语向自动回退标准 K9）。如需后续恢复非 Fast 模式，详见[恢复说明](docs/restore-non-fast-nmt.md)。
-
-AMD Ryzen 9 9950X（4 CPU 配额、3 GiB 内存、纯 CPU、关闭缓存），HTTP 三轮轮换中位数，详见[CPU 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md)与[双模式优化报告](docs/benchmarks/performance-optimization-2026-11-23.md)。毫秒越低越好，次/秒越高越好。
-
-| 方向 | 输入 | 并发 | 标准 K9（历史参考） | 默认（Fast / SSRU） |
-| --- | --- | --- | --- | --- |
-| 英 → 中 | 短句 | 1 | 1.6 ms | **1.4 ms** |
-| 英 → 中 | 段落 | 1 | 4.5 ms | **3.8 ms** |
-| 中 → 英 | 短句 | 1 | 1.9 ms | **1.4 ms** |
-| 中 → 英 | 段落 | 1 | 5.4 ms | **4.2 ms** |
-| 英 → 中 | 长文（32 句） | 1 | 30.6 ms | **23.5 ms** |
-| 中 → 英 | 长文（32 句） | 1 | 50.8 ms | **30.8 ms** |
-| 英 → 中 | 短句 | 8 | 1212 次/秒 | **1974 次/秒** |
-| 中 → 英 | 短句 | 8 | 1125 次/秒 | **2134 次/秒** |
-
-同时加载英中、中英模型后，热态内存约为 506 MiB（就绪 0.78 s）。长文支持句子并发与连续批调度；详见[2026-11-23 对比测试](docs/benchmarks/cpu-comparison-2026-11-23.md)与[性能优化报告](docs/benchmarks/performance-optimization-2026-11-23.md)。[译文对比](tests/fixtures/translation-quality-regressions.json)。
-
-- 机器翻译（`fast`）：极低资源占用、毫秒级吞吐；支持 `MT_CPU_ONLY=false` 时按语向自动探测加速后端。
-- 大模型翻译（`balanced`、`accurate`）：支持 102 语种互译、上下文背景、术语干预以及 OpenAI / Anthropic 兼容接口。
-
 ## 同类项目
 
 | 项目 | 内存 | 速度 | 说明 |
@@ -220,7 +198,7 @@ AMD Ryzen 9 9950X（4 CPU 配额、3 GiB 内存、纯 CPU、关闭缓存），HT
 | [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) | 很高 | 中等 | [社区数据](https://community.libretranslate.com/t/performance-benchmark-data/486)：中端 CPU 约 3 句/秒，高端约 15–20 句/秒 |
 | [OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) | 高 | 快 | [CTranslate2 基准](https://github.com/OpenNMT/CTranslate2#benchmarks) |
 | 其他大模型 | 超高 | 很慢 | 效果好，硬件要求高；高并发常用 vLLM |
-| 本项目 | 随模型和并发变化 | 超快 | CPU 翻译，无缓存状态 |
+| 本项目 | 随模型和并发变化 | 超快 | 本机运行，可离线。机器翻译占用低、速度极快；大模型支持 102 语互译、术语和上下文 |
 
 ## 更多
 

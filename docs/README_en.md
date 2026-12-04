@@ -154,25 +154,6 @@ mtranserver --offline
 
 Environment variables and the remaining options are in [API_en.md](API_en.md), or run `mtranserver --help`.
 
-## Performance
-
-Traditional MT (`fast` tier) now uses the accelerated Lexical Shortlist + native SSRU tier by default (automatically falling back to K9 if a pair lacks a `.lex` file). See [restore-non-fast-nmt.md](restore-non-fast-nmt.md) if you ever need to restore non-fast K9 mode.
-
-AMD Ryzen 9 9950X (4 CPU quota, 3 GiB RAM, CPU-only, cache disabled); medians of three rotated HTTP rounds, see the [CPU comparison](benchmarks/cpu-comparison-2026-11-23.md) and [optimization report](benchmarks/performance-optimization-2026-11-23.md). Lower ms and higher req/s are better.
-
-| Direction | Input | Concurrency | K9 (Historical Reference) | Default (Fast / SSRU) |
-| --- | --- | --- | --- | --- |
-| English → Chinese | Short | 1 | 1.6 ms | **1.4 ms** |
-| English → Chinese | Paragraph | 1 | 4.5 ms | **3.8 ms** |
-| Chinese → English | Short | 1 | 1.9 ms | **1.4 ms** |
-| Chinese → English | Paragraph | 1 | 5.4 ms | **4.2 ms** |
-| English → Chinese | Long text (32 sentences) | 1 | 30.6 ms | **23.5 ms** |
-| Chinese → English | Long text (32 sentences) | 1 | 50.8 ms | **30.8 ms** |
-| English → Chinese | Short | 8 | 1212 req/s | **1974 req/s** |
-| Chinese → English | Short | 8 | 1125 req/s | **2134 req/s** |
-
-With both translation directions loaded, warm RSS is about 506 MiB (0.78 s startup). Long texts use sentence concurrency and continuous batch scheduling; see the [2026-11-23 CPU comparison](benchmarks/cpu-comparison-2026-11-23.md) and [optimization report](benchmarks/performance-optimization-2026-11-23.md). [Examples](../tests/fixtures/translation-quality-regressions.json).
-
 ## Similar projects
 
 | Project | Memory | Speed | Notes |
@@ -181,7 +162,7 @@ With both translation directions loaded, warm RSS is about 506 MiB (0.78 s start
 | [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) | Very high | Medium | [Community data](https://community.libretranslate.com/t/performance-benchmark-data/486): about 3 sentences/s on a mid-range CPU, about 15–20 on a high-end CPU |
 | [OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) | High | Fast | [CTranslate2 benchmarks](https://github.com/OpenNMT/CTranslate2#benchmarks) |
 | Other large models | Extremely high | Very slow | Good quality and high hardware requirements; vLLM is commonly used for high concurrency |
-| This project | Depends on models and concurrency | Extremely fast | CPU translation, cache disabled |
+| This project | Depends on models and concurrency | Extremely fast | Runs locally and offline. Machine translation is lightweight and very fast; the LLM supports 102 languages, glossary, and context |
 
 ## More
 

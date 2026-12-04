@@ -154,25 +154,6 @@ mtranserver --offline
 
 Umgebungsvariablen und weitere Optionen stehen in [API_de.md](API_de.md), oder `mtranserver --help` ausführen.
 
-## Leistung
-
-Die klassische maschinelle Übersetzung (`fast`) nutzt standardmäßig Lexical Shortlist + natives SSRU (Fallback auf K9 nur ohne `.lex`-Datei). Siehe [restore-non-fast-nmt.md](restore-non-fast-nmt.md) zur Wiederherstellung des Standard-K9-Modus.
-
-AMD Ryzen 9 9950X (4-CPU-Kontingent, 3 GiB RAM, nur CPU, Cache deaktiviert); Median aus drei rotierenden HTTP-Runden, Details im [CPU-Vergleich](benchmarks/cpu-comparison-2026-11-23.md) und im [Optimierungsbericht](benchmarks/performance-optimization-2026-11-23.md). Weniger ms und mehr Anfragen/s sind besser.
-
-| Richtung | Eingabe | Parallelität | K9 (Referenz) | Standard (Fast / SSRU) |
-| --- | --- | --- | --- | --- |
-| Englisch → Chinesisch | Kurz | 1 | 1.6 ms | **1.4 ms** |
-| Englisch → Chinesisch | Absatz | 1 | 4.5 ms | **3.8 ms** |
-| Chinesisch → Englisch | Kurz | 1 | 1.9 ms | **1.4 ms** |
-| Chinesisch → Englisch | Absatz | 1 | 5.4 ms | **4.2 ms** |
-| Englisch → Chinesisch | Langtext (32 Sätze) | 1 | 30.6 ms | **23.5 ms** |
-| Chinesisch → Englisch | Langtext (32 Sätze) | 1 | 50.8 ms | **30.8 ms** |
-| Englisch → Chinesisch | Kurz | 8 | 1212 Anfragen/s | **1974 Anfragen/s** |
-| Chinesisch → Englisch | Kurz | 8 | 1125 Anfragen/s | **2134 Anfragen/s** |
-
-Mit beiden Übersetzungsrichtungen geladen beträgt der Warm-RSS etwa 506 MiB (Start 0.78 s). [Beispiele](../tests/fixtures/translation-quality-regressions.json).
-
 ## Ähnliche Projekte
 
 | Projekt | Speicher | Geschwindigkeit | Hinweis |
@@ -181,7 +162,7 @@ Mit beiden Übersetzungsrichtungen geladen beträgt der Warm-RSS etwa 506 MiB (S
 | [LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) | Sehr hoch | Mittel | [Community-Daten](https://community.libretranslate.com/t/performance-benchmark-data/486): etwa 3 Sätze/s auf einer Mittelklasse-CPU, etwa 15–20 auf einer High-End-CPU |
 | [OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) | Hoch | Schnell | [CTranslate2-Benchmarks](https://github.com/OpenNMT/CTranslate2#benchmarks) |
 | Andere große Modelle | Extrem hoch | Sehr langsam | Gute Qualität, hohe Hardware-Anforderungen; für hohe Parallelität wird oft vLLM verwendet |
-| Dieses Projekt | Abhängig von Modellen und Parallelität | Extrem schnell | CPU-Übersetzung, Cache aus |
+| Dieses Projekt | Abhängig von Modellen und Parallelität | Extrem schnell | Läuft lokal und offline. Die maschinelle Übersetzung ist leicht und sehr schnell; das große Modell unterstützt 102 Sprachen, Glossar und Kontext |
 
 ## Weiteres
 
